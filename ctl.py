@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import fcntl
 import json
 import os
@@ -2439,6 +2440,9 @@ def parser() -> argparse.ArgumentParser:
     s = cmd("tick-accept", "принять тик: только при трёх нулях; --why — в обход, причина уходит в реестр промахов")
     s.add_argument("--why")
     cmd("dispatcher-scratch", "папка выгрузки страницы в блокноте нынешней сессии диспетчера")
+    s = cmd("setting", "напечатать значение настройки для скриптов сторожей; не задана — пусто")
+    s.add_argument("key")
+    cmd("usage-now", "процент недельного лимита всех моделей, голым числом, без записи; не прочитан — отказ")
     cmd("seen", "что инструмент видит сам: слитые работы по номеру и свободный стенд по арендам машин (vm_tool в настройках)")
     cmd("red", "спросить общего наблюдателя о каждой открытой работе: где кто-то должен действовать сейчас")
     s = cmd("red-told", "сессии сказано, что её работа стоит и почему")
@@ -2579,8 +2583,33 @@ CHRONICLE = SETTINGS.chronicle
 DIGEST_ON = {"decide", "ruling", "supersede", "forget", "reword", "prune", "rename"}
 
 
+def print_setting(key: str) -> int:
+    if key not in {f.name for f in dataclasses.fields(SETTINGS)}:
+        print(f"настройки {key!r} нет; есть: {', '.join(f.name for f in dataclasses.fields(SETTINGS))}", file=sys.stderr)
+        return 2
+    match getattr(SETTINGS, key):
+        case None:
+            pass
+        case frozenset() as names:
+            print(" ".join(sorted(str(n) for n in names)))
+        case Mapping() as table:
+            print("\n".join(f"{k}={v}" for k, v in table.items()))
+        case value:
+            print(value)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     a = parser().parse_args(argv)
+    if a.cmd == "setting":   # neither reads the state: a watcher asks every few minutes and needs no lock
+        return print_setting(a.key)
+    if a.cmd == "usage-now":
+        week = [c["pct"] for c in usage.read_counter() if "all models" in str(c["window"])]
+        if not week:
+            print("счётчик не ответил или его вывод не разобран", file=sys.stderr)
+            return 2
+        print(week[0])
+        return 0
     STATE.parent.mkdir(parents=True, exist_ok=True)
     with open(STATE.with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

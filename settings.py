@@ -32,6 +32,7 @@ _PATHS: dict[str, tuple[str, str | None]] = {
     "questions": ("CONTROL_QUESTIONS", "QUESTIONS.md"),
     "digest": ("CONTROL_DIGEST", "DECISIONS.md"),
     "chronicle": ("CONTROL_CHRONICLE", "CHRONICLE.md"),
+    "evidence_dir": ("CONTROL_EVIDENCE_DIR", "evidence"),
     "dispatcher_log": ("CONTROL_DISPATCHER_LOG", None),
     "product_repo": ("CONTROL_REPO", None),
     "memory_index": ("CONTROL_MEMORY_INDEX", None),
@@ -42,7 +43,9 @@ _TEXTS: dict[str, tuple[str, str]] = {
     "session_prefix": ("CONTROL_SESSION_PREFIX", ""),
     "gh": ("CONTROL_GH", "gh"),
     "pr_watch": ("CONTROL_PR_WATCH", "tooling/scripts/pr_watch.py"),
+    "junit_prefix": ("CONTROL_JUNIT_PREFIX", "test-results-"),
 }
+_OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL"}
 _LISTS = {"stand_vms", "gated"}
 _TABLES = {"features", "model_factors"}
 
@@ -58,6 +61,7 @@ class Settings:
     questions: Path
     digest: Path
     chronicle: Path
+    evidence_dir: Path            # the evidence check's saved runs and journal
     dispatcher_log: Path | None   # the dispatcher session's transcript; ctl.py dispatcher-log adds more
     product_repo: Path | None     # the product repository whose pull requests `seen` and `red` read; None: current folder
     memory_index: Path | None     # the dispatcher's memory index, named in the handover
@@ -66,6 +70,8 @@ class Settings:
     vm_tool: Path | None          # prints the VM list as JSON (`<tool> list --json`); None: the stand is never seen free
     gh: str
     pr_watch: str
+    junit_prefix: str             # CI artifacts holding JUnit results start with this
+    publish_url: str | None       # where the hourly round publishes the page copy; None: it only exports
     stand_vms: frozenset[str]     # the shared test machines: what «stand_free» waits for
     features: Mapping[str, str]   # product features reports are written on: key → name the owner reads; «other» always
     gated: frozenset[str]         # features whose work is marked merged only after the owner approved a report on it
@@ -74,8 +80,8 @@ class Settings:
 
 def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
     """The file's table plus the environment, into Settings; anything unknown or mistyped is refused."""
-    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - _LISTS - _TABLES:
-        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_LISTS, *_TABLES})}")
+    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - set(_OPTIONAL_TEXTS) - _LISTS - _TABLES:
+        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_OPTIONAL_TEXTS, *_LISTS, *_TABLES})}")
 
     def text(k: str, var: str) -> str | None:
         v = env.get(var, raw.get(k))
@@ -115,10 +121,11 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
 
     return Settings(state_dir=base, state=path("state"), usage_log=path("usage_log"), hamster_dir=path("hamster_dir"),
                     published_dir=path("published_dir"), tracker=path("tracker"), questions=path("questions"),
-                    digest=path("digest"), chronicle=path("chronicle"), dispatcher_log=paths["dispatcher_log"],
+                    digest=path("digest"), chronicle=path("chronicle"), evidence_dir=path("evidence_dir"), dispatcher_log=paths["dispatcher_log"],
                     product_repo=paths["product_repo"], memory_index=paths["memory_index"], vm_tool=paths["vm_tool"],
                     dispatcher_name=word("dispatcher_name"), session_prefix=word("session_prefix"), gh=word("gh"),
-                    pr_watch=word("pr_watch"), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
+                    pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"),
+                    publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
                     gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}))
 
 
