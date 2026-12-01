@@ -1,0 +1,2821 @@
+#!/usr/bin/env python3
+"""Update state.json. Every write is checked by state_model.parse_state and replaces the file atomically."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+import chronicle
+import digest
+import reconcile
+import timing
+import usage
+import handover
+import hashlib
+import redchecks
+import state_model
+import behind
+import deferred
+import questions
+import rounds
+import protocol
+import measure
+from state_model import FIX_KIND_KEYS, FIX_KINDS, State, Worktree, URGENCIES, URGENCY_WORDS, GATED, FEATURES, WHENS, AREAS, SECTIONS, VERSION, ParseError, empty_state, parse_state, target_from_cli, target_to_json
+
+from settings import S as SETTINGS  # noqa: E402
+
+STATE = SETTINGS.state
+Raw = dict[str, object]
+
+
+class Refused(Exception):
+    pass
+
+
+# Text the owner reads must not drift back to PR talk (design: no numbers, PR, CI, main, branch, conflict).
+_TECH = re.compile(r"#\d|\bPR\b|\bCI\b|\bmain\b|(?i:\bветк|\bконфликт)")
+OWNER_FIELDS = ("about", "where", "spec", "todo", "text", "what", "why", "undo_how", "action", "blocks", "reply",
+                "answer", "basis", "cut", "new_cause", "work", "measure", "not_asked", "found", "slow_spots",
+                "slow_spots_none", "who", "was", "is_", "source", "if_not", "advice", "cost", "fix")
+
+
+def plain(text: str | None, field: str) -> None:
+    if text is not None and _TECH.search(text):
+        raise Refused(f"{field}: текст для владельца без номеров, «PR», «CI», «main», «ветка», «конфликт»: {text!r}")
+
+
+# An owner item must read whole from the page.
+_OFF_PAGE = re.compile(r"(?i)из сообщени|из чата|в чате выше|см\.?\s*выше|как я писал|диспетчер писал|писал выше")
+_LINK_WORD = re.compile(r"(?i)по ссылке")
+_COMMANDS = re.compile(r"(?i)команд|в терминал|вставит")
+
+
+def whole_on_page(item: Raw) -> None:
+    """Refuse an owner item that points outside the page, or names commands without giving them in reply."""
+    for f in ("what", "action", "blocks"):
+        text = cast(str, item.get(f) or "")
+        if _OFF_PAGE.search(text) or (_LINK_WORD.search(text) and "http" not in text):
+            raise Refused(f"{f}: запрос должен читаться целиком со страницы, без ссылок на сообщения и чат: {text!r}")
+    if _COMMANDS.search(cast(str, item.get("action") or "")) and not item.get("reply"):
+        raise Refused("action говорит о командах, а готового текста нет: положи сами команды в --reply")
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="minutes")
+
+
+def when(s: str | None) -> str:
+    """None → now; HH:MM → today local; else ISO with offset."""
+    if s is None:
+        return now_iso()
+    try:
+        hm = datetime.strptime(s, "%H:%M")
+        return datetime.now().astimezone().replace(hour=hm.hour, minute=hm.minute, second=0,
+                                                   microsecond=0).isoformat(timespec="minutes")
+    except ValueError:
+        pass
+    try:
+        t = datetime.fromisoformat(s)
+    except ValueError:
+        raise Refused(f"время {s!r}: нужно ЧЧ:ММ или ISO") from None
+    return (t if t.tzinfo else t.astimezone()).isoformat(timespec="minutes")
+
+
+def lst(st: Raw, key: str) -> list[Raw]:
+    return cast(list[Raw], st[key])
+
+
+def sessions(st: Raw) -> dict[str, Raw]:
+    return cast(dict[str, Raw], st["sessions"])
+
+
+def card(st: Raw, name: str) -> Raw:
+    c = sessions(st).get(name)
+    if c is None:
+        raise Refused(f"сессии {name!r} нет")
+    return c
+
+
+def find(items: list[Raw], key: str, val: str, what: str) -> Raw:
+    for x in items:
+        if x.get(key) == val:
+            return x
+    raise Refused(f"{what} {val!r} не найден")
+
+
+# ---------- commands: each mutates the raw dict ----------
+
+def with_detail(item: Raw, a: argparse.Namespace) -> Raw:
+    """The dispatcher's own reasons and history: kept, never shown on his page."""
+    if getattr(a, "detail", None):
+        item["detail"] = a.detail
+    return item
+
+
+DETAIL = {"decision": ("decisions", "id"), "ask": ("owner_asks", "id"), "ruling": ("rulings", "id"),
+          "milestone": ("milestones", "text"), "task": ("tasks", "id")}
+
+
+def c_detail(st: Raw, a: argparse.Namespace) -> None:
+    """Add detail to an existing record; earlier detail stays, the new text goes after it."""
+    section, key = DETAIL[a.kind]
+    items = lst(timing_raw(st), section) if a.kind == "task" else lst(st, section)
+    x = find(items, key, a.ref, "запись")
+    x["detail"] = f"{x['detail']}\n{a.text}" if x.get("detail") else a.text
+
+
+def c_session(st: Raw, a: argparse.Namespace) -> None:
+    c = sessions(st).get(a.name)
+    if c is None:
+        if not (a.about and a.where):
+            raise Refused(f"сессии {a.name!r} нет; для новой нужны --about и --where")
+        c = sessions(st)[a.name] = {"about": a.about, "where": a.where, "todo": [], "waits": []}
+    if a.worktree and a.no_code:
+        raise Refused("либо --worktree, либо --no-code")
+    if a.worktree:
+        if not Path(a.worktree).is_dir():
+            raise Refused(f"папки нет: {a.worktree}")
+        c.pop("no_code", None)
+        c["worktree"] = str(Path(a.worktree).resolve())
+    if a.no_code:
+        c.pop("worktree", None)
+        c["no_code"] = a.no_code
+    for f in ("about", "where", "spec"):
+        v = getattr(a, f)
+        if v is not None:
+            if not v.strip():
+                raise Refused(f"--{f}: пустой текст")
+            c[f] = v
+    todo = cast(list[str], c["todo"])
+    todo.extend(t.lstrip("+ ").strip() for t in a.todo or [])
+    for old, new in a.todo_reword or []:
+        if old not in todo:
+            raise Refused(f"в «ещё надо» нет пункта {old!r}")
+        plain(new, "todo")
+        if not new.strip():
+            raise Refused("--todo-reword: пустой новый текст")
+        todo[todo.index(old)] = new
+    for t in a.todo_done or []:
+        hit = todo[int(t) - 1] if t.isdigit() and 0 < int(t) <= len(todo) else next((x for x in todo if x == t), None)
+        if hit is None:
+            raise Refused(f"в «ещё надо» нет пункта {t!r} (можно номер с 1)")
+        todo.remove(hit)
+        ms = lst(st, "milestones")                                                # a done step is a milestone
+        ms.append({"id": next_id(ms, "M"), "at": when(a.at), "session": a.name, "text": hit})
+    c["updated"] = now_iso()
+
+
+def drop_waits_on(st: Raw, target: Raw) -> None:
+    for c in sessions(st).values():
+        c["waits"] = [w for w in cast(list[Raw], c["waits"]) if w["on"] != target]
+
+
+def c_session_end(st: Raw, a: argparse.Namespace) -> None:
+    if sessions(st).pop(a.name, None) is None:
+        raise Refused(f"сессии {a.name!r} нет")
+    drop_waits_on(st, {"kind": "session", "name": a.name})
+
+
+def c_rename(st: Raw, a: argparse.Namespace) -> None:
+    ss = sessions(st)
+    if a.old not in ss:
+        raise Refused(f"сессии {a.old!r} нет")
+    if a.new in ss:
+        raise Refused(f"сессия {a.new!r} уже есть")
+    st["sessions"] = {(a.new if k == a.old else k): v for k, v in ss.items()}
+    for x in lst(st, "owner_asks"):
+        if x["from"] == a.old:
+            x["from"] = a.new
+    for sec in ("decisions", "milestones", "rulings"):
+        for x in lst(st, sec):
+            if x.get("session") == a.old:
+                x["session"] = a.new
+    old_t, new_t = {"kind": "session", "name": a.old}, {"kind": "session", "name": a.new}
+    for c in sessions(st).values():
+        for w in cast(list[Raw], c["waits"]):
+            if w["on"] == old_t:
+                w["on"] = new_t
+
+
+def c_wait(st: Raw, a: argparse.Namespace) -> None:
+    c = card(st, a.who)
+    on = target_to_json(target_from_cli(a.on))
+    c["waits"] = [w for w in cast(list[Raw], c["waits"]) if w["on"] != on] + [
+        {"on": on, "why": a.why, "since": when(a.at), "mode": a.mode}]
+    c["updated"] = now_iso()
+
+
+def c_unwait(st: Raw, a: argparse.Namespace) -> None:
+    c = card(st, a.who)
+    waits = cast(list[Raw], c["waits"])
+    keep = [] if a.all else [w for w in waits if w["on"] != target_to_json(target_from_cli(a.on))]
+    if len(keep) == len(waits):
+        raise Refused(f"{a.who} этого не ждёт")
+    c["waits"] = keep
+    c["updated"] = now_iso()
+
+
+ASK_WHAT_MAX = 160   # clear questions on the page ran to 110 characters, the unreadable ones from 250
+
+
+def ask_reads_in_a_minute(item: Raw, *, what: bool, blocks: bool) -> None:
+    """The owner reads the page for a minute: a short question, and for an urgent one what really stands."""
+    text = cast(str, item["what"])
+    if what and len(text) > ASK_WHAT_MAX:
+        raise Refused(f"--what: вопрос владельцу не длиннее {ASK_WHAT_MAX} знаков, а здесь {len(text)}; подробности — в --detail, "
+                      "его владелец не видит")
+    if blocks and item.get("urgency") in ("blocking", "soon") and not item.get("blocks"):
+        raise Refused("срочному запросу (blocking, soon) нужно --blocks: что на деле стоит без ответа. Если не стоит ничего — "
+                      "это --urgency whenever с --if-not и --advice")
+
+
+# Options named by a bare letter or number make the owner look up what «Б» was: name them in words.
+_LETTERED = re.compile(r"(?i:вариант\w*)\s+(?:\d+|[A-Za-zА-Яа-яЁё])(?!\w)"
+                       r"|(?<![\w«])[A-DА-Г]\)[^)]*(?<![\w«])[A-DА-Г]\)"
+                       r"|(?<!\w)[A-DА-Г]\s*(?:/|,|или)\s*[A-DА-Г](?!\w)")
+
+
+def options_in_words(item: Raw, fields: tuple[str, ...] = ("what", "action", "advice")) -> None:
+    for f in fields:
+        m = _LETTERED.search(cast(str, item.get(f) or ""))
+        if m:
+            raise Refused(f"--{f}: варианты названы буквой или номером («{m.group(0)}») — назови каждый словами, "
+                          "чтобы ответ читался без возврата к списку")
+
+
+def whenever_complete(item: Raw) -> None:
+    if item.get("urgency") == "whenever" and not (item.get("if_not") and item.get("advice")):
+        raise Refused("несрочному запросу нужны --if-not «что будет, если не решать» и --advice «рекомендация диспетчера»: "
+                      "владелец должен мочь ответить «да», не раскрывая")
+
+
+def c_ask(st: Raw, a: argparse.Namespace) -> None:
+    item: Raw = {"id": a.id, "what": a.what, "from": a.source, "since": when(a.at), "action": a.action, "state": "open"}
+    for f in ("blocks", "reply", "paste_to", "minutes", "if_not", "advice"):
+        if getattr(a, f):
+            item[f] = getattr(a, f)
+    item["urgency"] = a.urgency
+    ask_reads_in_a_minute(item, what=True, blocks=True)
+    whenever_complete(item)
+    whole_on_page(item)
+    options_in_words(item)
+    with_detail(item, a)
+    lst(st, "owner_asks").insert(0, item)
+
+
+def c_close(st: Raw, a: argparse.Namespace) -> None:
+    x = find(lst(st, "owner_asks"), "id", a.id, "пункт для владельца")
+    if x["state"] == "done":
+        raise Refused(f"{a.id} уже закрыт")
+    if x.get("detail") and not a.read:
+        raise Refused(f"у {a.id} есть подробности — прочти и закрой с --read:\n{x['detail']}")
+    x["state"], x["closed"] = "done", when(a.at)
+    if a.answer:
+        x["answer"] = a.answer
+    drop_waits_on(st, {"kind": "owner", "ask": a.id})
+
+
+def c_decide(st: Raw, a: argparse.Namespace) -> None:
+    if a.id is not None and not re.fullmatch(r"D-[1-9][0-9]*", a.id):
+        raise Refused(f"id решения вида D-число, получено {a.id!r}; лучше не указывать — инструмент выдаст сам")
+    if a.id is None:  # the tool hands out the number under the lock: two sessions never pick the same one
+        a.id = f"D-{max((int(cast(str, x['id'])[2:]) for x in lst(st, 'decisions') if cast(str, x['id'])[2:].isdigit()), default=0) + 1}"
+        print(a.id)
+    item: Raw = {"id": a.id, "what": a.what, "why": a.why, "at": when(a.at), "undo": a.undo, "area": a.area}
+    if not a.by:   # the dispatcher's own decision asks itself the plain questions first
+        if a.can_stop_work is None:
+            raise Refused("нужно --can-stop-work yes|no: может ли это решение остановить работу всех сессий")
+        if a.can_stop_work == "yes":
+            raise Refused("решение, которое может остановить работу, — решение владельца: оформи запросом (ctl.py ask), "
+                          "а не решением без него")
+        given = answers_from(a)
+        qs = [q for q in parse_state(st).questions if q.decide and q.retired is None]
+        barred = [g["q"] for g in given if "na" in g and g["q"] in {q.id for q in qs if q.decide_no_na}]
+        if barred:
+            raise Refused(f"на {', '.join(map(str, barred))} «не применимо» у решения не принимается")
+        left = [q for q in qs if q.id not in {g["q"] for g in given}]
+        if left:
+            raise Refused("решение без ответов себе на " + "; ".join(f"{q.id} «{q.text}»" for q in left)
+                          + ". Ответ --answer Q-N «…» или --na Q-N «не применимо: …»")
+        item["can_stop_work"] = "no"
+        if qs:
+            item["answers"] = given
+    if a.undo_how:
+        item["undo_how"] = a.undo_how
+    if a.by:
+        card(st, a.by)
+        item["by"] = a.by
+    if a.session or a.by:
+        card(st, a.session or a.by)
+        item["session"] = a.session or a.by
+    if any(x.get("id") == a.id for x in lst(st, "decisions")):
+        raise Refused(f"решение {a.id} уже есть: новое — другой id, отмена старого — ctl.py supersede")
+    with_detail(until(item, a), a)
+    lst(st, "decisions").insert(0, item)
+
+
+def c_forget(st: Raw, a: argparse.Namespace) -> None:
+    """Remove a decision or a milestone recorded by mistake; refused while a reconciliation or another record points at it."""
+    if any(x.get("superseded_by") == a.id for sec in ("decisions", "rulings", "milestones") for x in lst(st, sec)):
+        raise Refused(f"{a.id}: им заменена другая запись — сначала сними замену")
+    if a.id.startswith("M-"):
+        find(lst(st, "milestones"), "id", a.id, "веха")
+        st["milestones"] = [x for x in lst(st, "milestones") if x["id"] != a.id]
+        return
+    find(lst(st, "decisions"), "id", a.id, "решение")
+    if any(x.get("superseded_by") == a.id for x in lst(st, "decisions")):
+        raise Refused(f"{a.id}: им заменено другое решение — сначала сними замену")
+    rec = st.get("reconciled")
+    if isinstance(rec, dict) and any(x.get("decision") == a.id for x in lst(cast(Raw, rec), "items")):
+        raise Refused(f"{a.id}: на него ссылается сверка — сначала переотметь сообщение")
+    st["decisions"] = [x for x in lst(st, "decisions") if x["id"] != a.id]
+
+
+SECTION_OF = {"D-": "decisions", "R-": "rulings", "M-": "milestones"}
+
+
+def c_supersede(st: Raw, a: argparse.Namespace) -> None:
+    """Replaced (--by) or taken back with no replacement (--why): marked, never removed. A milestone may be replaced by any."""
+    if (a.by is None) == (a.why is None):
+        raise Refused("нужно одно: --by ID (чем заменено) или --why «почему снято без замены»")
+    sec = SECTION_OF.get(a.id[:2])
+    if sec is None:
+        raise Refused(f"{a.id}: заменяются решения (D-), слова владельца (R-) и вехи (M-)")
+    x = find(lst(st, sec), "id", a.id, "запись")
+    if a.why is not None:
+        x.pop("superseded_by", None)
+        x["withdrawn"] = a.why
+        return
+    if a.id == a.by:
+        raise Refused("запись не заменяет саму себя")
+    if a.id[:2] != "M-" and a.id[:2] != a.by[:2]:
+        raise Refused("решение заменяет решение того же ряда: D-… на D-…, R-… (владельца) на R-…")
+    by_sec = SECTION_OF.get(a.by[:2])
+    if by_sec is None:
+        raise Refused(f"{a.by}: заменить можно решением (D-), словом владельца (R-) или вехой (M-)")
+    find(lst(st, by_sec), "id", a.by, "запись")
+    x.pop("withdrawn", None)
+    x["superseded_by"] = a.by
+
+
+def until(item: Raw, a: argparse.Namespace) -> Raw:
+    if getattr(a, "until", None):
+        item["until"] = when(a.until)
+    return item
+
+
+def c_milestone(st: Raw, a: argparse.Namespace) -> None:
+    card(st, a.session)["updated"] = now_iso()  # a step is a change of the card
+    ms = lst(st, "milestones")
+    mid = next_id(ms, "M")
+    ms.append(until(with_detail({"id": mid, "at": when(a.at), "session": a.session, "text": a.text}, a), a))
+    print(mid)
+
+
+_WORD = re.compile(r"\w+")
+ABOUT_MIN_WORDS = 4   # «отмена задач» says nothing; a subject plus the question it answers needs at least this
+
+
+def ruling_about(text: str, about: str | None) -> str:
+    """What his words are about: required, a few words at least, and not his words again."""
+    if not about:
+        raise Refused("решение владельца без --about «о чём»: предмет, вопрос, на который он отвечал, что из этого следует "
+                      "(или --ask A-N — о чём возьмётся из запроса)")
+    plain(about, "about")
+    words = _WORD.findall(about.lower())
+    if len(words) < ABOUT_MIN_WORDS:
+        raise Refused(f"--about из {len(words)} слов: нужно хотя бы {ABOUT_MIN_WORDS} — предмет и вопрос: {about!r}")
+    if set(words) <= set(_WORD.findall(text.lower())):
+        raise Refused(f"--about повторяет его слова и не говорит, о чём они: {about!r}")
+    return about
+
+
+def c_ruling(st: Raw, a: argparse.Namespace) -> None:
+    n = max((int(cast(str, x["id"])[2:]) for x in lst(st, "rulings")), default=0) + 1
+    about = a.about or (cast(str, find(lst(st, "owner_asks"), "id", a.ask, "пункт для владельца")["what"]) if a.ask else None)
+    item: Raw = {"id": f"R-{n}", "at": when(a.at), "text": a.text, "about": ruling_about(a.text, about), "area": a.area}
+    if a.session:
+        card(st, a.session)
+        item["session"] = a.session
+    lst(st, "rulings").append(with_detail(until(item, a), a))
+
+
+DISPATCHER_LOG = SETTINGS.dispatcher_log
+DISPATCHER_NAME = SETTINGS.dispatcher_name   # the dispatcher session's title: how a newer file of it is recognised
+DISPATCHER_STALE = timedelta(minutes=15)
+
+
+def dispatcher_paths(logs: Sequence[str]) -> list[Path]:
+    """The listed files of the dispatcher's record, or the one default before any is listed."""
+    return [Path(x) for x in logs] or ([DISPATCHER_LOG] if DISPATCHER_LOG else [])
+
+
+def dispatcher_files(st: Raw) -> list[Path]:
+    return dispatcher_paths(cast(list[str], st.get("dispatcher_logs") or []))
+
+
+def dispatcher_lines(st: Raw) -> list[str]:
+    """Every listed file's lines; a record repeated in a resumed copy is counted once by the parsers' own ids."""
+    out: list[str] = []
+    for f in dispatcher_files(st):
+        try:
+            out += f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as e:
+            raise Refused(f"запись сессии диспетчера недоступна ({f}): {e.strerror}") from e
+    return out
+
+
+def dispatcher_stale(st: Raw) -> str | None:
+    """The listed record stopped while a newer file titled as the dispatcher exists: the tool reads the wrong record."""
+    files = [f for f in dispatcher_files(st) if f.exists()]
+    if not files:
+        return None
+    last = max(f.stat().st_mtime for f in files)
+    if datetime.now().timestamp() - last <= DISPATCHER_STALE.total_seconds():
+        return None
+    title = f'"customTitle":"{DISPATCHER_NAME}"'
+    newer = [f for f in files[-1].parent.glob("*.jsonl") if f not in files and f.stat().st_mtime > last
+             and title in f.read_text(encoding="utf-8", errors="replace").replace(" ", "")]
+    if not newer:
+        return None
+    return (f"‼ журнал диспетчера устарел: последняя запись {datetime.fromtimestamp(last):%H:%M}, свежее — {newer[0].name}; "
+            f"ctl.py dispatcher-log {newer[0]}")
+
+
+def c_dispatcher_log(st: Raw, a: argparse.Namespace) -> None:
+    f = Path(a.path).resolve()
+    if not f.is_file():
+        raise Refused(f"файл не найден: {f}")
+    logs = cast(list[str], st.setdefault("dispatcher_logs", []))
+    if str(f) in logs:
+        raise Refused(f"уже в списке: {f}")
+    logs.append(str(f))
+
+
+def sent_since(st: Raw) -> tuple[list[reconcile.Sent], set[str]]:
+    """The dispatcher's sent messages since the reconciliation start, and the ids already reconciled."""
+    r = st.get("reconciled")
+    if not isinstance(r, dict):
+        raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
+    sent = reconcile.parse_record(dispatcher_lines(st), datetime.fromisoformat(cast(str, r["since"])))
+    return sent, {cast(str, x["id"]) for x in cast(list[Raw], r["items"])}
+
+
+def no_overdue(st: Raw) -> None:
+    sent, done = sent_since(st)
+    late = reconcile.overdue(sent, done, datetime.now().astimezone())
+    if late:
+        first = late[0]
+        raise Refused(f"несверенных сообщений старше 30 минут: {len(late)}; первое — "
+                      f"{first.at.astimezone():%H:%M} → {first.to}: {first.summary!r}. Сначала ctl.py unrecorded")
+
+
+def owner_since(st: Raw) -> tuple[list[reconcile.Said], set[str]]:
+    """The owner's own messages since the last «проверено» (or the reconciliation start), and those already marked."""
+    r, ck = st.get("reconciled"), st.get("checked")
+    if not isinstance(r, dict):
+        raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
+    since = cast(Raw, ck)["at"] if isinstance(ck, dict) else cast(Raw, r)["since"]
+    said = reconcile.owner_messages(dispatcher_lines(st), datetime.fromisoformat(cast(str, since)))
+    o = st.get("owner_reconciled")
+    return said, {cast(str, x["id"]) for x in lst(cast(Raw, o), "items")} if isinstance(o, dict) else set()
+
+
+def no_unanswered(st: Raw) -> None:
+    said, done = owner_since(st)
+    left = reconcile.unanswered(said, done)
+    if left:
+        raise Refused(f"сообщений владельца без отметки: {len(left)}. Сначала ctl.py unanswered, затем ctl.py "
+                      "owner-reconcile НОМЕР --ask A-N | --ruling R-N | --decision D-N | --none")
+
+
+def no_stale_asks(st: Raw) -> None:
+    """Every open request is confirmed as still needed at each look; one made since the last look counts as confirmed."""
+    ck = st.get("checked")
+    if not isinstance(ck, dict):
+        return
+    prev = datetime.fromisoformat(cast(str, cast(Raw, ck)["at"]))
+    # >=: times are kept to the minute, so a confirmation in the minute of the last look still counts.
+    # every urgency alike, «whenever» too
+    stale = [cast(str, x["id"]) for x in lst(st, "owner_asks") if x["state"] == "open"
+             and datetime.fromisoformat(cast(str, x.get("confirmed") or x["since"])) < prev]
+    if stale:
+        ids = " ".join(stale)
+        raise Refused(f"открытые запросы не подтверждены с прошлой проверки: {', '.join(stale)}. Ещё нужны — "
+                      f"ctl.py still-open {ids}; уже не нужны — ctl.py close")
+
+
+def c_still_open(st: Raw, a: argparse.Namespace) -> None:
+    at = when(a.at)
+    for i in a.ids:
+        x = find(lst(st, "owner_asks"), "id", i, "пункт для владельца")
+        if x["state"] != "open":
+            raise Refused(f"{i} уже закрыт")
+        x["confirmed"] = at
+
+
+OWNER_REFS = {"ask": ("owner_asks", "пункт для владельца"), "ruling": ("rulings", "решение владельца"),
+              "decision": ("decisions", "решение")}
+
+
+def c_owner_reconcile(st: Raw, a: argparse.Namespace) -> None:
+    said, done = owner_since(st)
+    todo = reconcile.unanswered(said, done)
+    if a.ref.isdigit():
+        n = int(a.ref)
+        if not 1 <= n <= len(todo):
+            raise Refused(f"номера {n} нет: без отметки {len(todo)}")
+        hit = [todo[n - 1]]
+    else:
+        hit = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+        if len(hit) != 1:
+            raise Refused(f"{a.ref}: подходит {len(hit)} сообщений без отметки; назови номер из ctl.py unanswered")
+    handled: Raw = {"kind": "none"}
+    for kind, (section, noun) in OWNER_REFS.items():
+        ref = getattr(a, kind)
+        if ref:
+            x = find(lst(st, section), "id", ref, noun)
+            if kind == "ruling" and not x.get("about"):
+                raise Refused(f"у {ref} нет «о чём»: сначала ctl.py reword ruling {ref} --about …")
+            handled = {"kind": kind, "ref": ref}
+    if (a.slip is None) == (not a.no_slip):   # every message of his passes the question «did he point at a slip?»
+        raise Refused("владелец указал на промах? Нужно одно из двух: --slip S-N (сначала ctl.py slip …) или --no-slip")
+    s = hit[0]
+    item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "head": s.head, "handled": handled}
+    if a.slip:
+        find(cast(list[Raw], st.get("slips") or []), "id", a.slip, "промах")
+        item["slip"] = a.slip
+    o = cast(Raw, st.setdefault("owner_reconciled", {"items": []}))
+    lst(o, "items").append(item)
+
+
+def c_slip(st: Raw, a: argparse.Namespace) -> None:
+    """A slip the owner pointed at: whose, what, his words, what it cost, what holds it from repeating."""
+    slips = cast(list[Raw], st.setdefault("slips", []))
+    sid = next_id(slips, "S")
+    item: Raw = {"id": sid, "at": when(a.at), "who": a.who, "what": a.what, "said": a.said, "cost": a.cost, "fix": a.fix,
+                 "fix_kind": a.fix_kind}
+    if a.repeat:
+        find(slips, "id", a.repeat, "промах")
+        item["repeat"] = a.repeat
+    if a.ref:
+        item["ref"] = a.ref
+    failed = a.repeat and state_model.slip_states(parse_state(st).slips)[a.repeat] == "held"
+    slips.append(with_detail(item, a))
+    print(sid)
+    if failed:
+        print(f"\n!!! ОХРАНА НЕ СРАБОТАЛА: {a.repeat} было помечено «ограничено», а владелец указал на то же снова ({sid}).\n"
+              f"!!! Чини охрану, затем: ctl.py slip-guard {a.repeat} --what … --proof …")
+
+
+def c_slip_guard(st: Raw, a: argparse.Namespace) -> None:
+    """A real restriction now holds this slip: what refuses, and the command or test that shows it."""
+    find(cast(list[Raw], st.get("slips") or []), "id", a.id, "промах")["hold"] = {
+        "kind": "guarded", "what": a.holds, "proof": a.proof, "at": now_iso()}
+
+
+def c_slip_no_guard(st: Raw, a: argparse.Namespace) -> None:
+    find(cast(list[Raw], st.get("slips") or []), "id", a.id, "промах")["hold"] = {"kind": "no_guard", "why": a.reason, "at": now_iso()}
+
+
+def page_hash() -> str:
+    """The look of the owner's page: its template and styles, without the data."""
+    return hashlib.sha256(b"".join((Path(__file__).parent / f).read_bytes() for f in ("index.html", "owner-carbon.css"))).hexdigest()[:16]
+
+
+def c_page_accepted(st: Raw, a: argparse.Namespace) -> None:
+    cast(list[Raw], st.setdefault("page_accepted", [])).append({"at": now_iso(), "by": a.judge, "verdict": a.verdict, "hash": page_hash()})
+
+
+def page_unaccepted(st: Raw) -> str | None:
+    """Who has not accepted the page as it looks now; None when both the advisor and the plain-user check did."""
+    h = page_hash()
+    seen = {p.by for p in parse_state(st).page_accepted if p.hash == h}
+    left = [w for k, w in (("advisor", "советник по интерфейсу"), ("user", "проверка глазами пользователя")) if k not in seen]
+    return (f"вид страницы изменился после приёмки, не принимали: {', '.join(left)} — после прохода: "
+            "ctl.py page-accepted --by advisor|user --verdict …") if left else None
+
+
+def c_watcher(st: Raw, a: argparse.Namespace) -> None:
+    """The list a fresh dispatcher raises its background watchers from; the tool itself runs none of them."""
+    ws = cast(list[Raw], st.setdefault("watchers", []))
+    old = [w for w in ws if w["name"] == a.name]
+    if a.action == "remove" and not old:
+        raise Refused(f"сторожа {a.name} в списке нет")
+    if a.action == "add" and not (a.cmd_line and a.watches):
+        raise Refused("watcher add: нужны --cmd и --why")
+    ws[:] = [w for w in ws if w["name"] != a.name]   # add replaces a watcher of the same name
+    if a.action == "add":
+        ws.append({"name": a.name, "cmd": a.cmd_line, "why": a.watches})
+    print("ok")
+
+
+def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
+    if a.start:
+        st.setdefault("reconciled", {"since": when(a.start), "items": []})
+        cast(Raw, st["reconciled"])["since"] = when(a.start)
+        return
+    if not a.ref or (a.decision is None) == (not a.none):
+        raise Refused("нужно: reconcile НОМЕР|ЧЧ:ММ --decision D-N | --none, или reconcile --start ЧЧ:ММ")
+    sent, done = sent_since(st)
+    todo = reconcile.pending(sent, done)
+    rec_items = lst(cast(Raw, st["reconciled"]), "items")
+    marked = [x for x in rec_items if a.ref in (f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M}",
+                                                f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M:%S}")]
+    if not a.ref.isdigit() and len(marked) == 1:  # correcting an earlier mark: kept, with when it changed
+        if a.decision:
+            find(lst(st, "decisions"), "id", a.decision, "решение")
+            marked[0]["decision"] = a.decision
+        else:
+            marked[0].pop("decision", None)
+        marked[0]["changed"] = now_iso()
+        return
+    if a.ref.isdigit():
+        n = int(a.ref)
+        if not 1 <= n <= len(todo):
+            raise Refused(f"номера {n} нет: несверенных {len(todo)}")
+        hit = [todo[n - 1]]
+    else:
+        hit = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+        if len(hit) != 1:
+            raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
+    if a.decision:
+        find(lst(st, "decisions"), "id", a.decision, "решение")
+    s = hit[0]
+    item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "to": s.to, "summary": s.summary}
+    if a.decision:
+        item["decision"] = a.decision
+    lst(cast(Raw, st["reconciled"]), "items").append(item)
+
+
+# ---------- agents' deadlines ----------
+
+TRACKER = SETTINGS.tracker
+TIMING_CMDS = {"review", "timing", "task", "task-start", "task-done", "task-more", "task-cause", "measure", "track"}
+
+
+def timing_raw(st: Raw) -> Raw:
+    t = st.get("timing")
+    if not isinstance(t, dict):
+        raise Refused("сроки не начаты: ctl.py timing --start ЧЧ:ММ (с какого времени спрашивать о сообщениях)")
+    return cast(Raw, t)
+
+
+def task_raw(st: Raw, tid: str) -> Raw:
+    return find(lst(timing_raw(st), "tasks"), "id", tid, "задача")
+
+
+def next_id(items: list[Raw], prefix: str) -> str:
+    return f"{prefix}-{max((int(cast(str, x['id'])[2:]) for x in items), default=0) + 1}"
+
+
+def c_timing(st: Raw, a: argparse.Namespace) -> None:
+    t = st.get("timing")
+    if not isinstance(t, dict):
+        if not a.start:
+            raise Refused("первый запуск: ctl.py timing --start ЧЧ:ММ")
+        t = st["timing"] = {"since": when(a.start), "threshold": 0.25, "tasks": [], "causes": [], "measures": [],
+                            "marks": []}
+    elif a.start:
+        cast(Raw, t)["since"] = when(a.start)
+    if a.threshold is not None:
+        cast(Raw, t)["threshold"] = a.threshold
+    if a.review_hours is not None:
+        cast(Raw, t)["review_hours"] = a.review_hours
+    if a.split_minutes is not None:
+        cast(Raw, t)["split_minutes"] = a.split_minutes
+    if a.checkin_every is not None:
+        cast(Raw, t)["checkin_every"] = a.checkin_every
+
+
+def c_review(st: Raw, a: argparse.Namespace) -> None:
+    """A look through a session's order of work with minutes: what was found, how many speed-ups taken."""
+    item: Raw = {"at": when(a.at), "session": a.session, "found": a.found, "taken": a.taken}
+    if a.decision:
+        find(lst(st, "decisions"), "id", a.decision, "решение")
+        item["decision"] = a.decision
+    cast(list[Raw], timing_raw(st).setdefault("reviews", [])).append(with_detail(item, a))
+
+
+def messages(st: Raw) -> tuple[list[reconcile.Sent], list[reconcile.Heard], set[str]]:
+    """The dispatcher's sent messages and the sessions' messages since the deadlines start, and the marked ids."""
+    t = timing_raw(st)
+    since = datetime.fromisoformat(cast(str, t["since"]))
+    lines = dispatcher_lines(st)
+    return (reconcile.parse_record(lines, since), reconcile.heard_messages(lines, since),
+            {cast(str, x["id"]) for x in lst(t, "marks")})
+
+
+Pending = reconcile.Sent | reconcile.Heard
+
+
+def untracked(st: Raw) -> list[Pending]:
+    """Sent messages not marked, and sessions' messages after their running task's last touch; oldest first."""
+    auto_track(st)
+    sent, heard, done = messages(st)
+    tm = parse_state(st).timing
+    assert tm is not None
+    out: list[Pending] = [s for s in sent if s.id not in done] + timing.unheard(heard, tm)
+    return sorted(out, key=lambda m: m.at)
+
+
+def describe(m: Pending) -> str:
+    if isinstance(m, reconcile.Sent):
+        return f"{m.at.astimezone():%H:%M:%S} → {m.to}: {m.summary}"
+    return f"{m.at.astimezone():%H:%M:%S} ← {m.who}: {m.head}"
+
+
+def pick(todo: list[Pending], ref: str) -> Pending:
+    if ref.isdigit():
+        n = int(ref)
+        if not 1 <= n <= len(todo):
+            raise Refused(f"номера {n} нет: без отметки {len(todo)}")
+        return todo[n - 1]
+    hit = [m for m in todo if ref in (f"{m.at.astimezone():%H:%M}", f"{m.at.astimezone():%H:%M:%S}")]
+    if len(hit) != 1:
+        raise Refused(f"{ref}: подходит {len(hit)} сообщений без отметки; назови номер из ctl.py untracked")
+    return hit[0]
+
+
+def mark(st: Raw, m: Pending, task: str | None) -> None:
+    item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds")}
+    if isinstance(m, reconcile.Sent):
+        item |= {"kind": "sent", "who": m.to, "summary": m.summary}
+    else:
+        item |= {"kind": "heard", "who": m.who, "summary": m.head}
+    if task:
+        task_raw(st, task)
+        item["task"] = task
+    lst(timing_raw(st), "marks").append(item)
+
+
+def timing_holes(st: Raw) -> list[str]:
+    """Everything about deadlines the dispatcher still owes, in words; empty when nothing blocks a check."""
+    tm = parse_state(st).timing
+    if tm is None:
+        return ["сроки не начаты: ctl.py timing --start ЧЧ:ММ"]
+    now = datetime.now().astimezone()
+    holes = [f"сообщение без отметки старше 30 минут: {describe(m)} — ctl.py track N --task T-N | --none "
+             "(сессия сообщила о конце — ctl.py task-done)" for m in untracked(st) if now - m.at > reconcile.GRACE]
+    holes += [f"{t.id} ({t.session}): оценка истекла в {timing.deadline(t):%H:%M}, а факта нет — ctl.py task-done "
+              f"{t.id} или task-more {t.id} --minutes N --why …" for t in timing.overrun(tm.tasks, now)]
+    holes += [f"{t.id} ({t.session}): закончена в {t.phase.ended.astimezone():%H:%M}, приёмки нет — ctl.py task-accept "
+              f"{t.id} --answer Q-N «…» | --na Q-N «не применимо: …»" for t in tm.tasks
+              if isinstance(t.phase, timing.Finished) and t.answers is not None and t.accepted is None
+              and now - t.phase.ended > reconcile.GRACE]
+    holes += [f"{t.id} ({t.session}): шаг {k} отмечен, а сверки по ходу после него нет — ctl.py checkin {t.id} --step {k} "
+              f"--msg N --answer Q-N «…»" for t, k in timing.no_checkin(tm, now)]
+    holes += [f"{t.id} ({t.session}): поставлена в {t.asked.astimezone():%H:%M}, начало не отмечено — ctl.py "
+              f"task-start {t.id} или task-done {t.id} --cut …" for t in timing.not_started(tm.tasks, now)]
+    holes += [f"{session}: порядок действий не разбирался после {t.id} (разошлось, закончена "
+              f"{t.phase.ended.astimezone():%d.%m %H:%M}) — ctl.py review {session} --found … --taken N"
+              for session, t in timing.unreviewed(tm, now) if isinstance(t.phase, timing.Finished)]
+    holes += [f"{t.id} ({t.session}): разошлось на {timing.minutes(d)} мин, причина не записана — ctl.py task-cause "
+              f"{t.id} --text …" for t in timing.uncaused(tm.tasks, tm.threshold) if (d := timing.deviation(t))]
+    return holes
+
+
+def other_holes(st: Raw) -> list[str]:
+    """What untracked lists besides the sessions' messages: «прочего не внесено»."""
+    now = datetime.now().astimezone()
+    holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
+    holes += stale_cards(st) + behind.holes(parse_state(st), now) + redchecks.holes(parse_state(st), now)
+    rs = parse_state(st).rounds
+    if rs is not None and rounds.due(rs):
+        holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
+    if rs is not None and (dh := rounds.draw_hole(rs, now)):
+        holes.append(dh)
+    return holes
+
+
+def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
+    """What keeps an hourly notice from being taken: other holes, unreconciled sent messages, unmarked owner's ones."""
+    sent, done = sent_since(st)
+    out = [f"не сверено: {x.at.astimezone():%H:%M} → {x.to}: {x.summary}" for x in reconcile.pending(sent, done)]
+    owner = [f"владелец без отметки: {x.at.astimezone():%H:%M}: {x.head}" for x in reconcile.unanswered(*owner_since(st))]
+    return other_holes(st), out, owner
+
+
+def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
+    """The hourly notice starts: its first line says if the previous one was never taken."""
+    t = parse_state(st).tick
+    if t is not None and t.accept is None:
+        print(f"‼ прошлый тик ({t.at.astimezone():%H:%M}) не принят: ctl.py tick-status, затем ctl.py tick-accept")
+    st["tick"] = {"at": now_iso()}
+
+
+def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
+    t = parse_state(st).tick
+    if t is None or t.accept is not None:
+        raise Refused("нечего принимать: тик не открыт или уже принят")
+    left = [x for part in tick_left(st) for x in part]
+    if not left:
+        cast(Raw, st["tick"])["accept"] = {"kind": "clean", "at": now_iso()}
+        return
+    if not a.why:
+        raise Refused(f"тик не принят, не внесено {len(left)}:\n" + "\n".join(f"  — {x}" for x in left)
+                      + "\nвнеси или прими в обход: ctl.py tick-accept --why «почему» (уйдёт в реестр промахов)")
+    slips = cast(list[Raw], st.setdefault("slips", []))
+    sid = next_id(slips, "S")
+    slips.append({"id": sid, "at": now_iso(), "who": "диспетчер",
+                  "what": f"часовой тик {t.at.astimezone():%H:%M} принят в обход, не внесено {len(left)}: {a.why}",
+                  "said": "(слов владельца нет: обход стража тика)", "cost": "; ".join(left[:3]),
+                  "fix": "—", "fix_kind": "word"})
+    cast(Raw, st["tick"])["accept"] = {"kind": "bypass", "at": now_iso(), "why": a.why, "slip": sid}
+    print(sid)
+
+
+def no_timing_holes(st: Raw) -> None:
+    holes = timing_holes(st)
+    if holes:
+        raise Refused(f"сроки: не внесено {len(holes)}; первое — {holes[0]}. Весь список — ctl.py untracked")
+
+
+def stale_cards(st: Raw) -> list[str]:
+    """A session wrote after its card last changed: its step, wait, request or end may be missing from the page."""
+    _, heard, _ = messages(st)
+    now = datetime.now().astimezone()
+    out = []
+    for name, c in sessions(st).items():
+        upd = datetime.fromisoformat(cast(str, c["updated"]))
+        late = [h for h in heard if h.who == name and h.at > upd and now - h.at > reconcile.GRACE]
+        if late:
+            out.append(f"карточка {name} не менялась после её сообщения в {late[-1].at.astimezone():%H:%M} "
+                       f"({late[-1].head!r}) — внеси шаг, ожидание, запрос или конец; если вносить нечего, "
+                       f"ctl.py session {name}")
+    return out
+
+
+def no_stale_cards(st: Raw) -> None:
+    stale = stale_cards(st)
+    if stale:
+        raise Refused(f"карточек не обновлено: {len(stale)}; первая — {stale[0]}")
+
+
+def later_raw(st: Raw) -> Raw:
+    return cast(Raw, st.setdefault("later", {"items": [], "happened": []}))
+
+
+def merged_number(a: argparse.Namespace) -> None:
+    if a.when == "merged" and not (a.text or "").isdigit():
+        raise Refused("для merged нужен номер работы цифрами (--text 4238): хранилище кода спрашивается по номеру")
+    if a.when == "limit" and not ((a.text or "").isdigit() and 1 <= int(a.text) <= 100):
+        raise Refused("для limit нужен порог недельного лимита цифрами, процент (--text 30)")
+
+
+def c_defer(st: Raw, a: argparse.Namespace) -> None:
+    merged_number(a)
+    items = lst(later_raw(st), "items")
+    wid = next_id(items, "W")
+    items.append(with_detail({"id": wid, "at": when(a.at), "what": a.what, "who": a.who, "when": a.when,
+                              "text": a.text or WHENS[a.when], "notes": []}, a))
+    print(wid)
+
+
+def c_defer_close(st: Raw, a: argparse.Namespace) -> None:
+    x = find(lst(later_raw(st), "items"), "id", a.id, "отложенное")
+    if "closed" in x:
+        raise Refused(f"{a.id} уже закрыто")
+    if (a.drop is None) == (not a.done):
+        raise Refused("нужно --done или --drop «почему снято»")
+    x["closed"] = when(a.at)
+    if a.drop:
+        x["dropped"] = a.drop
+
+
+def c_defer_wait(st: Raw, a: argparse.Namespace) -> None:
+    x = find(lst(later_raw(st), "items"), "id", a.id, "отложенное")
+    if "closed" in x:
+        raise Refused(f"{a.id} уже закрыто")
+    lst(x, "notes").append({"at": when(a.at), "why": a.why})
+
+
+def c_happened(st: Raw, a: argparse.Namespace) -> None:
+    lst(later_raw(st), "happened").append({"at": when(a.at), "kind": a.kind, "text": a.text or WHENS[a.kind]})
+
+
+def c_defer_move(st: Raw, a: argparse.Namespace) -> None:
+    """The condition came but the work still waits for something else: a new condition, counted from now, and why."""
+    merged_number(a)
+    x = find(lst(later_raw(st), "items"), "id", a.id, "отложенное")
+    if "closed" in x:
+        raise Refused(f"{a.id} уже закрыто")
+    at = when(a.at)
+    x.update({"when": a.when, "text": a.text or WHENS[a.when], "moved": at})
+    lst(x, "notes").append({"at": at, "why": a.why})
+
+
+def c_pause(st: Raw, a: argparse.Namespace) -> None:
+    cast(list[Raw], later_raw(st).setdefault("pause", [])).append({"at": when(a.at), "on": a.state == "on", "said": a.said})
+
+
+def later_holes(st: Raw) -> list[str]:
+    parsed = parse_state(st)
+    lt = parsed.later
+    if lt is None:
+        return []
+    heard: dict[str, list[datetime]] = {}
+    try:
+        for m in messages(st)[1]:
+            heard.setdefault(m.who, []).append(m.at)
+    except Refused:   # no record of the dispatcher's session to read: «session is up» is then seen only by a mark
+        pass
+    return [f"{d.id}: «{d.what}» ждало условия «{WHENS[d.when]}: {d.text}», оно наступило "
+            f"{m.astimezone():%d.%m %H:%M} — ctl.py defer-close {d.id} --done | --drop …, "
+            f"defer-move {d.id} --when … --why …, или defer-wait {d.id} --why …"
+            for d, m in deferred.overdue(lt, datetime.now().astimezone(), deferred.task_starts(parsed), heard)]
+
+
+def reports(st: Raw) -> list[Raw]:
+    return cast(list[Raw], st.setdefault("reports", []))
+
+
+def report(st: Raw, rid: str) -> Raw:
+    return find(reports(st), "id", rid, "отчёт")
+
+
+def last_round(x: Raw) -> Raw:
+    if not lst(x, "rounds"):
+        raise Refused(f"{x['id']}: кругов чтения ещё нет — ctl.py report-read {x['id']} --returned …")
+    return lst(x, "rounds")[-1]
+
+
+def c_report(st: Raw, a: argparse.Namespace) -> None:
+    rid = next_id(reports(st), "P")
+    reports(st).append(with_detail({"id": rid, "session": a.session, "feature": a.feature, "path": a.path,
+                                    "rounds": []}, a))
+    print(rid)
+
+
+def c_report_read(st: Raw, a: argparse.Namespace) -> None:
+    given = answers_from(a)
+    by_ham = hamster_ids(st) if report(st, a.id)["feature"] in GATED else frozenset()  # others answer in words
+    if any(g["q"] in by_ham for g in given):
+        raise Refused(f"у отчёта на {', '.join(sorted(by_ham))} отвечает только проверка глазами пользователя: "
+                      f"ctl.py report-hamster {a.id} …")
+    need(st, "accept", given, f"круг чтения {a.id}", skip=by_ham)
+    lst(report(st, a.id), "rounds").append({"read": when(a.at), "returned": a.returned, "answers": given})
+
+
+def c_report_evidence(st: Raw, a: argparse.Namespace) -> None:
+    """What the person sees, shown: a screen recording with the event tape and the path file; or why there is none."""
+    x = report(st, a.id)
+    if a.none:
+        if a.recording or a.path:
+            raise Refused("либо запись и путь, либо --none с причиной")
+        x["evidence"] = {"none": a.none}
+        return
+    if not (a.recording and a.path):
+        raise Refused("нужны оба: --recording <запись экрана> и --path <файл пути человека>; или --none «почему записи нет»")
+    for f in (a.recording, a.path):
+        if not Path(f).is_file():
+            raise Refused(f"файла нет: {f}")
+    x["evidence"] = {"recording": a.recording, "path": a.path}
+
+
+def c_report_fixed(st: Raw, a: argparse.Namespace) -> None:
+    r = last_round(report(st, a.id))
+    r["fixed"], r["fixed_at"] = a.fixed, datetime.now().astimezone().isoformat()  # to the microsecond: compared with a check
+
+
+def c_report_accept(st: Raw, a: argparse.Namespace) -> None:
+    x = report(st, a.id)
+    r = last_round(x)
+    bf = parse_state(st).behind.get(cast(str, x["session"]))
+    if bf is not None and not bf.clean:  # no way round: a report is not handed over on work that collides with main
+        raise Refused(f"{a.id}: {behind.fact(parse_state(st), cast(str, x['session']))} — отчёт не принимается, пока работа "
+                      "не сведена с основной версией")
+    if "evidence" not in x:
+        raise Refused(f"{a.id}: нет записи экрана и пути человека — ctl.py report-evidence {a.id} --recording … --path … "
+                      "(или --none «почему записи нет»)")
+    gated = x["feature"] in GATED
+    hams = lst(x, "hamster") if "hamster" in x else []
+    if gated and not hams:  # the three features under the owner's rule; for the rest the check is optional
+        raise Refused(f"{a.id}: проверки глазами пользователя нет — навык hamster-check, затем ctl.py report-hamster {a.id} …")
+    if hams:
+        ham = hams[-1]
+        if ham["verdict"] == "not_ok":
+            raise Refused(f"{a.id}: проверка глазами пользователя — «не нормально»: {ham.get('main')}. Сессия меняет "
+                          "поведение, проверка прогоняется заново")
+        changed = max(datetime.fromisoformat(cast(str, t)) for t in (r["read"], r.get("fixed_at") or r["read"]))
+        if gated and datetime.fromisoformat(cast(str, ham["at"])) < changed:
+            raise Refused(f"{a.id}: проверка глазами пользователя старше последнего круга или правок — прогнать заново")
+    if gated and any(g["q"] in hamster_ids(st) for g in answers_from(a)):
+        raise Refused(f"у отчёта на {', '.join(sorted(hamster_ids(st)))} отвечает только проверка глазами пользователя")
+    no_na(st, answers_from(a))
+    answers = cast(list[Raw], r.setdefault("answers", []))
+    answers[:] = [x for x in answers if x["q"] not in {g["q"] for g in answers_from(a)}] + answers_from(a)
+    qs = parse_state(st).questions
+    left = questions.unanswered_for_report(qs, [questions.Answer(cast(str, x["q"]), cast(str | None, x.get("text")),
+                                                                 cast(str | None, x.get("na"))) for x in answers])
+    if left:
+        texts = {q.id: q.text for q in qs}
+        raise Refused(f"{a.id}: к показу не принять без настоящего ответа (не «не применимо») на "
+                      + "; ".join(f"{i} «{texts[i]}»" for i in left) + " — --answer Q-N «…»")
+    r["accepted"] = when(a.at)
+
+
+def c_report_shown(st: Raw, a: argparse.Namespace) -> None:
+    x = report(st, a.id)
+    last_round(x)
+    x["shown"] = when(a.at)
+
+
+def c_report_answer(st: Raw, a: argparse.Namespace) -> None:
+    x = report(st, a.id)
+    if "shown" not in x:
+        raise Refused(f"{a.id} ещё не показан владельцу — ctl.py report-shown {a.id}")
+    x["answer"] = a.answer
+    if a.approved:
+        x["approved"] = when(a.at)
+
+
+CORRECT = {"decision": lambda st: (lst(st, "decisions"), "id"), "ask": lambda st: (lst(st, "owner_asks"), "id"),
+           "ruling": lambda st: (lst(st, "rulings"), "id"), "milestone": lambda st: (lst(st, "milestones"), "text"),
+           "task": lambda st: (lst(timing_raw(st), "tasks"), "id"),
+           "deferred": lambda st: (lst(later_raw(st), "items"), "id"), "report": lambda st: (reports(st), "id")}
+
+
+def c_correct(st: Raw, a: argparse.Namespace) -> None:
+    """Withdrawn or corrected: kept beside the record, which is never rewritten (a lie fixed silently is still a lie)."""
+    if a.on != "chat":
+        items, key = CORRECT[a.on](st)
+        find(items, key, a.ref, "запись")
+    elif re.search(r"(?i)\bвладел", a.ref):
+        raise Refused("«где сказано» читает сам владелец: не «сообщение владельцу о…», а «сообщение вам о…»")
+    cast(list[Raw], st.setdefault("corrections", [])).append(
+        with_detail({"at": when(a.at), "on": a.on, "ref": a.ref, "was": a.was, "is": a.is_, "source": a.source}, a))
+
+
+QUESTIONS = SETTINGS.questions
+QUESTION_CMDS = {"question-add", "question-reword", "question-retire", "question-set"}
+
+
+def questions_raw(st: Raw) -> list[Raw]:
+    return cast(list[Raw], st.setdefault("questions", []))
+
+
+def answers_from(a: argparse.Namespace) -> list[Raw]:
+    """--answer Q-N «text» and --na Q-N «why it does not apply», any number, each question once."""
+    out: list[Raw] = [{"q": q, "text": t} for q, t in a.answer or []] + [{"q": q, "na": t} for q, t in a.na or []]
+    ids = [cast(str, x["q"]) for x in out]
+    if len(ids) != len(set(ids)):
+        raise Refused("на один вопрос — один ответ")
+    for x in out:
+        plain(cast(str, x.get("text") or x.get("na")), "answer")
+    return out
+
+
+def need(st: Raw, stage: str, given: list[Raw], where: str, *, skip: frozenset[str] = frozenset()) -> None:
+    """Every question of this stage answered (those in `skip` are answered elsewhere), none «n/a» where it is barred."""
+    qs = [q for q in parse_state(st).questions if q.id not in skip]
+    no_na(st, given)
+    known = {q.id for q in qs}
+    unknown = [cast(str, x["q"]) for x in given if x["q"] not in known]
+    if unknown:
+        raise Refused(f"таких вопросов нет: {', '.join(unknown)} — список: ctl.py questions")
+    left = questions.missing(qs, cast(questions.Stage, stage),
+                             [questions.Answer(cast(str, x["q"]), cast(str | None, x.get("text")), cast(str | None, x.get("na")))
+                              for x in given])
+    if left:
+        texts = {q.id: q.text for q in qs}
+        raise Refused(f"{where}: нет ответа на {len(left)} вопросов — " + "; ".join(f"{i} «{texts[i]}»" for i in left)
+                      + ". Ответ --answer Q-N «…» или --na Q-N «не применимо: …»")
+
+
+def no_na(st: Raw, given: list[Raw]) -> None:
+    barred = {q.id: q.text for q in parse_state(st).questions if q.no_na}
+    bad = [cast(str, x["q"]) for x in given if "na" in x and x["q"] in barred]
+    if bad:
+        raise Refused("на эти вопросы «не применимо» не принимается: " + "; ".join(f"{i} «{barred[i]}»" for i in bad))
+
+
+def hamster_ids(st: Raw) -> frozenset[str]:
+    return frozenset(q.id for q in parse_state(st).questions if q.by_hamster and q.retired is None)
+
+
+def c_question_set(st: Raw, a: argparse.Namespace) -> None:
+    x = find(questions_raw(st), "id", a.id, "вопрос")
+    if not (a.no_na or a.hamster or a.during or a.decide or a.decide_no_na):
+        raise Refused("нужно --no-na, --hamster, --during, --decide и/или --decide-no-na")
+    if a.decide or a.decide_no_na:
+        x["decide"] = True
+    if a.decide_no_na:
+        x["decide_no_na"] = True
+    if a.during:
+        x["during"] = True
+    if a.no_na:
+        x["no_na"] = True
+    if a.hamster:
+        x["by_hamster"] = True
+
+
+def c_checkin(st: Raw, a: argparse.Namespace) -> None:
+    """Mid-task check against the «during» questions, in the session's words: refused without its message."""
+    x = task_raw(st, a.id)
+    not_behind(st, cast(str, x["session"]))
+    steps = lst(x, "steps") if "steps" in x else []
+    if not 1 <= a.step <= len(steps) or "done" not in steps[a.step - 1]:
+        raise Refused(f"{a.id}: сверка — на границе отмеченного шага; шаг {a.step} не отмечен (ctl.py task-step)")
+    if a.msg == "last-round":   # the session's latest КРУГ answer after this step was marked
+        _, heard, _ = messages(st)
+        since = datetime.fromisoformat(cast(str, steps[a.step - 1]["done"]))
+        kinds = heard_kinds(st)
+        hit = [h for h in heard if h.who == x["session"] and h.at >= since and heard_kind(h, kinds) == "round"]
+        if not hit:
+            raise Refused(f"ответа сессии {x['session']} вида КРУГ после шага {a.step} ({since.astimezone():%H:%M}) нет — "
+                          f"ctl.py incoming {x['session']} --kind круг")
+        m = max(hit, key=lambda h: h.at)
+    elif a.msg.isdigit():
+        m = pick(untracked(st), a.msg)
+    else:  # by time: a message of the session already marked counts too (steps marked at once, one message for all)
+        _, heard, _ = messages(st)
+        hit = [h for h in heard if h.who == x["session"]
+               and a.msg in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]
+        if len(hit) != 1:
+            raise Refused(f"{a.msg}: сообщений сессии {x['session']} с таким временем — {len(hit)}")
+        m = hit[0]
+    if not isinstance(m, reconcile.Heard) or m.who != x["session"]:
+        raise Refused(f"сверка опирается на сообщение самой сессии {x['session']}, а {a.msg} — не её")
+    given = answers_from(a)
+    no_na(st, given)
+    qs = parse_state(st).questions
+    unknown = [g["q"] for g in given if g["q"] not in {q.id for q in qs}]
+    if unknown:
+        raise Refused(f"таких вопросов нет: {', '.join(map(str, unknown))}")
+    left = [q.id for q in qs if q.during and q.retired is None and q.id not in {g["q"] for g in given}]
+    if left:
+        raise Refused("сверка по ходу: нет ответа на " + "; ".join(f"{q.id} «{q.text}»" for q in qs if q.id in left))
+    cast(list[Raw], x.setdefault("checkins", [])).append({"at": when(None), "step": a.step, "msg": m.id, "answers": given})
+    if m.id not in {y["id"] for y in lst(timing_raw(st), "marks")}:
+        mark(st, m, a.id)
+
+
+HAMSTER_DIR = SETTINGS.hamster_dir
+
+
+def c_report_hamster(st: Raw, a: argparse.Namespace) -> None:
+    """The plain-user check's verdict on a report; the path file is copied beside the tool, out of temp folders."""
+    x = report(st, a.id)
+    if a.verdict == "not_applicable" and not a.why:
+        raise Refused("«не применимо» — только с причиной: --why «человек ничего не видит и не нажимает»")
+    if a.verdict != "not_applicable" and not a.main:
+        raise Refused("нужна строка «главное» из ответа дословно: --main «…»")
+    src = Path(a.path)
+    if not src.is_file():
+        raise Refused(f"файла пути нет: {a.path}")
+    missing = [f for f in a.shot or [] if not Path(f).is_file()]
+    if missing:
+        raise Refused(f"снимков нет: {', '.join(missing)}")
+    at = datetime.now().astimezone().isoformat()   # to the microsecond: a fix in the same minute must still outdate it
+    HAMSTER_DIR.mkdir(exist_ok=True)
+    dst = HAMSTER_DIR / f"{a.id}-{datetime.fromisoformat(at):%Y%m%d-%H%M}-{src.name}"
+    dst.write_bytes(src.read_bytes())
+    item: Raw = {"at": at, "verdict": a.verdict, "path": str(dst), "shots": list(a.shot or [])}
+    for k, v in (("main", a.main), ("why_na", a.why), ("detail", a.detail)):
+        if v:
+            item[k] = v
+    cast(list[Raw], x.setdefault("hamster", [])).append(item)
+
+
+def c_question_add(st: Raw, a: argparse.Namespace) -> None:
+    qs = questions_raw(st)
+    qid = next_id(qs, "Q")
+    item: Raw = {"id": qid, "text": a.text, "stage": a.stage, "added": when(a.at), "history": []}
+    if a.covered_by:
+        item["covered_by"] = a.covered_by
+    if a.report:
+        item["report"] = True
+    qs.append(with_detail(item, a))
+    print(qid)
+
+
+def c_question_reword(st: Raw, a: argparse.Namespace) -> None:
+    x = find(questions_raw(st), "id", a.id, "вопрос")
+    lst(x, "history").append({"at": when(a.at), "was": x["text"], "why": a.why})
+    x["text"] = a.text
+
+
+def c_question_retire(st: Raw, a: argparse.Namespace) -> None:
+    x = find(questions_raw(st), "id", a.id, "вопрос")
+    if "retired" in x:
+        raise Refused(f"{a.id} уже снят")
+    x["retired"], x["retired_why"] = when(a.at), a.why
+
+
+def c_task_unaccepted(st: Raw, a: argparse.Namespace) -> None:
+    """Finished tasks closed without an acceptance: one reason, one slip for all of them, never an acceptance."""
+    if not a.why:
+        raise Refused("нужно --why «почему их не принять по вопросам»")
+    xs = [task_raw(st, i) for i in a.ids]
+    for i, x in zip(a.ids, xs):
+        if "ended" not in x or "cut" in x:
+            raise Refused(f"{i}: закрыть без приёмки можно только законченную задачу")
+        if "accepted" in x:
+            raise Refused(f"{i} уже принята")
+    slips = cast(list[Raw], st.setdefault("slips", []))
+    sid = next_id(slips, "S")
+    slips.append({"id": sid, "at": now_iso(), "who": "диспетчер", "what": f"закрыты без приёмки: {', '.join(a.ids)} — {a.why}",
+                  "said": "(слов владельца нет: задачи закрыты без приёмки)", "cost": "приёмочные вопросы по ним не заданы",
+                  "fix": "—", "fix_kind": "word"})
+    for x in xs:
+        x["accepted"] = {"at": now_iso(), "answers": [], "stale": f"закрыта без приёмки ({sid}): {a.why}"}
+    print(sid)
+
+
+def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
+    x = task_raw(st, a.id)
+    if "ended" not in x or "cut" in x:
+        raise Refused(f"{a.id}: принять можно только законченную задачу")
+    if "accepted" in x:
+        raise Refused(f"{a.id} уже принята")
+    if a.stale:   # an honest close with a reason, not an acceptance: only when the session has no card any more
+        if any(s.name == x["session"] for s in parse_state(st).sessions):
+            raise Refused(f"{a.id}: у сессии {x['session']} есть карточка — задачу принимают обычным порядком")
+        if not a.stale_why:
+            raise Refused("--stale: нужно --why «почему принимать уже нечего»")
+        x["accepted"] = {"at": when(a.at), "answers": [], "stale": a.stale_why}
+        return
+    given = answers_from(a)
+    need(st, "accept", given, f"приёмка {a.id}")
+    x["accepted"] = {"at": when(a.at), "answers": given}
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def rounds_raw(st: Raw) -> Raw:
+    return cast(Raw, st.setdefault("rounds", {"items": []}))
+
+
+def open_draw(st: Raw) -> Raw:
+    rs = parse_state(st).rounds
+    if rs is None or not rs.draws:
+        raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
+    if rounds.open_draw(rs) is None:
+        raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw")
+    return cast(list[Raw], rounds_raw(st)["draws"])[-1]
+
+
+RNG = random.Random(int(seed)) if (seed := os.environ.get("CONTROL_SEED")) else random.Random()   # a test fixes the seed
+
+
+def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
+    """Three questions by lot from the list in force, for every session working now."""
+    parsed = parse_state(st)
+    if parsed.rounds and (d := rounds.open_draw(parsed.rounds)):
+        raise Refused(f"прошлый жребий ({', '.join(d.questions)}) не закрыт; не спрошены: {', '.join(rounds.not_asked(parsed.rounds, d))}")
+    live = [q for q in parsed.questions if q.retired is None]
+    who = behind.working(parsed)
+    if not live or not who:
+        raise Refused("тянуть не из чего или некого спрашивать: нужен действующий вопрос и работающая сессия")
+    at = when(a.at)
+    last = max([d.at for d in parsed.rounds.draws] + [x.at for x in parsed.rounds.items] if parsed.rounds else [], default=None)
+    if last is not None and datetime.fromisoformat(at) < last:
+        raise Refused(f"жребий раньше последнего жребия или круга ({last.astimezone():%d.%m %H:%M}): прошлый круг закрыл бы его")
+    picked = rounds.draw(live, RNG)
+    cast(list[Raw], rounds_raw(st).setdefault("draws", [])).append(
+        {"at": at, "questions": [q.id for q in picked], "sessions": who, "skips": [], "texts": [q.text for q in picked]})
+    print(" ".join(q.id for q in picked))
+    print(f"спросить: {', '.join(who)}")
+    print("Сообщение сессиям — дословно, вопросы не менять (своё — отдельной строкой после них):\n")
+    print(rounds.message([q.text for q in picked]))
+
+
+def asked_verbatim(st: Raw, d: Raw, sessions: list[str]) -> None:
+    """A round counts only if the dispatcher's message to the session after the draw carries every question word for word."""
+    texts = cast(list[str], d.get("texts") or [])
+    if not texts:   # a draw made before the texts were kept
+        return
+    since = datetime.fromisoformat(cast(str, d["at"]))
+    for name in sessions:
+        mine = [m for m in messages(st)[0] if m.to == name and m.at >= since]
+        if not mine:
+            raise Refused(f"{name}: твоего сообщения ей после жребия нет — вопросы не заданы")
+        bad = min((rounds.reworded(texts, m.text) for m in mine), key=len)
+        if bad:
+            raise Refused(f"{name}: вопросы заданы не дословно ({len(bad)} из {len(texts)}). " + " ".join(
+                f"Нужно: «{t}» — в сообщении: «{near}»." for t, near in bad) + " Отправь сообщение из ctl.py round-draw как есть")
+
+
+def c_round_skip(st: Raw, a: argparse.Namespace) -> None:
+    d = open_draw(st)
+    if a.session not in cast(list[str], d["sessions"]):
+        raise Refused(f"{a.session} в жребии нет")
+    cast(list[Raw], d["skips"]).append({"session": a.session, "why": a.reason})
+
+
+def c_round(st: Raw, a: argparse.Namespace) -> None:
+    known = {q.id for q in parse_state(st).questions}
+    unknown = [q for q in a.questions if q not in known]
+    if unknown:
+        raise Refused(f"таких вопросов нет: {', '.join(unknown)}")
+    draws = cast(list[Raw], rounds_raw(st).get("draws") or [])
+    if a.before_draw:   # an answer to a round asked by hand before the tool drew lots: only with a time before the first draw
+        if not a.at or (draws and datetime.fromisoformat(when(a.at)) >= datetime.fromisoformat(cast(str, draws[0]["at"]))):
+            raise Refused("--before-draw: нужно --at раньше первого жребия; круги после него идут только по жребию")
+        a.detail = "до жребия" + (f": {a.detail}" if a.detail else "")
+    else:
+        if a.late:      # a session skipped in the last draw answered after it closed
+            if not draws:
+                raise Refused("жребия не было: ctl.py round-draw")
+            d = draws[-1]
+            skipped = {cast(str, k["session"]) for k in cast(list[Raw], d["skips"])}
+            if not set(a.sessions) <= skipped:
+                raise Refused(f"--late: только для пропущенных в последнем жребии ({', '.join(sorted(skipped)) or 'таких нет'})")
+        else:
+            d = open_draw(st)
+        missing = [q for q in cast(list[str], d["questions"]) if q not in a.questions]
+        if missing:   # all drawn questions are asked every time
+            raise Refused(f"в круге нет вопросов из жребия: {', '.join(missing)} — задаются все выпавшие, свой набор не принимается")
+        asked_verbatim(st, d, a.sessions)
+    lst(rounds_raw(st), "items").append(with_detail(
+        {"at": when(a.at), "sessions": a.sessions, "questions": a.questions, "found_on": a.found_on or [],
+         "findings": a.findings, "actions": a.actions, "empty": a.empty, "cost": a.cost,
+         **({} if a.before_draw else {"draw": len(draws) - 1})}, a))
+
+
+def c_round_result(st: Raw, a: argparse.Namespace) -> None:
+    r = rounds_raw(st)
+    r["result"], r["result_at"] = a.text, when(a.at)
+
+
+def git(path: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=120)
+
+
+def c_behind(st: Raw, a: argparse.Namespace) -> None:
+    """Compare each working session's folder with the main version; the only command that touches git or the network."""
+    parsed = parse_state(st)
+    b = cast(Raw, st.setdefault("behind", {"facts": {}, "fetched": {}}))
+    fetched, facts = cast(dict[str, str], b.setdefault("fetched", {})), cast(dict[str, Raw], b["facts"])
+    now = datetime.now().astimezone()
+    by_name = {s.name: s for s in parsed.sessions}
+    for name in behind.working(parsed):
+        code = by_name[name].code
+        if not isinstance(code, Worktree):
+            print(f"{name}: " + ("кода нет — " + code.why if code else "рабочая папка не названа"))
+            continue
+        p = code.path
+        repo = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        if not repo:
+            raise Refused(f"{name}: {p} — не рабочая папка git")
+        last = fetched.get(repo)
+        if last is None or now - datetime.fromisoformat(last) > timedelta(minutes=10):
+            if git(p, "fetch", "-q", "origin", "main").returncode == 0:
+                fetched[repo] = now.isoformat(timespec="seconds")
+            else:
+                print(f"{name}: основную версию обновить не удалось (сеть?); сверяю с прежней копией")
+        main = git(p, "rev-parse", "origin/main").stdout.strip()
+        base = git(p, "merge-base", "HEAD", "origin/main").stdout.strip()
+        if not main or not base:
+            raise Refused(f"{name}: в {p} нет origin/main или общей точки с ней")
+        commits = int(git(p, "rev-list", "--count", "HEAD..origin/main").stdout.strip() or 0)
+        trial = git(p, "merge-tree", "--write-tree", "--name-only", "HEAD", "origin/main")
+        clean = trial.returncode == 0
+        # after the tree id come the colliding files, up to the first empty line
+        collide = [] if clean else sorted(set(trial.stdout.split("\n\n", 1)[0].split("\n")[1:]) - {""})
+        names = lambda *args: set(git(p, "diff", "--name-only", *args).stdout.split("\n")) - {""}  # noqa: E731
+        mine = names(base, "HEAD")   # the work's commits only: a folder mid-merge holds main's files in its index
+        files = sorted(names(base, "origin/main") & mine)
+        moved = git(p, "log", "-1", "--format=%cI", f"{base}..origin/main", "--", *files).stdout.strip() if files else ""
+        old = facts.get(name)
+        fact: Raw = {"at": now.isoformat(timespec="seconds"), "commits": commits, "clean": clean, "files": files, "main": main,
+                     "collide": collide, **({"moved": moved} if moved else {})}
+        if old and "told" in old and not (names(cast(str, old["main"]), "origin/main") & mine):
+            fact["told"] = old["told"]                           # the main version has not moved on its files since
+        facts[name] = fact
+        full = a.full and a.name in (None, name)
+        brief = lambda xs: ", ".join(xs if full else xs[:5]) + (f" и ещё {len(xs) - 5}" if len(xs) > 5 and not full else "")  # noqa: E731
+        print(f"{name}: отстала на {commits}; "
+              + ("сводится без расхождений" if clean else f"при сведении расходится ({len(collide)}): {brief(collide)}")
+              + (f"; основная версия изменила её файлы ({len(files)}): {brief(files)}" if files else "; общих изменённых файлов нет"))
+    for gone in set(facts) - set(behind.working(parsed)):
+        del facts[gone]
+
+
+GH = SETTINGS.gh
+REPO = SETTINGS.product_repo
+PR_WATCH = SETTINGS.pr_watch   # the project's one shared watcher
+
+
+def see_merged(st: Raw) -> None:
+    """«merged» with a work's number: the code host knows, no mark needed."""
+    lt = cast(Raw, st.get("later") or {"items": [], "happened": []})
+    for d in cast(list[Raw], lt["items"]):
+        n = cast(str, d["text"])
+        if d["when"] != "merged" or "closed" in d or not n.isdigit() or any(
+                h["kind"] == "merged" and h["text"] == n for h in cast(list[Raw], lt["happened"])):
+            continue
+        try:
+            r = subprocess.run([GH, "pr", "view", n, "--json", "state,mergedAt"], cwd=REPO, capture_output=True, text=True, timeout=60)
+            got = cast(dict[str, object], json.loads(r.stdout)) if r.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            got = {}
+        if got.get("state") == "MERGED" and isinstance(got.get("mergedAt"), str):
+            cast(list[Raw], lt["happened"]).append({"at": datetime.fromisoformat(cast(str, got["mergedAt"]).replace("Z", "+00:00"))
+                                                    .astimezone().isoformat(timespec="seconds"), "kind": "merged", "text": n})
+            print(f"работа {n} слита — отложенное {d['id']} ждало её")
+
+
+VM_TOOL = SETTINGS.vm_tool
+STAND_VMS = SETTINGS.stand_vms   # the stand: what «stand_free» waits for
+
+
+def see_stand_free(st: Raw) -> None:
+    """No stand VM under a lease while an item waits for it: the condition came now, recorded once per coming."""
+    try:
+        if VM_TOOL is None:
+            raise OSError("vm_tool не задан в настройках")
+        r = subprocess.run([str(VM_TOOL), "list", "--json"], capture_output=True, text=True, timeout=60)
+        vms = cast(list[dict[str, object]], json.loads(r.stdout)) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        vms = None
+    if vms is None:
+        print("аренды машин не прочитаны: свободен ли стенд, неизвестно")
+        return
+    held = sorted(n for v in vms if isinstance(n := cast(dict[str, object], v["spec"])["name"], str)
+                  and n in STAND_VMS and v.get("lease"))
+    if held:
+        print(f"стенд занят: {', '.join(held)}")
+        return
+    lt = parse_state(st).later
+    if lt is None:
+        return
+    now = datetime.now().astimezone()
+    waiting = [d.id for d in lt.items if d.closed is None and d.when == "stand_free" and deferred.met_at(d, lt, now) is None]
+    if waiting:
+        c_happened(st, argparse.Namespace(at=None, kind="stand_free", text="стенд свободен: аренд нет"))
+        print(f"стенд свободен — ждали его: {', '.join(waiting)}")
+
+
+def see_limit(st: Raw) -> None:
+    """The weekly counter reached an item's threshold after the item: the condition came at that sample, once."""
+    lt = parse_state(st).later
+    if lt is None:
+        return
+    now = datetime.now().astimezone()
+    pts = [(datetime.fromisoformat(cast(str, r["at"])), c["pct"]) for r in usage.records("sample")
+           for c in cast(list[dict[str, object]], r.get("counters") or []) if c.get("window") == "week (all models)"]
+    for d in lt.items:
+        if d.closed is None and d.when == "limit" and deferred.met_at(d, lt, now) is None:
+            hit = sorted(t for t, p in pts if t >= (d.moved or d.at) and isinstance(p, int) and p >= int(d.text))
+            if hit:
+                c_happened(st, argparse.Namespace(at=hit[0].isoformat(timespec="minutes"), kind="limit", text=d.text))
+                lt = parse_state(st).later
+                assert lt is not None
+                print(f"лимит дошёл до {d.text} % — ждали его: {d.id}")
+
+
+def c_seen(st: Raw, a: argparse.Namespace) -> None:
+    see_merged(st)
+    see_stand_free(st)
+    see_limit(st)
+
+
+def c_red(st: Raw, a: argparse.Namespace) -> None:
+    """Ask the shared watcher about every open work of the account, one after another; whose each is — by its branch."""
+    whose = {git(s.code.path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(): s.name
+             for s in parse_state(st).sessions if isinstance(s.code, Worktree)}
+    old = {cast(int, p["pr"]): p for p in cast(list[Raw], cast(Raw, st.get("red") or {}).get("prs") or [])}
+    now, prs = now_iso(), list[Raw]()
+    try:
+        r = subprocess.run([GH, "pr", "list", "--author", "@me", "--state", "open", "--limit", "100", "--json", "number,headRefName"],
+                           cwd=REPO, capture_output=True, text=True, timeout=60)
+        listed = cast(list[dict[str, object]], json.loads(r.stdout)) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        listed = None
+    if listed is None:
+        print("служба не ответила: состояние работ неизвестно, публикацию это не держит")
+    for x in sorted(listed or [], key=lambda x: cast(int, x["number"])):
+        n = cast(int, x["number"])
+        try:
+            w = subprocess.run([sys.executable, PR_WATCH, str(n), "--once"], cwd=REPO, capture_output=True, text=True, timeout=180)
+            code, reason = w.returncode, redchecks.short((w.stdout.strip().splitlines() or ["?"])[-1])
+        except (OSError, subprocess.TimeoutExpired):
+            code, reason = 2, "наблюдатель не ответил"
+        was = old.get(n) or {}
+        same = was.get("code") == code and was.get("reason") == reason
+        fact: Raw = {"pr": n, "code": code, "reason": reason, "since": was["since"] if same else now,
+                     **({"told": was["told"]} if same and "told" in was else {})}
+        if (name := whose.get(cast(str, x["headRefName"]))):
+            fact["session"] = name
+        prs.append(fact)
+    st["red"] = {"at": now, "prs": prs}
+    see_merged(st)
+    for p in red.prs if (red := parse_state(st).red) else ():
+        if p.code == redchecks.ACTION or p.code == 2:
+            print(f"{p.session or 'ничья'}: работа {p.pr} — " + ("не знаю: " if p.code == 2 else "" if redchecks.holds(p) else "не стоп: ")
+                  + p.reason)
+    print(f"открытых работ: {len(prs)}")
+
+
+def told_message(st: Raw, name: str, msg: str) -> reconcile.Sent:
+    """The dispatcher's message to this session, by its number in `untracked` or by its time."""
+    sent, _, _ = messages(st)
+    if msg.isdigit():
+        m = pick(untracked(st), msg)
+        if not isinstance(m, reconcile.Sent) or m.to != name:
+            raise Refused(f"нужно твоё сообщение сессии {name}, а {msg} — не оно")
+        return m
+    hit = [m for m in sent if m.to == name and msg in (f"{m.at.astimezone():%H:%M}", f"{m.at.astimezone():%H:%M:%S}")]
+    if len(hit) != 1:
+        raise Refused(f"{msg}: твоих сообщений сессии {name} с таким временем — {len(hit)}")
+    return hit[0]
+
+
+def c_red_told(st: Raw, a: argparse.Namespace) -> None:
+    red = parse_state(st).red
+    held = [p for p in (red.prs if red else ()) if p.session == a.name and redchecks.holds(p)]
+    if not held:
+        raise Refused(f"{a.name}: стоящих работ за ней нет — отмечать нечего (ctl.py red)")
+    m = told_message(st, a.name, a.msg)
+    if m.at < max(p.since for p in held):
+        raise Refused(f"сообщение {m.at.astimezone():%H:%M:%S} старше, чем причина появилась: скажи ей заново")
+    if m.id not in messages(st)[2]:
+        mark(st, m, None)
+    for p in cast(list[Raw], cast(Raw, st["red"])["prs"]):
+        if p.get("session") == a.name:
+            p["told"] = now_iso()
+
+
+def c_behind_told(st: Raw, a: argparse.Namespace) -> None:
+    f = cast(dict[str, Raw], cast(Raw, st.get("behind") or {"facts": {}})["facts"]).get(a.name)
+    if f is None or (f["clean"] and not f["files"]):
+        raise Refused(f"{a.name}: отставание не сработало — отмечать нечего (ctl.py behind)")
+    _, _, done = messages(st)
+    m = told_message(st, a.name, a.msg)   # by time an already marked message counts too
+    moved = f.get("moved")
+    if moved and m.at < datetime.fromisoformat(cast(str, moved)):
+        raise Refused(f"сообщение {m.at.astimezone():%H:%M:%S} старше последнего изменения её файлов в основной версии "
+                      f"({datetime.fromisoformat(cast(str, moved)).astimezone():%H:%M:%S}): скажи ей заново")
+    if m.id not in done:
+        mark(st, m, None)
+    f["told"] = now_iso()
+
+
+def not_behind(st: Raw, session: str) -> None:
+    why = behind.must_merge(parse_state(st), session)
+    if why:
+        raise Refused(why)
+
+
+def task_row(st: Raw, tid: str) -> dict[str, object]:
+    """One finished task for the long collection: estimate, declared time, measured work/wait/idle and raw tokens."""
+    tm = parse_state(st).timing
+    if tm is None:
+        raise Refused("сроки не начаты: ctl.py timing --start ЧЧ:ММ")
+    t = next(x for x in tm.tasks if x.id == tid)
+    assert isinstance(t.phase, timing.Finished)
+    marks = [m for m in tm.marks if m.task == tid]
+    sent, heard = [m.at for m in marks if m.kind == "sent"], [m.at for m in marks if m.kind == "heard"]
+    log_bounds = {"start": min(sent).isoformat(), "end": max(heard).isoformat()} if sent and heard and max(heard) > min(sent) \
+        else None
+    files = [f for sid in t.sids for f in usage.session_files(sid)]
+    binding = "session id" if files else "session name (unreliable)"
+    if not files:
+        files = usage.titled_files(t.session)
+    row: dict[str, object] = {
+        "kind": "task", "at": now_iso(), "id": t.id, "session": t.session, "sids": list(t.sids), "binding": binding,
+        "estimate_min": t.estimate.minutes if isinstance(t.estimate, timing.Estimated) else None,
+        "declared": {"start": t.phase.started.isoformat(), "end": t.phase.ended.isoformat(),
+                     "minutes": timing.minutes(t.phase.ended - t.phase.started)},
+        "log_bounds": log_bounds}
+    for name, a, b in (("measured", t.phase.started, t.phase.ended + timedelta(seconds=59)),   # times are kept to the minute
+                       *((("measured_log_bounds", datetime.fromisoformat(log_bounds["start"]),
+                           datetime.fromisoformat(log_bounds["end"])),) if log_bounds else ())):
+        ans = usage.read_answers(files, a, b)
+        work, wait, idle = usage.bands([x.at for x in ans])
+        row[name] = {"work_min": work, "wait_min": wait, "idle_min": idle, **usage.spent(ans)}
+    return row
+
+
+NO_DATA = "нет данных"
+
+
+def day_numbers(st: State, start: datetime) -> dict[str, object]:
+    """One day's numbers from the logs: the dispatcher's wake-ups and answers, blocking replies, work, counter growth."""
+    end = min(start + timedelta(days=1), datetime.now().astimezone())
+    files = dispatcher_paths(st.dispatcher_logs)
+    lines = [x for f in files if f.exists() for x in f.read_text(encoding="utf-8", errors="replace").splitlines()]
+    wakes = [w for w in measure.wakeups(lines) if start <= w.at < end]
+    disp = [x for x in usage.read_answers(files, start, end) if not x.sub]
+    tm = st.timing
+    marks = [m for m in (tm.marks if tm else ()) if start <= m.at < end and m.kind == "heard"]
+    sent = [(x.at, x.to) for x in reconcile.parse_record(lines, start) if x.at < end]
+    replies = measure.answer_minutes([(m.at, m.who) for m in marks if m.proto in ("decision", "stop", "stand")], sent)
+    steps = [s_ for t in (tm.tasks if tm else ()) for s_ in t.steps if s_.done is not None and start <= s_.done < end]
+    pts = [(datetime.fromisoformat(str(r["at"])), c["pct"]) for r in usage.records("sample")
+           if start <= datetime.fromisoformat(str(r["at"])) < end
+           for c in cast(list[Raw], r.get("counters") or []) if c.get("window") == "week (all models)"]
+    return {"start": start, "end": end, "wakes": wakes, "disp": disp, "marks": marks, "replies": replies,
+            "steps": len(steps), "milestones": sum(start <= m.at < end for m in st.milestones),
+            "growth": measure.growth(cast(list[tuple[datetime, int]], pts))}
+
+
+def nkc(wakes: Sequence[measure.Wake], disp: Sequence[usage.Answer]) -> tuple[int, str, str, str, str]:
+    """N wake-ups, k answers per wake-up, C mean conversation, mean output (thousands), weighted cost (millions)."""
+    n = len(wakes)
+    ctx = [x.tokens[0] + x.tokens[1] + x.tokens[2] + x.tokens[3] for x in disp]
+    return (n, f"{len(disp) / n:.1f}" if n else NO_DATA, f"{sum(ctx) / len(ctx) / 1000:.0f}" if ctx else NO_DATA,
+            f"{sum(x.tokens[4] for x in disp) / len(disp) / 1000:.1f}" if disp else NO_DATA,
+            f"{usage.cost(disp) / 1e6:.1f}" if disp else NO_DATA)
+
+
+def day_row(d: Mapping[str, object], variant: str) -> str:
+    disp = cast(list[usage.Answer], d["disp"])
+    c, steps, g = usage.cost(disp) / 1e6, cast(int, d["steps"]), cast("int | None", d["growth"])
+    n, k, ctx, _, _ = nkc(cast(list[measure.Wake], d["wakes"]), disp)
+    mm = measure.median_max(cast(list[float], d["replies"]))
+    return (f"  {cast(datetime, d['start']):%d.%m} | {variant} | {f'{c / steps:.2f}' if disp and steps else NO_DATA} | "
+            f"{f'{c / g:.2f}' if disp and g else NO_DATA} | {n if d['wakes'] else NO_DATA} | {k} | {ctx} | "
+            f"{f'{mm[0]:.0f}' if mm else NO_DATA}")
+
+
+def measure_day_report(st_raw: Raw, start: datetime) -> str:
+    st = parse_state(st_raw)
+    d = day_numbers(st, start)
+    end = cast(datetime, d["end"])
+    wakes, disp = cast(list[measure.Wake], d["wakes"]), cast(list[usage.Answer], d["disp"])
+    out = [f"Меры дня {start:%d.%m} ({start:%H:%M}–{end:%H:%M}); вес — виды токенов × множитель модели "
+           f"{dict(usage.MODEL_FACTOR)}, млн взвешенных; C и вывод — тыс. токенов на ответ", "",
+           "== диспетчер по часам: N (сессии/владелец/таймеры) | ответов | k | C | вывод | цена =="]
+    h = start
+    while h < end:
+        w = [x for x in wakes if h <= x.at < h + timedelta(hours=1)]
+        a = [x for x in disp if h <= x.at < h + timedelta(hours=1)]
+        if w or a:
+            n, k, ctx, o, c = nkc(w, a)
+            by = "/".join(str(sum(x.src == s_ for x in w)) for s_ in measure.SOURCES)
+            out.append(f"  {h:%H}:00 | {n} ({by}) | {len(a)} | {k} | {ctx} | {o} | {c}")
+        h += timedelta(hours=1)
+    n, k, ctx, o, c = nkc(wakes, disp)
+    by = ", ".join(f"{v} {sum(x.src == s_ for x in wakes)}" for s_, v in measure.SOURCES.items())
+    out += [f"  итог: N {n} ({by}); ответов {len(disp)}; k {k}; C {ctx}; вывод {o}; цена {c}"]
+    ans = usage.read_answers(usage.recent_files(start), start, end)
+    out += ["", "== промахи кэша: пауза перед ответом в своём разговоре — число, вес =="]
+    for title, xs, b in (("главные", [x for x in ans if not x.sub], measure.MAIN_BUCKETS),
+                         ("помощники", [x for x in ans if x.sub], measure.SUB_BUCKETS)):
+        p = measure.pauses(xs, b)
+        out.append(f"  {title}: " + "; ".join(f"{k_} {n_}, {w_ / 1e6:.1f}" for k_, (n_, w_) in p.items()))
+    sub = [x for x in ans if x.sub]
+    tot = usage.cost(sub)
+    miss = measure.pauses(sub, measure.SUB_BUCKETS)["≥5"][1]
+    out.append(f"  доля веса ответов после паузы ≥5 мин в расходе помощников: "
+               + (f"{100 * miss / tot:.0f} %" if tot else NO_DATA))
+    mm = measure.median_max(cast(list[float], d["replies"]))
+    out += ["", "== ответ на блокирующее (decision/stop/stand) до первого сообщения диспетчера той сессии, мин ==",
+            f"  блокирующих {sum(m.proto in ('decision', 'stop', 'stand') for m in cast(list[state_model.Mark], d['marks']))}, "
+            f"с ответом {len(cast(list[float], d['replies']))}; медиана / максимум: "
+            + (f"{mm[0]:.0f} / {mm[1]:.0f}" if mm else NO_DATA)]
+    g, steps, ms = cast("int | None", d["growth"]), cast(int, d["steps"]), cast(int, d["milestones"])
+    out += ["", "== работа ==", f"  шагов задач {steps}, вех {ms}; рост общего счётчика " + (f"{g} %" if g is not None else NO_DATA)
+            + "; на 1 %: " + (f"шагов {steps / g:.1f}, вех {ms / g:.1f}" if g else NO_DATA)]
+
+    def raw_day(key: str) -> int:
+        return sum(start <= datetime.fromisoformat(str(x["at"])) < end for x in cast(list[Raw], st_raw.get(key) or []))
+    out += ["", "== качество ==", f"  поправок записей {raw_day('corrections')}, промахов в реестре {raw_day('slips')}, "
+            f"входящих вида off {sum(m.proto == 'off' for m in cast(list[state_model.Mark], d['marks']))}"]
+    variants = {str(r["day"]): str(r["variant"]) for r in usage.records("variant")}
+    days = sorted({datetime.fromisoformat(k).astimezone() for k in variants} | {start})
+    out += ["", "== сравнение дней: день | вариант | цена диспетчера на шаг | на 1 % | N | k | C | медиана ответа =="]
+    out += [day_row(d if dd == start else day_numbers(st, dd), variants.get(f"{dd:%Y-%m-%d}", NO_DATA)) for dd in days]
+    return "\n".join(out)
+
+
+def spend_report(st: State, since: datetime, protocol_at: datetime) -> str:
+    """Numbers only, from the logs: counters, spend by session and by task, the dispatcher's calls by hour."""
+    now = datetime.now().astimezone()
+    out = [f"Расход с {since:%d.%m %H:%M} до {now:%H:%M}. Вес — виды токенов {dict(usage.WEIGHTS)} × множитель модели "
+           f"{dict(usage.MODEL_FACTOR)} (замер 30.11, грубый); млн взвешенных", "", "== счётчики (замеры из журнала) =="]
+    smp = [r for r in usage.records("sample") if datetime.fromisoformat(str(r["at"])) >= since]
+    ans = usage.read_answers(usage.recent_files(since), since, now)
+    ivs = usage.intervals(smp, ans)          # by time, not by line; spend recounted from the logs
+
+    def pcts(c: Mapping[str, int]) -> str:
+        return ", ".join(f"{w} {p} %" for w, p in c.items()) or "счётчиков нет"
+    if ivs:
+        out.append(f"  {ivs[0].start.astimezone():%H:%M} {pcts(ivs[0].before)}")
+    for iv in ivs:
+        spend = "; ".join(f"{m} {usage.weight(t) * usage.model_factor(m) / 1e6:.1f}" for m, t in
+                          sorted(iv.by_model.items(), key=lambda kv: -usage.weight(kv[1]))) or "расхода нет"
+        out.append(f"  {iv.end.astimezone():%H:%M} {pcts(iv.after)} | с {iv.start.astimezone():%H:%M}: {spend}")
+    out += [] if len(smp) >= 2 else ["  замеров меньше двух: начало и конец не измерены (ctl.py usage-sample)"]
+    sid_name = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids}
+    titles = usage.titles()
+    by: dict[str, list[usage.Answer]] = {}
+    for x in ans:
+        by.setdefault(x.sid, []).append(x)
+    out += ["", f"== по сессиям: всего {usage.cost(ans) / 1e6:.1f}; главная / помощники; ответов главная / помощники; "
+            "средний размер разговора главной, тыс. =="]
+    for sid, xs in sorted(by.items(), key=lambda kv: -usage.cost(kv[1])):
+        main, sub = [x for x in xs if not x.sub], [x for x in xs if x.sub]
+        ctx = sum(x.tokens[1] for x in main) / len(main) / 1000 if main else 0
+        name = sid_name.get(sid) or (f"{titles[sid]} (по заголовку)" if sid in titles else sid[:8])
+        out.append(f"  {name}: {usage.cost(main) / 1e6:.1f} / {usage.cost(sub) / 1e6:.1f}; {len(main)} / {len(sub)}; {ctx:.0f}")
+    out += ["", "== по задачам: расход сессии за время задачи (не только этой задачи), шаги и вехи в это время =="]
+    tasks = st.timing.tasks if st.timing else ()
+    ms = st.milestones
+    for t in tasks:
+        ph = t.phase
+        start = None if isinstance(ph, state_model.Waiting) else ph.started
+        end = now if isinstance(ph, (state_model.Waiting, state_model.Running)) else ph.ended
+        if start is None or end < since:
+            continue
+        a, b = max(start, since), end
+        files = [f for sid in t.sids for f in usage.session_files(sid)]
+        bind = "по id сессии" if files else "по заголовку сессии — НЕНАДЁЖНО"
+        files = files or usage.titled_files(t.session)
+        xs = usage.read_answers(files, a, b)
+        over = [o.id for o in tasks if o.id != t.id and o.session == t.session
+                and isinstance(o.phase, (state_model.Running, state_model.Finished))
+                and o.phase.started < b and (o.phase.ended if isinstance(o.phase, state_model.Finished) else now) > a]
+        out.append(f"  {t.id} {t.session} «{t.what[:70]}» {a:%H:%M}–{b:%H:%M}"
+                   + (" (идёт)" if isinstance(ph, state_model.Running) else "")
+                   + f": {usage.cost(xs) / 1e6:.1f} млн, {len(xs)} ответов; привязка {bind}"
+                   + (f"; в то же время у сессии задачи {', '.join(over)} — расход общий" if over else ""))
+        out += [f"    шаг {k}: {s_.what} — {s_.done.astimezone():%H:%M}" for k, s_ in enumerate(t.steps, 1)
+                if s_.done is not None and a <= s_.done <= b]
+        out += [f"    веха {m.at.astimezone():%H:%M}: {m.text}" for m in ms if m.session == t.session and a <= m.at <= b]
+    disp = [x for x in usage.read_answers(dispatcher_paths(st.dispatcher_logs), since, now) if not x.sub]
+    out += ["", f"== диспетчер: ответов модели главной сессии по часам (протокол с {protocol_at:%H:%M}) =="]
+    edges = sorted({since, protocol_at, now} | {since.replace(minute=0, second=0, microsecond=0) + timedelta(hours=h)
+                                                 for h in range(1, 48)})
+    edges = [e for e in edges if since <= e <= now]
+    for a, b in zip(edges, edges[1:]):
+        n = sum(a <= x.at < b for x in disp)
+        out.append(f"  {a:%H:%M}–{b:%H:%M} {'после' if a >= protocol_at else 'до'}: {n} ({n / ((b - a).total_seconds() / 3600):.0f} в час)")
+    return "\n".join(out)
+
+
+def usage_report(st: State, hours: int) -> str:
+    now = datetime.now().astimezone()
+    since = now - timedelta(hours=hours)
+    ans = usage.read_answers(usage.recent_files(since), since, now)
+    tot = usage.cost(ans) or 1.0
+    sid_name = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids}
+    titles = usage.titles()   # a log's own title: less reliable than the id a session recorded, better than eight hex digits
+    out = [f"Расход за {hours} ч (по журналам этой машины). Веса видов токенов — допущение: {dict(usage.WEIGHTS)}; "
+           f"множители моделей — замер 30.11, пересчёт ctl.py usage-factor: {dict(usage.MODEL_FACTOR)}",
+           f"Ответов {len(ans)}; токены по видам: {dict(zip(usage.KINDS, usage.total(ans)))}",
+           f"Помощники: {100 * usage.cost([a for a in ans if a.sub]) / tot:.0f} % веса", "", "По сессиям (доля веса, ответов, средний размер разговора у главной):"]
+    by: dict[str, list[usage.Answer]] = {}
+    for a in ans:
+        by.setdefault(a.sid, []).append(a)
+    for sid, xs in sorted(by.items(), key=lambda kv: -usage.cost(kv[1]))[:12]:
+        main = [a for a in xs if not a.sub]
+        ctx = sum(a.tokens[1] for a in main) / len(main) / 1000 if main else 0
+        out.append(f"  {100 * usage.cost(xs) / tot:5.1f} %  {len(xs):5}  {ctx:5.0f} тыс.  "
+                   f"{sid_name.get(sid) or titles.get(sid) or sid[:8]}")
+    rows = [r for r in usage.records("task") if datetime.fromisoformat(str(r["at"])) >= since]
+    out += ["", "По задачам (оценка / заявлено / работа+ожидание+простой, мин; вес):"]
+    for r in rows:
+        m = cast(Raw, r.get("measured") or {})
+        bm = cast(dict[str, dict[str, int]], m.get("by_model") or {})
+        w = (usage.cost_by_model(bm) if bm else
+             usage.weight([cast(dict[str, int], m.get("tokens") or {}).get(k, 0) for k in usage.KINDS])) / 1e6
+        out.append(f"  {r['id']} {r['session']}: {r['estimate_min']} / {cast(Raw, r['declared'])['minutes']} / "
+                   f"{m.get('work_min')}+{m.get('wait_min')}+{m.get('idle_min')}; {w:.2f} млн; привязка: {r['binding']}")
+    samples = usage.records("sample")
+    speed = usage.pct_per_hour(usage.records("sample"), "week (all models)")
+    out += ["", "Скорость общего счётчика между двумя последними замерами, где он вырос: "
+            + (f"{speed} % в час" if speed is not None else "замеров мало")]
+    out += ["", "Цена одного процента между соседними замерами (вес, млн; только где счётчик вырос):"]
+    for a, b in zip(samples, samples[1:]):
+        for ca in cast(list[Raw], a["counters"]):
+            cb = next((c for c in cast(list[Raw], b["counters"]) if c["window"] == ca["window"]), None)
+            if cb and cast(int, cb["pct"]) > cast(int, ca["pct"]):
+                spent = cast(Raw, b["spent"])
+                tokens = cast(dict[str, int], spent["tokens"])
+                m = re.fullmatch(r"week \((.+)\)", str(ca["window"]))
+                if m and m.group(1) != "all models":   # a per-model counter is priced with that model's spend only
+                    mine = [v for k, v in cast(dict[str, dict[str, int]], spent["by_model"]).items() if m.group(1).lower() in k]
+                    tokens = {k: sum(v.get(k, 0) for v in mine) for k in usage.KINDS}
+                    w = usage.weight([tokens.get(k, 0) for k in usage.KINDS]) / 1e6
+                else:   # the common counter: each model's spend by its factor
+                    w = usage.cost_by_model(cast(dict[str, dict[str, int]], spent["by_model"])) / 1e6
+                d = cast(int, cb["pct"]) - cast(int, ca["pct"])
+                out.append(f"  {str(a['at'])[5:16]} → {str(b['at'])[5:16]} {ca['window']}: +{d} %, {w:.0f} млн, {w / d:.1f} за 1 %")
+    events = usage.records("event")
+    out += ["", "События:"] + [f"  {str(e['at'])[5:16]} {e['text']}" for e in events]
+    return "\n".join(out)
+
+
+def entered(st: Raw) -> None:
+    """What blocks both «проверено» and a publish: anything the dispatcher should have put on the page."""
+    no_overdue(st)
+    no_unanswered(st)
+    no_timing_holes(st)
+    no_stale_cards(st)
+    bh = behind.holes(parse_state(st), datetime.now().astimezone())
+    if bh:
+        raise Refused(f"отставание от основной версии: {len(bh)}; первое — {bh[0]}")
+    rd = redchecks.holes(parse_state(st), datetime.now().astimezone())
+    if rd:
+        raise Refused(f"открытые работы, где надо действовать: {len(rd)}; первое — {rd[0]}")
+    rs = parse_state(st).rounds
+    if rs is not None and rounds.due(rs):
+        raise Refused(f"круги случайных вопросов: спрошено {rounds.asked(rs)} сессий из {rs.goal} — пора подвести итог: "
+                      "ctl.py rounds, затем ctl.py round-result --text …")
+    if rs is not None and (dh := rounds.draw_hole(rs, datetime.now().astimezone())):
+        raise Refused(dh)
+    holes = later_holes(st)
+    if holes:
+        raise Refused(f"отложенного с наступившим условием: {len(holes)}; первое — {holes[0]}")
+
+
+def c_task(st: Raw, a: argparse.Namespace) -> None:
+    t = timing_raw(st)
+    steps = a.step or []
+    if len(steps) != len(a.step_minutes or []):
+        raise Refused("у каждого --step своя --step-minutes, по порядку")
+    if steps:
+        total = sum(a.step_minutes)
+        if a.minutes is not None and a.minutes != total:
+            raise Refused(f"оценка задачи — сумма шагов: {total}, а не {a.minutes}")
+        a.minutes = total
+    tm_ = parse_state(st).timing
+    assert tm_ is not None  # timing_raw above refused otherwise
+    if a.minutes is not None and not steps and timedelta(minutes=a.minutes) > tm_.split_over:
+        raise Refused(f"оценка {a.minutes} мин больше порога: разбей на подзадачи — --step «что» --step-minutes N, по каждой")
+    if (a.minutes is None) == (a.not_asked is None) or (a.minutes is not None and not a.basis):
+        raise Refused("нужна оценка: --minutes N --basis «на чём основана», или --not-asked «почему её нет»")
+    if (a.slow_spots is None) == (a.slow_spots_none is None):
+        raise Refused("спроси у сессии медленные и неудобные места, которые можно ускорить без потери качества: "
+                      "--slow-spots «что назвала» или --slow-spots-none «почему не спрашивал»")
+    given = answers_from(a)
+    need(st, "set", given, "постановка задачи")
+    tid = next_id(lst(t, "tasks"), "T")
+    item: Raw = {"id": tid, "session": a.session, "what": a.what, "asked": when(a.at), "more": [],
+                 "estimate": {"minutes": a.minutes, "basis": a.basis} if a.minutes is not None else {"none": a.not_asked},
+                 "slow": {"named": a.slow_spots} if a.slow_spots is not None else {"none": a.slow_spots_none}}
+    if questions_raw(st):
+        item["answers"] = given
+    if steps:
+        item["steps"] = [{"what": w, "minutes": m} for w, m in zip(steps, a.step_minutes)]
+    lst(t, "tasks").append(with_detail(item, a))
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), tid)
+    print(tid)
+
+
+def own_task(st: Raw, a: argparse.Namespace) -> Raw:
+    """A session marks only its own task, only by the host clock (one session's clock ran 16 minutes fast)."""
+    x = task_raw(st, a.id)
+    if a.by:
+        if x["session"] != a.by:
+            raise Refused(f"{a.id} — задача сессии {x['session']}, не {a.by}")
+        if a.at or getattr(a, "cut", None):
+            raise Refused("сессия отмечает только начало и конец, время ставят часы хоста: без --at и --cut")
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID")   # binds the task to the session's log; its name is not reliable
+        if sid and sid not in cast(list[str], x.setdefault("sids", [])):
+            cast(list[str], x["sids"]).append(sid)
+    return x
+
+
+def c_task_start(st: Raw, a: argparse.Namespace) -> None:
+    x = own_task(st, a)
+    not_behind(st, cast(str, x["session"]))
+    if "started" in x or "ended" in x:
+        raise Refused(f"{a.id} уже начата")
+    x["started"] = when(a.at)
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def c_task_done(st: Raw, a: argparse.Namespace) -> None:
+    x = own_task(st, a)
+    if "ended" in x:
+        raise Refused(f"{a.id} уже закрыта")
+    if "started" not in x and not a.cut:
+        raise Refused(f"{a.id} не начата: сначала task-start, или --cut «почему сняли»")
+    x["ended"] = when(a.at)
+    if a.cut:
+        x["cut"] = a.cut
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def c_task_step(st: Raw, a: argparse.Namespace) -> None:
+    """A step done, by the host clock; steps end in order."""
+    x = own_task(st, a)
+    if "started" not in x or "ended" in x:
+        raise Refused(f"{a.id}: шаг отмечается только у идущей задачи")
+    steps = lst(x, "steps") if "steps" in x else []
+    if not 1 <= a.k <= len(steps):
+        raise Refused(f"{a.id}: шага {a.k} нет (шагов {len(steps)})")
+    if "done" in steps[a.k - 1]:
+        raise Refused(f"{a.id}: шаг {a.k} уже отмечен")
+    if any("done" not in s_ for s_ in steps[:a.k - 1]):
+        raise Refused(f"{a.id}: сначала отметь предыдущие шаги")
+    steps[a.k - 1]["done"] = when(None)
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def c_task_more(st: Raw, a: argparse.Namespace) -> None:
+    x = task_raw(st, a.id)
+    if "started" not in x or "ended" in x:
+        raise Refused(f"{a.id}: продлить можно только идущую задачу")
+    if "none" in cast(Raw, x["estimate"]):
+        raise Refused(f"{a.id}: у задачи нет оценки — продлевать нечего")
+    lst(x, "more").append({"at": when(a.at), "minutes": a.minutes, "why": a.why})
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def c_task_cause(st: Raw, a: argparse.Namespace) -> None:
+    x = task_raw(st, a.id)
+    if a.repeat and a.new_cause:
+        raise Refused("либо --repeat C-N, либо --new-cause, не оба")
+    x["cause"] = a.text
+    causes = lst(timing_raw(st), "causes")
+    if a.repeat:
+        c = find(causes, "id", a.repeat, "причина")
+        if c["session"] != x["session"]:
+            raise Refused(f"{a.repeat} — причина сессии {c['session']}, а задача {x['session']}")
+        c["times"], c["last"] = cast(int, c["times"]) + 1, now_iso()
+    if a.new_cause:
+        cid = next_id(causes, "C")
+        causes.append({"id": cid, "session": x["session"], "text": a.new_cause, "times": 1, "last": now_iso()})
+        print(cid)
+    if a.msg:
+        mark(st, pick(untracked(st), a.msg), a.id)
+
+
+def c_measure(st: Raw, a: argparse.Namespace) -> None:
+    ms = lst(timing_raw(st), "measures")
+    for m in ms:
+        if m["session"] == a.session and m["work"] == a.work:
+            m["measure"] = a.measure
+            return
+    ms.append({"session": a.session, "work": a.work, "measure": a.measure})
+
+
+# ---------- the board (interaction model, variant Б): non-blocking notes read in a batch ----------
+
+HEAD_KINDS: Mapping[str, state_model.Proto] = {v.upper(): k for k, v in state_model.PROTOS.items() if k != "off"}
+KIND_WORDS: Mapping[str, state_model.Proto] = {**{k: k for k in state_model.PROTO_KEYS},
+                                               **{v: k for k, v in state_model.PROTOS.items()}}
+
+
+def heard_kinds(st: Raw) -> dict[str, state_model.Proto]:
+    """Kinds given by hand marks, by message id."""
+    tm = parse_state(st).timing
+    return {m.id: m.proto for m in tm.marks if m.proto is not None} if tm is not None else {}
+
+
+def heard_kind(h: reconcile.Heard, kinds: Mapping[str, state_model.Proto]) -> state_model.Proto | None:
+    """From the «ВИД | … | …» head, else from the hand mark."""
+    parts = [x.strip() for x in h.head.split("|")]
+    return (HEAD_KINDS.get(parts[0].upper()) if len(parts) >= 3 else None) or kinds.get(h.id)
+
+
+BOARD_STALE = timedelta(minutes=60)
+
+
+def c_say(st: Raw, a: argparse.Namespace) -> None:
+    if a.kind not in state_model.BOARD_KINDS:
+        raise Refused(f"{a.kind}: блокирующее не идёт на доску — это шлётся диспетчеру сообщением")
+    if not a.text.strip():
+        raise Refused("пустая запись")
+    if a.task:
+        task_raw(st, a.task)
+    items = cast(list[Raw], st.setdefault("board", []))
+    items.append({"id": next_id(items, "B"), "at": when(a.at), "session": a.session, "kind": a.kind, "text": a.text,
+                  **({"task": a.task} if a.task else {})})
+
+
+def board_lines(st: Raw) -> list[str]:
+    notes = parse_state(st).board
+    now = datetime.now().astimezone()
+    unread = [b for b in notes if b.read is None]
+    out = []
+    for who in sorted({b.session for b in unread}):
+        mine = [b for b in unread if b.session == who]
+        out.append(f"{who} ({len(mine)}):")
+        out += [f"  {b.at.astimezone():%H:%M} {state_model.PROTOS[b.kind]}{' ' + b.task if b.task else ''}: {b.text}" for b in mine]
+    read = len(notes) - len(unread)
+    out.append(f"подано {len(notes)} / прочитано {read}" + (f" — ‼ не прочитано {len(unread)}" if unread else ""))
+    out += [f"‼ {w}: запись старше 60 минут не прочитана" for w in sorted({b.session for b in unread if now - b.at > BOARD_STALE})]
+    return out
+
+
+def c_board(st: Raw, a: argparse.Namespace) -> None:
+    """--read: print the unread and mark exactly those read, under the same lock."""
+    print("\n".join(board_lines(st)))
+    now = now_iso()
+    for b in cast(list[Raw], st.get("board") or []):
+        b.setdefault("read", now)
+
+
+def auto_track(st: Raw) -> None:
+    """A message headed «ВИД | T-N | …» marks itself: kind from the head, task when it names one that exists."""
+    if not isinstance(st.get("timing"), dict):
+        return
+    _, heard, done = messages(st)
+    tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
+    for h in heard:
+        parts = [x.strip() for x in h.head.split("|")]
+        kind = HEAD_KINDS.get(parts[0].upper()) if len(parts) >= 3 else None
+        if h.id in done or kind is None:
+            continue
+        named = re.fullmatch(r"T-[1-9][0-9]*", parts[1])
+        if named and parts[1] not in tasks:
+            continue                       # a task that does not exist: left for a hand mark
+        mark(st, h, parts[1] if named else None)
+        lst(timing_raw(st), "marks")[-1]["proto"] = kind
+
+
+def c_track(st: Raw, a: argparse.Namespace) -> None:
+    if (a.task is None) == (not a.none):
+        raise Refused("нужно: track НОМЕР|ЧЧ:ММ --task T-N | --none")
+    m = pick(untracked(st), a.ref)
+    if isinstance(m, reconcile.Heard) != (a.kind is not None):
+        raise Refused("входящее от сессии отмечается с --kind (вид по протоколу или off); исходящее — без него")
+    mark(st, m, a.task)
+    if a.kind:
+        lst(timing_raw(st), "marks")[-1]["proto"] = a.kind
+
+
+def protocol_report(st: Raw) -> list[str]:
+    auto_track(st)
+    now = datetime.now().astimezone()
+    _, heard, _ = messages(st)
+    tm = parse_state(st).timing
+    assert tm is not None
+    calls = [x for x in usage.read_answers(dispatcher_files(st), now - protocol.DAY) if not x.sub]
+    stale = dispatcher_stale(st)
+    return ([stale] if stale else []) + (["== входящие по протоколу =="] + (protocol.counts(heard, tm.marks, now) or ["за сутки входящих нет"])
+            + [f"обращений диспетчера к модели: за час {sum(now - x.at <= protocol.HOUR for x in calls)}, "
+               f"за сутки {len(calls)}", "== давность карточек =="]
+            + protocol.card_ages({c.name: c.updated for c in parse_state(st).sessions}, now))
+
+
+CHECK_FRESH = timedelta(minutes=10)
+
+
+def checked_recently(st: Raw) -> None:
+    """A refused `checked` leaves the old time, so the export after it finds the look too old and refuses."""
+    c = parse_state(st).checked
+    if c is None or datetime.now().astimezone() - c.at > CHECK_FRESH:
+        raise Refused("проверка перед публикацией не пройдена за последние 10 минут — сначала ctl.py checked")
+
+
+def c_check(st: Raw, a: argparse.Namespace) -> None:
+    entered(st)
+    no_stale_asks(st)
+    at = when(a.at)
+    t = datetime.fromisoformat(at)
+    if a.next and re.fullmatch(r"\d{1,2}:\d{2}", a.next):   # an hour counts from the day of the look, not from today
+        h, m = map(int, a.next.split(":"))
+        n = t.replace(hour=h, minute=m)
+        nxt = (n if n > t else n + timedelta(days=1)).isoformat(timespec="minutes")   # 00:20 after 23:50 means tomorrow
+    else:
+        nxt = when(a.next) if a.next else (t + timedelta(minutes=30)).isoformat(timespec="minutes")
+    st["checked"] = {"at": at, "next_by": nxt}
+
+
+REWORD = {"decision": ("decisions", "id", ("what", "why", "undo_how", "area"), "решение"),
+          "ask": ("owner_asks", "id", ("what", "action", "blocks", "reply", "answer", "urgency", "if_not", "advice"), "пункт"),
+          "ruling": ("rulings", "id", ("text", "area", "about"), "решение владельца"),
+          "milestone": ("milestones", "text", ("text",), "веха")}
+
+
+def c_reword(st: Raw, a: argparse.Namespace) -> None:
+    """Rewrite the owner-facing text of a decision (by id), an owner item (by id) or a milestone (by its old text)."""
+    section, key, fields, noun = REWORD[a.kind]
+    x = find(lst(st, section), key, a.ref, noun)
+    given = {f: getattr(a, f) for f in fields if getattr(a, f, None)}
+    if not given:
+        raise Refused(f"для {a.kind} нечего менять: нужны {', '.join('--' + f.replace('_', '-') for f in fields)}")
+    x.update(given)
+    if a.kind == "ruling" and ("about" in given or x.get("about")):   # old bare ones still load; a new «about» is checked
+        ruling_about(cast(str, x["text"]), cast(str, x.get("about")))
+    if a.kind == "ask":  # only what this command changes: older long or bare records keep loading
+        ask_reads_in_a_minute(x, what="what" in given, blocks="urgency" in given)
+        whenever_complete(x)
+        whole_on_page(x)
+        options_in_words(x, tuple(f for f in ("what", "action", "advice") if f in given))
+
+
+def c_prune(st: Raw, a: argparse.Namespace) -> None:
+    cutoff = datetime.now().astimezone() - timedelta(days=a.days)
+    old = lambda s: datetime.fromisoformat(cast(str, s)) < cutoff  # noqa: E731
+    st["owner_asks"] = [x for x in lst(st, "owner_asks") if x["state"] == "open" or not old(x["closed"])]
+    for sec in ("decisions", "milestones", "rulings"):
+        st[sec] = [x for x in lst(st, sec) if not old(x["at"])]
+
+
+def migrate(st: Raw) -> list[str]:
+    """v5 → v6 → v7 → v8. Returns what was dropped or added."""
+    if st.get("version") == 7:
+        ms = sorted(lst(st, "milestones"), key=lambda x: datetime.fromisoformat(cast(str, x["at"])))
+        for n, x in enumerate(ms, 1):
+            x["id"] = f"M-{n}"
+        st["milestones"] = ms
+        st["version"] = VERSION
+        return [f"номера M-1…M-{len(ms)} вехам"]
+    if st.get("version") == 6:
+        rulings = sorted(lst(st, "rulings"), key=lambda x: datetime.fromisoformat(cast(str, x["at"])))
+        for n, x in enumerate(rulings, 1):
+            x["id"] = f"R-{n}"
+        st["version"] = 7
+        return [f"номера R-1…R-{len(rulings)} решениям владельца"] + migrate(st)
+    if st.get("version") != 5:
+        raise Refused(f"переводить нечего: версия {st.get('version')}")
+    dropped = [f"раздел {k}" for k in ("stand_queue", "questions", "events", "prs", "history") if st.pop(k, None)]
+    for name, c in sessions(st).items():
+        about = c.get("about") or c.get("now") or name
+        where = c.get("where") or c.get("now") or about
+        sessions(st)[name] = {"about": about, "where": where, "todo": c.get("todo", []), "waits": c.get("waits", []),
+                              "updated": c["updated"], **({"spec": c["spec"]} if c.get("spec") else {})}
+    for x in lst(st, "decisions"):
+        x.pop("direction", None)
+    st["version"] = 6
+    return dropped + migrate(st)
+
+
+WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
+    "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
+    "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
+    "checked": c_check, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
+    "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
+    "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
+    "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+}
+
+
+AREA_HELP = "; ".join(f"{k} — {v}" for k, v in AREAS.items()) + " (риск — вместо любой другой)"
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ctl", description="Обновить state.json страницы владельца")
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    def cmd(name: str, help_: str, at: bool = False) -> argparse.ArgumentParser:
+        s = sp.add_parser(name, help=help_)
+        if at:
+            s.add_argument("--at", help="ЧЧ:ММ или ISO; по умолчанию сейчас")
+        return s
+
+    s = cmd("session", "создать (нужны --about и --where) или обновить карточку агента", at=True)
+    s.add_argument("name")
+    s.add_argument("--about", help="над чем работает, одна-две фразы")
+    s.add_argument("--where", help="где работа сейчас")
+    s.add_argument("--spec", help="спека простыми словами: что получит пользователь и где граница")
+    s.add_argument("--worktree", help="рабочая папка сессии: по ней ctl.py behind сверяет работу с основной версией")
+    s.add_argument("--no-code", help="кода у сессии нет или он в другом месте: почему")
+    s.add_argument("--todo", action="append", help="добавить шаг в конец «ещё надо»")
+    s.add_argument("--todo-done", action="append", help="шаг сделан (текст или номер с 1): уходит в путь со временем")
+    s.add_argument("--todo-reword", nargs=2, action="append", metavar=("СТАРЫЙ", "НОВЫЙ"),
+                   help="переписать шаг в «ещё надо» по его точному тексту")
+    s = cmd("session-end", "агент закончил: карточка убирается со страницы")
+    s.add_argument("name")
+    s = cmd("rename", "переименовать агента везде")
+    s.add_argument("old")
+    s.add_argument("new")
+    s = cmd("wait", "агент ждёт: другого агента, stand, dispatcher, network, owner:ID или pr:N", at=True)
+    s.add_argument("who")
+    s.add_argument("--on", required=True)
+    s.add_argument("--mode", choices=("blocked", "parallel"), default="blocked",
+                   help="blocked — стоит; parallel — ждёт, но работает над другим")
+    s.add_argument("why")
+    s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
+    s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
+    s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")
+    s.add_argument("ref", nargs="?", help="номер из ctl.py unrecorded или время ЧЧ:ММ[:СС]")
+    s.add_argument("--decision", help="id решения, которым оно записано")
+    s.add_argument("--none", action="store_true", help="не решение: вопрос, пересылка, объявление")
+    s.add_argument("--start", help="с какого времени спрашивать (ЧЧ:ММ или ISO); первый запуск")
+    cmd("unrecorded", "исходящие сообщения диспетчера, ещё не сверенные со страницей")
+    cmd("unanswered", "сообщения владельца с прошлой проверки, ещё не отмеченные на странице")
+    s = cmd("owner-reconcile", "отметить сообщение владельца: записано запросом, его решением, решением или ничем")
+    s.add_argument("ref", help="номер из ctl.py unanswered или время ЧЧ:ММ[:СС]")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--ask", help="id запроса, который оно закрыло или открыло")
+    g.add_argument("--ruling", help="id решения владельца, которым оно записано")
+    g.add_argument("--decision", help="id решения, которым оно записано")
+    g.add_argument("--none", action="store_true", help="записывать нечего: вопрос, просьба показать, разговор")
+    s.add_argument("--slip", help="S-N: в этом сообщении владелец указал на промах")
+    s.add_argument("--no-slip", action="store_true", help="на промах он не указывал")
+    s = cmd("still-open", "запросы владельцу ещё нужны: подтверждение к этой проверке", at=True)
+    s.add_argument("ids", nargs="+", metavar="A-N")
+    s = cmd("unwait", "снять ожидание")
+    s.add_argument("who")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--on")
+    g.add_argument("--all", action="store_true")
+    s = cmd("ask", "пункт для владельца", at=True)
+    s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
+    s.add_argument("id")
+    s.add_argument("--from", dest="source", required=True)
+    s.add_argument("--what", required=True, help="вопрос или что нужно от него, одной фразой")
+    s.add_argument("--action", required=True, help="что сделать")
+    s.add_argument("--blocks", help="что стоит, пока нет ответа, одной фразой")
+    s.add_argument("--reply", help="готовый текст, который владелец копирует")
+    s.add_argument("--paste-to", help="куда вставить, его словами")
+    s.add_argument("--minutes", type=int, help="сколько минут займёт")
+    s.add_argument("--urgency", required=True, choices=URGENCIES,
+                   help="; ".join(f"{k} — {v}" for k, v in URGENCY_WORDS.items()))
+    s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
+    s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
+    s = cmd("close", "закрыть пункт для владельца", at=True)
+    s.add_argument("id")
+    s.add_argument("--answer", help="что владелец ответил, одной фразой")
+    s.add_argument("--read", action="store_true", help="подробности запроса прочитаны (нужно, когда они есть)")
+    s = cmd("decide", "решение без владельца", at=True)
+    s.add_argument("--until", help="временное: держится до ЧЧ:ММ или ISO, потом на странице «истекло»")
+    s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
+    s.add_argument("id", nargs="?", help="не указывать: инструмент выдаст следующий D-N и напечатает его")
+    s.add_argument("--what", required=True)
+    s.add_argument("--why", required=True)
+    s.add_argument("--undo", choices=("yes", "no"), required=True)
+    s.add_argument("--undo-how")
+    s.add_argument("--session")
+    s.add_argument("--area", choices=tuple(AREAS), required=True, help=AREA_HELP)
+    s.add_argument("--by", help="имя сессии, если решила она сама, а не диспетчер")
+    s.add_argument("--can-stop-work", choices=("yes", "no"), help="может ли решение остановить работу всех сессий")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ себе на вопрос из списка")
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"))
+    s = cmd("supersede", "решение отменено или заменено другим: помечается, не исчезает")
+    s.add_argument("id")
+    s.add_argument("--by", help="чем заменено: D-… на D-…, R-… на R-…; веху (M-…) — чем угодно из трёх")
+    s.add_argument("--why", help="снято без замены: почему")
+    s = cmd("forget", "удалить решение, записанное по ошибке (дубль, мусор); отменённое — через supersede")
+    s.add_argument("id")
+    s = cmd("digest", "Markdown-сводка действующих решений")
+    s.add_argument("--area", choices=tuple(AREAS))
+    s.add_argument("--session")
+    s.add_argument("--days", type=int, default=7)
+    s.add_argument("--out", type=Path, help=f"файл; по умолчанию только печать")
+    s = cmd("milestone", "веха работы агента; печатает M-N", at=True)
+    s.add_argument("--until", help="временная: держится до ЧЧ:ММ или ISO, потом на странице «истекло»")
+    s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
+    s.add_argument("session")
+    s.add_argument("text")
+    s = cmd("ruling", "решение владельца: время ставится само в момент записи", at=True)
+    s.add_argument("--until", help="временное: держится до ЧЧ:ММ или ISO, потом на странице «истекло»")
+    s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
+    s.add_argument("text", help="его слова дословно: проверок текста для владельца на них нет")
+    s.add_argument("--about", help="о чём: предмет, вопрос, на который он отвечал, что из этого следует")
+    s.add_argument("--ask", help="A-N: ответ на этот запрос — о чём берётся из его вопроса")
+    s.add_argument("--session", help="к работе какого агента относится")
+    s.add_argument("--area", choices=tuple(AREAS), required=True, help=AREA_HELP)
+    s = cmd("reword", "переписать текст решения, пункта для владельца или вехи (время не меняется)")
+    s.add_argument("kind", choices=tuple(REWORD))
+    s.add_argument("ref", help="id решения или пункта; для вехи и решения владельца — нынешний текст")
+    for f in ("--what", "--why", "--undo-how", "--action", "--blocks", "--reply", "--answer", "--text"):
+        s.add_argument(f)
+    s.add_argument("--about", help="только для ruling: о чём его слова")
+    s.add_argument("--area", choices=tuple(AREAS), help="только для decision и ruling")
+    s.add_argument("--urgency", choices=URGENCIES, help="только для ask: переклассифицировать запрос")
+    s.add_argument("--if-not", help="только для ask")
+    s.add_argument("--advice", help="только для ask")
+    s = cmd("asks", "открытые запросы владельцу, по срочности")
+    s.add_argument("--urgency", choices=URGENCIES)
+    s = cmd("prune", "убрать закрытые пункты, решения и вехи старше N дней")
+    s.add_argument("--days", type=int, default=7)
+    s = cmd("timing", "сроки агентов: с какого времени спрашивать о сообщениях, порог расхождения")
+    s.add_argument("--start", help="ЧЧ:ММ или ISO; первый запуск")
+    s.add_argument("--threshold", type=float, help="доля оценки, после которой «разошлось» (по умолчанию 0.25)")
+    s.add_argument("--review-hours", type=int, help="разбор порядка действий нужен не позже, чем через N часов "
+                   "после разошедшейся задачи (по умолчанию 24)")
+    s.add_argument("--split-minutes", type=int, help="задача с оценкой больше N минут заводится только шагами (45)")
+    s.add_argument("--checkin-every", type=int, help="сверка по ходу не реже чем через N шагов и перед последним (2)")
+    s = cmd("review", "разбор порядка действий: сессии, самого диспетчера или общего процесса", at=True)
+    s.add_argument("session", help="имя сессии, «диспетчер» или процесс: стенд, сборка, отчёты")
+    s.add_argument("--found", required=True, help="что нашёл, одной-двумя фразами")
+    s.add_argument("--taken", type=int, required=True, help="сколько ускорений взято")
+    s.add_argument("--decision", help="D-N, если разбор записан решением")
+    s.add_argument("--detail", help="подробно: порядок с минутами, что взято и что нет, почему")
+    s = cmd("task", "поставить сессии задачу с оценкой; печатает T-N", at=True)
+    s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
+    s.add_argument("session")
+    s.add_argument("--what", required=True, help="задача, одной фразой")
+    s.add_argument("--minutes", type=int, help="оценка сессии до начала, минут")
+    s.add_argument("--basis", help="на чём оценка основана")
+    s.add_argument("--not-asked", help="оценки нет: почему")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которым задача поставлена")
+    s.add_argument("--step", action="append", help="подзадача; у каждой своя --step-minutes, сумма — оценка задачи")
+    s.add_argument("--step-minutes", type=int, action="append")
+    s.add_argument("--slow-spots", help="медленные и неудобные места, которые сессия назвала к этой задаче")
+    s.add_argument("--slow-spots-none", help="не спрашивал: почему")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s = cmd("task-start", "задача начата (по часам хоста)", at=True)
+    s.add_argument("id")
+    s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at)")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s = cmd("task-done", "задача закончена или снята (по часам хоста)", at=True)
+    s.add_argument("id")
+    s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at и --cut)")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--cut", help="сорвана или снята: почему")
+    s = cmd("task-step", "шаг задачи сделан (по часам хоста)")
+    s.add_argument("id")
+    s.add_argument("k", type=int, help="номер шага с 1")
+    s.add_argument("--by", help="имя сессии, если отмечает она сама")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.set_defaults(at=None)
+    s = cmd("task-more", "задача ещё идёт: новая полная оценка от начала", at=True)
+    s.add_argument("id")
+    s.add_argument("--minutes", type=int, required=True)
+    s.add_argument("--why", required=True)
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s = cmd("task-cause", "причина расхождения оценки и факта")
+    s.add_argument("id")
+    s.add_argument("--text", required=True, help="причина по этой задаче")
+    s.add_argument("--repeat", help="C-N: та же повторяющаяся причина ещё раз")
+    s.add_argument("--new-cause", help="завести повторяющуюся причину сессии (общими словами); печатает C-N")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s = cmd("measure", "мерка сессии по фактам: какая работа сколько занимает")
+    s.add_argument("session")
+    s.add_argument("--work", required=True)
+    s.add_argument("--measure", required=True)
+    cmd("untracked", "что по срокам не внесено: сообщения без отметки, истёкшие оценки, расхождения без причины")
+    s = cmd("track", "отметить сообщение: ставит или касается задачи T-N, или не задача")
+    s.add_argument("ref", help="номер из ctl.py untracked или время ЧЧ:ММ[:СС]")
+    s.add_argument("--kind", choices=state_model.PROTO_KEYS, help="вид входящего по протоколу; off — вне протокола")
+    s.add_argument("--task")
+    s.add_argument("--none", action="store_true")
+    s = cmd("defer", "отложить работу до условия; печатает W-N", at=True)
+    s.add_argument("--what", required=True)
+    s.add_argument("--who", required=True, help="сессия, «диспетчер» или «владелец»")
+    s.add_argument("--when", required=True, choices=tuple(WHENS), help="; ".join(f"{k} — {v}" for k, v in WHENS.items()))
+    s.add_argument("--text", help="условие словами; для merged — какая работа, для date — дата ISO")
+    s.add_argument("--detail")
+    s = cmd("defer-close", "отложенное сделано или снято", at=True)
+    s.add_argument("id")
+    s.add_argument("--done", action="store_true")
+    s.add_argument("--drop", help="снято: почему")
+    s = cmd("defer-wait", "условие наступило, а отложенное ещё ждёт: почему", at=True)
+    s.add_argument("id")
+    s.add_argument("--why", required=True)
+    s = cmd("defer-move", "условие наступило, но дело ждёт другого: новое условие, считается с этого момента", at=True)
+    s.add_argument("id")
+    s.add_argument("--when", required=True, choices=tuple(WHENS), help="; ".join(f"{k} — {v}" for k, v in WHENS.items()))
+    s.add_argument("--text", help="условие словами; для session_up — имя сессии, для merged — номер или имя работы")
+    s.add_argument("--why", required=True)
+    s = cmd("pause", "владелец поставил всю работу на паузу или снял её", at=True)
+    s.add_argument("state", choices=("on", "off"))
+    s.add_argument("--said", required=True, help="слова владельца")
+    s = cmd("happened", "условие наступило: пауза снята, стенд свободен, работа слита…", at=True)
+    s.add_argument("kind", choices=tuple(WHENS))
+    s.add_argument("--text", help="для merged — какая работа (тем же словом, что в defer --text); для функций "
+                   f"под правилом одобрения — {', '.join(sorted(GATED)) or 'в настройках их нет'}: отказ без одобренного отчёта")
+    s = cmd("deferred", "открытое отложенное, по условиям")
+    s.add_argument("--due", action="store_true", help="только то, чьё условие наступило")
+    cmd("protocol", "входящие по видам протокола за час и сутки, обращения диспетчера к модели, давность карточек")
+    s = cmd("correct", "поправка: запись или сказанное в переписке отозвано или исправлено", at=True)
+    s.add_argument("on", choices=("decision", "ask", "ruling", "milestone", "task", "deferred", "report", "chat"))
+    s.add_argument("ref", help="id записи (для вехи — её текст); для chat — где и когда сказано")
+    s.add_argument("--was", required=True, help="что было сказано")
+    s.add_argument("--is", dest="is_", required=True, help="что на деле")
+    s.add_argument("--source", required=True, help="откуда узнал")
+    s.add_argument("--detail")
+    s = cmd("question-add", "добавить простой вопрос; печатает Q-N", at=True)
+    s.add_argument("--text", required=True)
+    s.add_argument("--stage", required=True, choices=("set", "accept"), help="set — при постановке, accept — при приёмке")
+    s.add_argument("--covered-by", choices=("estimate", "slow_spots"), help="уже закрыт оценкой или медленными местами")
+    s.add_argument("--report", action="store_true", help="без настоящего ответа отчёт не принимается к показу")
+    s.add_argument("--detail", help="слова владельца, породившие вопрос")
+    s = cmd("question-reword", "переформулировать вопрос: прежний текст остаётся в истории", at=True)
+    s.add_argument("id")
+    s.add_argument("--text", required=True)
+    s.add_argument("--why", required=True)
+    s = cmd("question-retire", "снять вопрос", at=True)
+    s.add_argument("id")
+    s.add_argument("--why", required=True)
+    s = cmd("question-set", "условия вопроса: «не применимо» не принимается; у отчёта отвечает проверка пользователем")
+    s.add_argument("id")
+    s.add_argument("--no-na", action="store_true")
+    s.add_argument("--hamster", action="store_true")
+    s.add_argument("--during", action="store_true", help="задаётся и по ходу длинной задачи (ctl.py checkin)")
+    s.add_argument("--decide", action="store_true", help="диспетчер отвечает на него при каждом своём решении")
+    s.add_argument("--decide-no-na", action="store_true", help="то же, и «не применимо» не принимается")
+    cmd("questions", "список простых вопросов")
+    s = cmd("checkin", "сверка по ходу задачи: ответы сессии на вопросы «по ходу», с её сообщением")
+    s.add_argument("id")
+    s.add_argument("--step", type=int, required=True, help="после какого шага (с 1)")
+    s.add_argument("--msg", required=True, help="номер из ctl.py untracked, ЧЧ:ММ[:СС] из ctl.py incoming или last-round — её последний КРУГ после шага")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"))
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"))
+    s = cmd("behind", "сверить работу сессий с основной версией: отстала ли, сводится ли, какие общие файлы")
+    s.add_argument("name", nargs="?", help="с --full: чья печать полная")
+    s.add_argument("--full", action="store_true", help="все файлы, а не первые пять")
+    s = cmd("behind-told", "сессии сказано свести работу с основной версией")
+    s.add_argument("name")
+    s.add_argument("--msg", required=True, help="номер или ЧЧ:ММ из ctl.py untracked: твоё сообщение этой сессии")
+    s = cmd("dispatcher-log", "добавить файл записи сессии диспетчера (после возобновления она пишет в новый)")
+    s.add_argument("path")
+    s = cmd("say", "сессия пишет неблокирующее на доску: готово, находка, круг", at=True)
+    s.add_argument("session")
+    s.add_argument("--kind", required=True, choices=tuple(k for k in state_model.PROTO_KEYS if k != "off"))
+    s.add_argument("--task")
+    s.add_argument("text")
+    s = cmd("board", "доска: непрочитанное по сессиям, счёт «подано / прочитано»; --read — прочесть и отметить")
+    s.add_argument("--read", action="store_true")
+    s = cmd("incoming", "последние сообщения сессии диспетчеру: время, вид, первая строка — на что сослаться")
+    s.add_argument("session")
+    s.add_argument("--kind", help="вид по протоколу: round|круг, done|готово, …")
+    s.add_argument("-n", type=int, default=10)
+    s = cmd("task-unaccepted", "законченные задачи закрыть без приёмки: одна причина, одна запись в реестре промахов")
+    s.add_argument("ids", nargs="+")
+    s.add_argument("--why")
+    cmd("tick-open", "часовое уведомление началось; первой строкой — если прошлое не принято")
+    cmd("tick-status", "три числа тика: прочего не внесено, исходящих несверено, сообщений владельца без отметки")
+    s = cmd("tick-accept", "принять тик: только при трёх нулях; --why — в обход, причина уходит в реестр промахов")
+    s.add_argument("--why")
+    cmd("dispatcher-scratch", "папка выгрузки страницы в блокноте нынешней сессии диспетчера")
+    cmd("seen", "что инструмент видит сам: слитые работы по номеру и свободный стенд по арендам машин (vm_tool в настройках)")
+    cmd("red", "спросить общего наблюдателя о каждой открытой работе: где кто-то должен действовать сейчас")
+    s = cmd("red-told", "сессии сказано, что её работа стоит и почему")
+    s.add_argument("name")
+    s.add_argument("--msg", required=True, help="номер или ЧЧ:ММ из ctl.py untracked: твоё сообщение этой сессии")
+    s = cmd("slip-guard", "промах теперь ограничен фактически")
+    s.add_argument("id", metavar="S-N")
+    s.add_argument("--what", dest="holds", required=True, help="что именно теперь отказывает")
+    s.add_argument("--proof", required=True, help="команда или тест, который это показывает")
+    s = cmd("slip-no-guard", "промах механически не ограничить: честная запись, видна отдельным числом")
+    s.add_argument("id", metavar="S-N")
+    s.add_argument("--why", dest="reason", required=True)
+    s = cmd("page-accepted", "вид страницы владельца принят: запоминает её шаблон и стили")
+    s.add_argument("--by", dest="judge", required=True, choices=state_model.PAGE_JUDGES, help="advisor — советник; user — глазами пользователя")
+    s.add_argument("--verdict", required=True)
+    s = cmd("usage-sample", "замер счётчиков лимита и расхода по журналам с прошлого замера", at=True)
+    s.add_argument("--counter", action="append", metavar="ОКНО=ПРОЦЕНТ", help="точка задним числом, например «week (all models)=80»")
+    s.add_argument("--note", help="откуда точка")
+    s = cmd("usage-event", "событие для журнала расхода: сброс лимита владельцем, смена плана", at=True)
+    s.add_argument("text")
+    s = cmd("measure-day", "меры дня для сравнения вариантов взаимодействия: диспетчер N, k, C по часам, промахи кэша, "
+                           "ответ на блокирующее, работа, качество, строка сравнения дней")
+    s.add_argument("day", help="дата ГГГГ-ММ-ДД")
+    s.add_argument("--variant", help="записать вариант этого дня (A, А+Б…) и напечатать меры")
+    s = cmd("spend", "отчёт о расходе за период: счётчики, сессии, задачи с шагами и вехами, диспетчер до и после протокола")
+    s.add_argument("--since", required=True, help="ЧЧ:ММ сегодня или ISO")
+    s.add_argument("--protocol", default="15:35", help="когда введён протокол сообщений")
+    cmd("usage-factor", "пересчитать множитель модели Fable по журналу замеров счётчиков")
+    s = cmd("usage", "расход за период: по сессиям и задачам, доля помощников, размер разговора, цена процента")
+    s.add_argument("--hours", type=int, default=24)
+    s = cmd("slip", "промах, на который указал владелец; печатает S-N", at=True)
+    s.add_argument("--who", required=True, help="«диспетчер» или имя сессии")
+    s.add_argument("--what", required=True, help="что было сделано не так, одной фразой")
+    s.add_argument("--said", required=True, help="слова владельца дословно")
+    s.add_argument("--cost", required=True, help="чем это грозило или что стоило")
+    s.add_argument("--fix", required=True, help="что сделано, чтобы не повторилось")
+    s.add_argument("--fix-kind", required=True, choices=FIX_KIND_KEYS, help="; ".join(f"{k} — {v}" for k, v in FIX_KINDS.items()))
+    s.add_argument("--repeat", help="S-N: он указал на то же второй раз")
+    s.add_argument("--ref", help="связанная запись: R-N, Q-N, T-N")
+    s.add_argument("--detail")
+    s = cmd("watcher", "список фоновых сторожей для передачи дел: add ИМЯ --cmd … --why … | remove ИМЯ")
+    s.add_argument("action", choices=["add", "remove"])
+    s.add_argument("name")
+    s.add_argument("--cmd", dest="cmd_line", help="команда, которой сторож поднимается")
+    s.add_argument("--why", dest="watches", help="что он сторожит")
+    cmd("handover", "одна страница новому диспетчеру: что читать первым, какие сторожа поднять, кто чего ждёт")
+    s = cmd("rulings", "решения владельца: номер, время, его слова, о чём")
+    s.add_argument("--no-context", action="store_true", help="только старые, у которых «о чём» нет")
+    cmd("slips", "реестр промахов: повторы сверху, затем по тому, чей, и по роду исправления")
+    s = cmd("round", "круг случайных вопросов работающим сессиям", at=True)
+    s.add_argument("--sessions", nargs="+", required=True)
+    s.add_argument("--questions", nargs="+", required=True, metavar="Q-N")
+    s.add_argument("--found-on", nargs="*", metavar="Q-N", help="на каких вопросах были находки")
+    s.add_argument("--findings", type=int, required=True)
+    s.add_argument("--actions", type=int, required=True)
+    s.add_argument("--empty", type=int, required=True)
+    s.add_argument("--cost", required=True, help="цена: сообщения, минуты сессии")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--late", action="store_true", help="ответ сессии, пропущенной в последнем жребии (round-skip), пришёл позже")
+    g.add_argument("--before-draw", action="store_true", help="круг, заданный вручную до первого жребия: только с --at раньше него")
+    s.add_argument("--detail")
+    cmd("round-draw", "вытянуть три вопроса для круга: печатает их и кого спросить", at=True)
+    s = cmd("round-skip", "сессию из жребия в этом круге не спрашивали: почему")
+    s.add_argument("session")
+    s.add_argument("--why", dest="reason", required=True)
+    cmd("rounds", "сводка кругов: сессий из 40, доля ответов с находкой, по каждому вопросу")
+    s = cmd("round-result", "итог замера кругов случайных вопросов", at=True)
+    s.add_argument("--text", required=True)
+    s = cmd("report-evidence", "что видит человек: запись экрана с лентой событий и файл пути; или почему записи нет")
+    s.add_argument("id")
+    s.add_argument("--recording")
+    s.add_argument("--path")
+    s.add_argument("--none", help="записи нет: почему")
+    s = cmd("report-hamster", "проверка глазами пользователя (навык hamster-check) к отчёту; время — часы хоста")
+    s.add_argument("id")
+    s.add_argument("--verdict", required=True, choices=("ok", "not_ok", "not_applicable"))
+    s.add_argument("--main", help="строка «главное» из ответа дословно")
+    s.add_argument("--path", required=True, help="файл пути, который показывали; копируется в каталог инструмента")
+    s.add_argument("--shot", action="append", help="путь к снимку; сколько угодно")
+    s.add_argument("--why", help="при not_applicable: почему человек ничего не видит и не нажимает")
+    s.add_argument("--detail", help="весь ответ — только для расширенного вида")
+    s = cmd("task-accept", "приёмка законченной задачи: ответы на вопросы приёмки одной командой", at=True)
+    s.add_argument("id")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--stale", action="store_true", help="сессии уже нет и принимать нечего: закрыть с причиной --why")
+    s.add_argument("--why", dest="stale_why")
+    s = cmd("report", "отчёт сессии по функции для владельца; печатает P-N")
+    s.add_argument("session")
+    s.add_argument("--feature", required=True, choices=tuple(FEATURES), help="; ".join(f"{k} — {v}" for k, v in FEATURES.items()))
+    s.add_argument("--path", required=True, help="путь к файлу отчёта")
+    s.add_argument("--detail")
+    s = cmd("report-read", "круг чтения: что вернул", at=True)
+    s.add_argument("id")
+    s.add_argument("--returned", required=True, help="замечания списком")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s = cmd("report-fixed", "что исправлено по последнему кругу")
+    s.add_argument("id")
+    s.add_argument("--fixed", required=True)
+    s = cmd("report-accept", "последний круг принят к показу владельцу", at=True)
+    s.add_argument("id")
+    s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
+    s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s = cmd("report-shown", "отчёт показан владельцу", at=True)
+    s.add_argument("id")
+    s = cmd("report-answer", "ответ владельца на отчёт, дословно", at=True)
+    s.add_argument("id")
+    s.add_argument("--answer", required=True)
+    s.add_argument("--approved", action="store_true", help="владелец одобрил слияние")
+    s = cmd("detail", "дописать подробность к записи (на страницу владельца не попадает)")
+    s.add_argument("kind", choices=tuple(DETAIL))
+    s.add_argument("ref", help="id; для вехи — её текст")
+    s.add_argument("--text", required=True)
+    s = cmd("chronicle", "хронология всего записанного: обычная или --full с подробностями")
+    s.add_argument("--full", action="store_true")
+    s.add_argument("--days", type=int, default=7)
+    s.add_argument("--out", type=Path)
+    s = cmd("tracker", "Markdown-выгрузка трекера сроков")
+    s.add_argument("--out", type=Path)
+    s.add_argument("--unaccepted", action="store_true", help="только сданные и не принятые задачи: номер, сессия, когда сдана, что")
+    cmd("migrate", "перевести файл старой версии (5 или 6) в нынешнюю")
+    cmd("check", "проверить файл")
+    s = cmd("show", "напечатать")
+    s.add_argument("section", nargs="?", choices=SECTIONS)
+    return p
+
+
+def load() -> Raw:
+    if not STATE.exists():
+        return empty_state()
+    return cast(Raw, json.loads(STATE.read_text(encoding="utf-8")))
+
+
+DIGEST = SETTINGS.digest
+CHRONICLE = SETTINGS.chronicle
+DIGEST_ON = {"decide", "ruling", "supersede", "forget", "reword", "prune", "rename"}
+
+
+def main(argv: list[str]) -> int:
+    a = parser().parse_args(argv)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            st = load()
+            if a.cmd != "migrate" and st.get("version") in (5, 6, 7):
+                migrate(st)  # under the lock: the version moves with the first command, no window of refusals
+            if a.cmd == "migrate":
+                dropped = migrate(st)
+                parse_state(st)
+                print("убрано: " + (", ".join(dropped) or "ничего"))
+            else:
+                if a.cmd != "forget":  # forget repairs a file the parser refuses; the parse after the write still runs
+                    parse_state(st)
+                if a.cmd == "check":
+                    print("ok")
+                    return 0
+                if a.cmd == "digest":
+                    text = digest.render(parse_state(st), datetime.now().astimezone(), days=a.days, area=a.area,
+                                         session=a.session)
+                    if a.out:
+                        a.out.write_text(text, encoding="utf-8")
+                    print(text)
+                    return 0
+                if a.cmd == "unrecorded":
+                    sent, done = sent_since(st)
+                    todo = reconcile.pending(sent, done)
+                    for n, s in enumerate(todo, 1):
+                        print(f"{n:3} {s.at.astimezone():%H:%M:%S} → {s.to}: {s.summary}")
+                    print(f"несверенных: {len(todo)}")
+                    return 0
+                if a.cmd == "unanswered":
+                    said, done = owner_since(st)
+                    left = reconcile.unanswered(said, done)
+                    for n, s in enumerate(left, 1):
+                        print(f"{n:3} {s.at.astimezone():%H:%M:%S}: {s.head}")
+                    print(f"без отметки: {len(left)}")
+                    return 0
+                if a.cmd == "tick-status":
+                    other, out_, owner = tick_left(st)
+                    print(f"прочего не внесено: {len(other)}; исходящих несверено: {len(out_)}; "
+                          f"сообщений владельца без отметки: {len(owner)}"
+                          + ("" if other or out_ or owner else " — ctl.py tick-accept"))
+                    return 0
+                if a.cmd == "incoming":
+                    if a.kind is not None and a.kind not in KIND_WORDS:
+                        raise Refused(f"вид {a.kind!r}: допустимо {', '.join(KIND_WORDS)}")
+                    _, heard, _ = messages(st)
+                    kinds = heard_kinds(st)
+                    want = KIND_WORDS[a.kind] if a.kind is not None else None
+                    mine = [h for h in heard if h.who == a.session and want in (None, heard_kind(h, kinds))]
+                    for h in mine[-a.n:]:
+                        k = heard_kind(h, kinds)
+                        print(f"{h.at.astimezone():%d.%m %H:%M:%S} [{state_model.PROTOS[k] if k else '—'}] {h.head[:160]}")
+                    print(f"сообщений: {len(mine)}" + (f", показаны последние {a.n}" if len(mine) > a.n else ""))
+                    return 0
+                if a.cmd == "dispatcher-scratch":
+                    f = dispatcher_files(st)[-1]
+                    print(Path(f"/tmp/claude-{os.getuid()}") / f.parent.name / f.stem / "scratchpad" / "artifact")
+                    return 0
+                if a.cmd == "untracked":
+                    todo = untracked(st)
+                    for n, m in enumerate(todo, 1):
+                        print(f"{n:3} {describe(m)}")
+                    holes = other_holes(st)
+                    for h in holes:
+                        print(f"  — {h}")
+                    print(f"сообщений без отметки: {len(todo)}; прочего не внесено: {len(holes)}")
+                    return 0
+                if a.cmd == "asks":
+                    for x in parse_state(st).owner_asks:
+                        if x.status.kind == "open" and a.urgency in (None, x.urgency):
+                            print(f"{x.id} [{URGENCY_WORDS[x.urgency]}] {x.what}"
+                                  + (f" — совет: {x.advice}; если не решать: {x.if_not}" if x.urgency == "whenever" else ""))
+                    return 0
+                if a.cmd == "usage-sample":
+                    if a.counter:   # a point entered after the fact: «window=pct», the spend still comes from the logs
+                        counters: list[dict[str, object]] = [{"window": c.split("=")[0], "pct": int(c.split("=")[1]), "resets": ""}
+                                                             for c in a.counter]
+                        source = "entered by hand"
+                    else:
+                        counters, source = usage.read_counter(), "counter"
+                        if not counters:
+                            raise Refused("счётчик не ответил или его вывод не разобран")
+                    rec = usage.sample(datetime.fromisoformat(when(a.at)), counters, source, a.note)
+                    print("; ".join(f"{c['window']}: {c['pct']} %" for c in counters), "—", cast(Raw, rec["spent"])["answers"], "ответов с прошлого замера")
+                    return 0
+                if a.cmd == "usage-event":
+                    usage.append({"kind": "event", "at": when(a.at), "text": a.text})
+                    print("ok")
+                    return 0
+                if a.cmd == "usage":
+                    print(usage_report(parse_state(st), a.hours))
+                    return 0
+                if a.cmd == "measure-day":
+                    try:
+                        day = datetime.fromisoformat(a.day).astimezone()
+                    except ValueError:
+                        raise Refused("дата ГГГГ-ММ-ДД") from None
+                    if a.variant:
+                        usage.append({"kind": "variant", "at": now_iso(), "day": f"{day:%Y-%m-%d}", "variant": a.variant})
+                    print(measure_day_report(st, day))
+                    return 0
+                if a.cmd == "spend":
+                    print(spend_report(parse_state(st), datetime.fromisoformat(when(a.since)),
+                                       datetime.fromisoformat(when(a.protocol))))
+                    return 0
+                if a.cmd == "usage-factor":
+                    smp = usage.records("sample")
+                    first = min((datetime.fromisoformat(str(r["at"])) for r in smp), default=datetime.now().astimezone())
+                    ans = usage.read_answers(usage.recent_files(first), first)
+                    got = usage.measure_factor(usage.intervals(smp, ans))
+                    print(f"в usage.py (замер 30.11): {dict(usage.MODEL_FACTOR)}; по журналу замеров: "
+                          + (f"fable {got[0]} на {got[1]} промежутках между соседними по времени замерами" if got else "замеров мало"))
+                    return 0
+                if a.cmd == "handover":
+                    try:
+                        left = reconcile.unanswered(*owner_since(st))
+                    except Refused:   # the reconciliation of his messages was never started: nothing to list
+                        left = []
+                    print(handover.render(parse_state(st), datetime.now().astimezone(),
+                                          [f"{s.at.astimezone():%d.%m %H:%M}: {s.head}" for s in left], later_holes(st)))
+                    return 0
+                if a.cmd == "rulings":
+                    for r in parse_state(st).rulings:
+                        if not (a.no_context and r.about):
+                            print(f"{r.id}\t{r.at.astimezone():%d.%m %H:%M}\t{r.text}" + (f"\t— {r.about}" if r.about else ""))
+                    return 0
+                if a.cmd == "slips":
+                    sl = parse_state(st).slips
+                    rep_ = [x for x in sl if x.repeat]
+                    ss = state_model.slip_states(sl)
+                    n_ = lambda *k: sum(1 for v in ss.values() if v in k)  # noqa: E731
+                    print(f"Без ограничения: {n_('open', 'broken')} (из них охрана не сработала: {n_('broken')}); "
+                          f"механически не ограничить: {n_('cannot')}; ограничено: {n_('held')}; всего {len(sl)}, повторов {len(rep_)}")
+                    if rep_:
+                        print("\nПОВТОРЫ:")
+                        for x in rep_:
+                            print(f"  {x.id} (повтор {x.repeat}) {x.who}: {x.what} — {FIX_KINDS[x.fix_kind]}: {x.fix}")
+                    for who in sorted({x.who for x in sl}):
+                        print(f"\n{who}:")
+                        for kind in FIX_KIND_KEYS:
+                            for x in sl:
+                                if x.who == who and x.fix_kind == kind:
+                                    print(f"  [{state_model.SLIP_STATES[ss[x.id]]}; {FIX_KINDS[kind]}] {x.id} {x.at.astimezone():%d.%m %H:%M} {x.what} — {x.fix}"
+                                          + (f" · {x.ref}" if x.ref else ""))
+                    return 0
+                if a.cmd == "rounds":
+                    rs = parse_state(st).rounds
+                    print(rounds.render(rs) if rs else "Кругов ещё не было.")
+                    return 0
+                if a.cmd == "questions":
+                    print(questions.render(parse_state(st).questions))
+                    return 0
+                if a.cmd == "board" and not a.read:
+                    print("\n".join(board_lines(st)))
+                    return 0
+                if a.cmd == "protocol":
+                    print("\n".join(protocol_report(st)))
+                    return 0
+                if a.cmd == "deferred" and a.due:
+                    print("\n".join(later_holes(st)) or "наступивших нет")
+                    return 0
+                if a.cmd == "deferred":
+                    lt = parse_state(st).later
+                    for d in sorted((d for d in (lt.items if lt else ()) if d.closed is None), key=lambda d: d.when):
+                        print(f"{d.id} [{WHENS[d.when]}: {d.text}] {d.what} — {d.who}")
+                    for h in later_holes(st):
+                        print(f"  — {h}")
+                    return 0
+                if a.cmd == "chronicle":
+                    text = chronicle.render(parse_state(st), datetime.now().astimezone(), full=a.full, days=a.days)
+                    if a.out:
+                        a.out.write_text(text, encoding="utf-8")
+                    print(text)
+                    return 0
+                if a.cmd == "tracker":
+                    tm = parse_state(st).timing
+                    if tm is None:
+                        raise Refused("сроки не начаты")
+                    if a.unaccepted:
+                        n = 0
+                        for t in tm.tasks:
+                            if isinstance(t.phase, state_model.Finished) and t.accepted is None:
+                                n += 1
+                                print(f"{t.id}  {t.session}  сдана {t.phase.ended.astimezone():%d.%m %H:%M}  {t.what}")
+                        print(f"сдано и не принято: {n}")
+                        return 0
+                    text = timing.render(tm, datetime.now().astimezone())
+                    if a.out:
+                        a.out.write_text(text, encoding="utf-8")
+                    print(text)
+                    return 0
+                if a.cmd == "show":
+                    print(json.dumps(st[a.section] if a.section else st, ensure_ascii=False, indent=1))
+                    return 0
+                for f in OWNER_FIELDS:
+                    if (f == "text" and a.cmd == "ruling") or (f == "text" and a.cmd == "reword" and a.kind == "ruling"):
+                        continue   # his words are kept verbatim; «about» carries the checks
+                    v = getattr(a, f, None)
+                    for x in v if isinstance(v, list) else [v]:
+                        for y in x if isinstance(x, list) else [x]:  # --answer Q-N «text» arrives as a pair
+                            plain(y, f)
+                WRITES[a.cmd](st, a)
+                parse_state(st)
+        except (ParseError, Refused, json.JSONDecodeError) as e:
+            print(f"ОТКАЗ: {e}", file=sys.stderr)
+            return 2
+        if STATE.exists():  # state.json is not in git (a stash once wiped records): one copy an hour, two days kept
+            snap = STATE.parent / "backups" / f"state-{datetime.now():%Y%m%d-%H}.json"
+            if not snap.exists():
+                snap.parent.mkdir(exist_ok=True)
+                snap.write_bytes(STATE.read_bytes())
+                for old_snap in sorted(snap.parent.glob("state-*.json"))[:-48]:
+                    old_snap.unlink()
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, STATE)
+        if a.cmd in DIGEST_ON:  # under the same lock, so the file never lags the log
+            DIGEST.write_text(digest.render(parse_state(st), datetime.now().astimezone()), encoding="utf-8")
+        # the full timeline the dispatcher reads at a session start and after its context is compacted
+        if a.cmd == "task-done" and not a.cut:
+            try:   # measuring never fails the command: the row can be rebuilt from the logs later
+                usage.append(task_row(st, a.id))
+            except (OSError, ValueError) as e:
+                print(f"замер задачи не записан: {e}", file=sys.stderr)
+        if a.cmd in QUESTION_CMDS:  # the sessions' copy: an export, never a source
+            QUESTIONS.write_text(questions.render(parse_state(st).questions), encoding="utf-8")
+        CHRONICLE.write_text(chronicle.render(parse_state(st), datetime.now().astimezone(), full=True), encoding="utf-8")
+        tm = parse_state(st).timing
+        if a.cmd in TIMING_CMDS and tm is not None:  # the tracker file is an export, never a source
+            TRACKER.write_text(timing.render(tm, datetime.now().astimezone()), encoding="utf-8")
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

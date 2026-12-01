@@ -1,0 +1,5 @@
+{
+  "include": ["."],
+  "exclude": ["tests", "tools", "**/__pycache__", "**/.*"],
+  "pythonVersion": "3.12"
+}

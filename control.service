@@ -1,0 +1,15 @@
+# A template: README «Install» writes @DIR@ as the folder this file is in.
+[Unit]
+Description=Local agent control page (127.0.0.1:8765)
+
+[Service]
+ExecStart=/usr/bin/python3 @DIR@/server.py
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=@DIR@
+Restart=on-failure
+RestartSec=10
+MemoryMax=300M
+Nice=10
+
+[Install]
+WantedBy=default.target

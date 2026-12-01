@@ -1,0 +1,12 @@
+__pycache__/
+state.lock
+state.tmp
+facts.json
+*.log
+.pytest_cache/
+state.json
+backups/
+hamster/
+shots/
+usage-log.jsonl
+private-words.txt
