@@ -83,7 +83,7 @@ def _text(content: object) -> str | None:
 def owner_messages(lines: Iterable[str], since: datetime) -> list[Said]:
     """The owner's typed turns at or after `since`, oldest first: no reminders, notices, peers, schedules, summaries.
 
-    Two shapes: a turn of his own, or a queued_command attachment with a human origin (typed mid-turn, 27.11).
+    Two shapes: a turn of his own, or a queued_command attachment with a human origin (typed mid-turn).
     The same words seen in both shapes within 15 minutes count once.
     """
     found: list[Said] = []

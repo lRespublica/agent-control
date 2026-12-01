@@ -99,9 +99,9 @@ def interactions(b: Browser) -> None:
           {"строк до": g0["n"], "строк после": g1["n"], "раскрыто": g1["open"], "масштаб": [g0["pph"], g1["pph"]]})
     b.go(URL + "?theme=light#day")
     all_rows = b.js(STATE)["rows"]
-    b.go(URL + "?theme=light#day?who=forms&kind=auto")
+    b.go(URL + "?theme=light#day?who=alpha&kind=auto")
     f = b.js(STATE)
-    check("фильтры по агенту и виду складываются", 0 < f["rows"] < all_rows and "forms" in f["shown"],
+    check("фильтры по агенту и виду складываются", 0 < f["rows"] < all_rows and "alpha" in f["shown"],
           {"строк всего": all_rows, "строк с фильтром": f["rows"], "подпись": f["shown"].strip()[:80]})
 
 
@@ -138,7 +138,7 @@ def shots(b: Browser) -> None:
         b.shot(str(SHOTS / f"day-{theme}-1280-calm.png"), full=True)
     b.go(URL + "?theme=dark&demo=stale#day")
     b.shot(str(SHOTS / "day-dark-1280-stale.png"), full=True)
-    b.go(URL + "?theme=light#day?who=forms&kind=auto")
+    b.go(URL + "?theme=light#day?who=alpha&kind=auto")
     b.shot(str(SHOTS / "day-light-1280-filter.png"), full=True)
     for theme in ("dark", "light"):  # the owner's own view: three events opened in the feed
         b.go(URL + f"?theme={theme}#day")

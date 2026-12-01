@@ -1,4 +1,4 @@
-/* Owner page style, from control-mock/styleguide.html (UI advisor, 2026-11-25). */
+/* Owner page style. */
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:var(--fs)/1.5 var(--font);overflow-x:hidden}

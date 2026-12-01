@@ -1698,7 +1698,7 @@ def spend_report(st: State, since: datetime, protocol_at: datetime) -> str:
     """Numbers only, from the logs: counters, spend by session and by task, the dispatcher's calls by hour."""
     now = datetime.now().astimezone()
     out = [f"Расход с {since:%d.%m %H:%M} до {now:%H:%M}. Вес — виды токенов {dict(usage.WEIGHTS)} × множитель модели "
-           f"{dict(usage.MODEL_FACTOR)} (замер 30.11, грубый); млн взвешенных", "", "== счётчики (замеры из журнала) =="]
+           f"{dict(usage.MODEL_FACTOR)} (грубый замер); млн взвешенных", "", "== счётчики (замеры из журнала) =="]
     smp = [r for r in usage.records("sample") if datetime.fromisoformat(str(r["at"])) >= since]
     ans = usage.read_answers(usage.recent_files(since), since, now)
     ivs = usage.intervals(smp, ans)          # by time, not by line; spend recounted from the logs
@@ -1767,7 +1767,7 @@ def usage_report(st: State, hours: int) -> str:
     sid_name = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids}
     titles = usage.titles()   # a log's own title: less reliable than the id a session recorded, better than eight hex digits
     out = [f"Расход за {hours} ч (по журналам этой машины). Веса видов токенов — допущение: {dict(usage.WEIGHTS)}; "
-           f"множители моделей — замер 30.11, пересчёт ctl.py usage-factor: {dict(usage.MODEL_FACTOR)}",
+           f"множители моделей — грубый замер, пересчёт ctl.py usage-factor: {dict(usage.MODEL_FACTOR)}",
            f"Ответов {len(ans)}; токены по видам: {dict(zip(usage.KINDS, usage.total(ans)))}",
            f"Помощники: {100 * usage.cost([a for a in ans if a.sub]) / tot:.0f} % веса", "", "По сессиям (доля веса, ответов, средний размер разговора у главной):"]
     by: dict[str, list[usage.Answer]] = {}
@@ -2722,7 +2722,7 @@ def main(argv: list[str]) -> int:
                     first = min((datetime.fromisoformat(str(r["at"])) for r in smp), default=datetime.now().astimezone())
                     ans = usage.read_answers(usage.recent_files(first), first)
                     got = usage.measure_factor(usage.intervals(smp, ans))
-                    print(f"в usage.py (замер 30.11): {dict(usage.MODEL_FACTOR)}; по журналу замеров: "
+                    print(f"в настройках: {dict(usage.MODEL_FACTOR)}; по журналу замеров: "
                           + (f"fable {got[0]} на {got[1]} промежутках между соседними по времени замерами" if got else "замеров мало"))
                     return 0
                 if a.cmd == "handover":

@@ -1,4 +1,4 @@
-"""Live data in the shape the owner's page (control-mock) reads: agents, events, ahead. Pure."""
+"""Live data in the shape the owner's page reads: agents, events, ahead. Pure."""
 
 from __future__ import annotations
 

@@ -52,13 +52,13 @@ def test_route_fingerprint_change_empty_and_timeouts() -> None:
     fa, fb = src.parse_route(a), src.parse_route(b)
     assert fa and fb and fa != fb and "192.168" not in fa            # only a hash leaves the parser
     assert src.parse_route("") is None and src.parse_route("garbage\n") is None
-    tz = timezone(timedelta(hours=4))
+    tz = timezone.utc
     t0 = datetime(2026, 11, 25, 17, 39, tzinfo=tz)
     ok_ = [src.Probe("api.github.com", 200, 0.25, None), src.Probe("api.anthropic.com", 404, 0.25, None)]
     s = src.net_step(None, fa, ok_, t0)
     assert s.changes == () and src.outages(s) == []                  # first sample is the reference, not a change
     s = src.net_step(s, fb, ok_, t0 + timedelta(minutes=1))
-    assert s.changes == ("2026-11-25T17:40+04:00",)
+    assert s.changes == ("2026-11-25T17:40+00:00",)
     s = src.net_step(s, None, ok_, t0 + timedelta(minutes=2))        # route gone: also a change
     assert len(s.changes) == 2
     timeout = [src.Probe("api.github.com", None, 6.0, "TimeoutError"), ok_[1]]
@@ -66,6 +66,6 @@ def test_route_fingerprint_change_empty_and_timeouts() -> None:
         s = src.net_step(s, fb, timeout, t0 + timedelta(minutes=3 + i))
     assert src.outages(s) == []                                      # two failures: not yet an outage
     s = src.net_step(s, fb, timeout, t0 + timedelta(minutes=5))
-    assert src.outages(s) == [("api.github.com", "2026-11-25T17:42+04:00")]  # since the first failure
+    assert src.outages(s) == [("api.github.com", "2026-11-25T17:42+00:00")]  # since the first failure
     s = src.net_step(s, fb, ok_, t0 + timedelta(minutes=6))
     assert src.outages(s) == [] and dict(s.first_fail) == {}

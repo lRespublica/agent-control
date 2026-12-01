@@ -64,17 +64,17 @@ def test_full_flow(tmp_path: Path) -> None:
     ok(tmp_path, "decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "Перенос", "--why", "Стенд занят", "--undo", "yes", "--session", "proj-96")
     ok(tmp_path, "ruling", "Отложить до субботы", "--area", "product", "--about", ABOUT, "--session", "proj-96")
     ok(tmp_path, "session", "proj-96", "--todo-done", "1")
-    ok(tmp_path, "rename", "proj-96", "proj-typing")
+    ok(tmp_path, "rename", "proj-96", "proj-gamma")
     s = state(tmp_path)
     parse_state(s)
-    c = s["sessions"]["proj-typing"]
+    c = s["sessions"]["proj-gamma"]
     assert c["todo"] == ["Третья часть"] and c["waits"][0]["on"] == {"kind": "owner", "ask": "A-1"}
     assert [m["text"] for m in s["milestones"]] == ["Вторая часть в продукте"]          # a done step is a milestone
-    assert s["milestones"][0]["session"] == s["decisions"][0]["session"] == s["rulings"][0]["session"] == "proj-typing"
-    assert s["owner_asks"][0]["from"] == "proj-typing"
+    assert s["milestones"][0]["session"] == s["decisions"][0]["session"] == s["rulings"][0]["session"] == "proj-gamma"
+    assert s["owner_asks"][0]["from"] == "proj-gamma"
     ok(tmp_path, "close", "A-1")                                                         # closing drops waits on it
-    assert state(tmp_path)["sessions"]["proj-typing"]["waits"] == []
-    ok(tmp_path, "session-end", "proj-typing")
+    assert state(tmp_path)["sessions"]["proj-gamma"]["waits"] == []
+    ok(tmp_path, "session-end", "proj-gamma")
     assert state(tmp_path)["sessions"] == {}
     ok(tmp_path, "check")
 
@@ -111,7 +111,7 @@ def test_refuses_bad_input(tmp_path: Path, args: tuple[str, ...]) -> None:
     refused(tmp_path, *args)
 
 
-@pytest.mark.parametrize("bad", ["Слить PR 3942", "после #3928", "ждёт CI", "влито в main", "пуш в ветку", "Конфликт"])
+@pytest.mark.parametrize("bad", ["Слить PR 1234", "после #567", "ждёт CI", "влито в main", "пуш в ветку", "Конфликт"])
 def test_owner_text_guard(tmp_path: Path, bad: str) -> None:
     seed(tmp_path)
     assert "без номеров" in refused(tmp_path, "session", "proj-96", "--where", bad)
@@ -140,10 +140,10 @@ def test_reword(tmp_path: Path) -> None:
 
 def test_migrate_v5(tmp_path: Path) -> None:
     v5 = {"version": 5, "owner_asks": [], "decisions": [{"id": "D-1", "what": "a", "why": "b",
-          "at": "2026-11-25T10:00+04:00", "undo": "no", "session": "s"}], "milestones": [], "rulings": [],
+          "at": "2026-11-25T10:00+00:00", "undo": "no", "session": "s"}], "milestones": [], "rulings": [],
           "stand_queue": [{"who": "s"}], "questions": [], "events": [{"x": 1}], "prs": {}, "history": [],
           "sessions": {"s": {"direction": "d", "now": "Строит страницу", "done_today": ["x"], "next": "n", "waits": [],
-                             "prs": [1], "budget": {}, "updated": "2026-11-25T10:00+04:00", "todo": ["шаг"],
+                             "prs": [1], "budget": {}, "updated": "2026-11-25T10:00+00:00", "todo": ["шаг"],
                              "spec": "Спека"}}}
     (tmp_path / "state.json").write_text(json.dumps(v5))
     r = run(tmp_path, "migrate")
@@ -151,17 +151,17 @@ def test_migrate_v5(tmp_path: Path) -> None:
     s = state(tmp_path)
     assert s["version"] == 8 and set(s) == {"version", "owner_asks", "decisions", "sessions", "milestones", "rulings"}
     assert s["sessions"]["s"] == {"about": "Строит страницу", "where": "Строит страницу", "todo": ["шаг"],
-                                  "waits": [], "updated": "2026-11-25T10:00+04:00", "spec": "Спека"}
+                                  "waits": [], "updated": "2026-11-25T10:00+00:00", "spec": "Спека"}
 
 
 @pytest.mark.parametrize("patch", [
     {"extra": 1},
     {"version": 5},
     {"sessions": {"s": {"about": "a", "where": "b", "todo": [], "waits": [], "updated": "2026-11-25T10:00"}}},
-    {"sessions": {"s": {"about": "a", "where": "b", "todo": [], "waits": [], "updated": "2026-11-25T10:00+04:00",
+    {"sessions": {"s": {"about": "a", "where": "b", "todo": [], "waits": [], "updated": "2026-11-25T10:00+00:00",
                         "now": "x"}}},
-    {"owner_asks": [{"id": "A", "what": "a", "from": "x", "since": "2026-11-25T10:00+04:00", "action": "b",
-                     "state": "open", "closed": "2026-11-25T10:00+04:00"}]},
+    {"owner_asks": [{"id": "A", "what": "a", "from": "x", "since": "2026-11-25T10:00+00:00", "action": "b",
+                     "state": "open", "closed": "2026-11-25T10:00+00:00"}]},
 ])
 def test_parser_rejects(patch: dict) -> None:
     with pytest.raises(ParseError):
@@ -216,19 +216,19 @@ def test_check_records_the_look_and_the_promise(tmp_path: Path) -> None:
     seed(tmp_path)
     ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить да или нет")
     (tmp_path / "log.jsonl").write_text("")
-    ok(tmp_path, "reconcile", "--start", "2026-11-26T14:00+04:00")
-    ok(tmp_path, "timing", "--start", "2026-11-26T14:00+04:00")
-    ok(tmp_path, "checked", "--at", "2026-11-26T14:20+04:00")
+    ok(tmp_path, "reconcile", "--start", "2026-11-26T14:00+00:00")
+    ok(tmp_path, "timing", "--start", "2026-11-26T14:00+00:00")
+    ok(tmp_path, "checked", "--at", "2026-11-26T14:20+00:00")
     st = load(tmp_path)
     assert st.checked and (st.checked.next_by - st.checked.at).total_seconds() == 30 * 60   # default promise
-    out = owner_data.build(st, datetime.fromisoformat("2026-11-26T14:25+04:00"),
-                           datetime.fromisoformat("2026-11-26T14:20+04:00"))
+    out = owner_data.build(st, datetime.fromisoformat("2026-11-26T14:25+00:00"),
+                           datetime.fromisoformat("2026-11-26T14:20+00:00"))
     assert out["checked"]["open"] == 1
-    ok(tmp_path, "still-open", "A-1", "--at", "2026-11-26T23:00+04:00")
-    ok(tmp_path, "checked", "--at", "2026-11-26T23:50+04:00", "--next", "00:20")
+    ok(tmp_path, "still-open", "A-1", "--at", "2026-11-26T23:00+00:00")
+    ok(tmp_path, "checked", "--at", "2026-11-26T23:50+00:00", "--next", "00:20")
     st = load(tmp_path)
     assert st.checked and st.checked.next_by.day == 27                       # past midnight is tomorrow
-    refused(tmp_path, "checked", "--at", "2026-11-26T14:20+04:00", "--next", "2026-11-26T14:00+04:00")
+    refused(tmp_path, "checked", "--at", "2026-11-26T14:20+00:00", "--next", "2026-11-26T14:00+00:00")
 
 
 def test_area_is_a_closed_required_set(tmp_path: Path) -> None:
@@ -266,7 +266,7 @@ def sent(tmp: Path, *msgs: tuple[str, int]) -> None:
     for i, (summary, ago) in enumerate(msgs):
         ts = (datetime.now(timezone.utc) - timedelta(minutes=ago)).isoformat().replace("+00:00", "Z")
         call = {"type": "tool_use", "id": f"toolu_{i}", "name": "SendMessage",
-                "input": {"to": "forms", "summary": summary, "message": "тело не копируется"}}
+                "input": {"to": "alpha", "summary": summary, "message": "тело не копируется"}}
         lines.append(json.dumps({"type": "assistant", "timestamp": ts, "message": {"content": [call]}}))
         lines.append(json.dumps({"type": "api-request-blob", "message": {"content": [call]}}))
     lines.append('{"type": "assistant", "message": {"content": "half a line')
@@ -278,9 +278,9 @@ def test_unreconciled_message_older_than_30_minutes_blocks_checked(tmp_path: Pat
     ok(tmp_path, "decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "a", "--why", "b", "--undo", "no")
     ok(tmp_path, "reconcile", "--start", "2000-01-01T00:00+00:00")
     ok(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
-    sent(tmp_path, ("Стенд отдан finisher", 45), ("Свежий вопрос", 5))
+    sent(tmp_path, ("Стенд отдан beta", 45), ("Свежий вопрос", 5))
     err = refused(tmp_path, "checked")
-    assert "старше 30 минут: 1" in err and "Стенд отдан finisher" in err
+    assert "старше 30 минут: 1" in err and "Стенд отдан beta" in err
     r = run(tmp_path, "unrecorded")
     assert r.returncode == 0 and "несверенных: 2" in r.stdout and r.stdout.count("Стенд отдан") == 1
     refused(tmp_path, "reconcile", "1", "--decision", "D-9")                 # no such decision
@@ -361,7 +361,7 @@ def test_owner_rulings_have_ids_and_can_be_superseded(tmp_path: Path) -> None:
 
 def test_v6_file_gets_ruling_ids_in_recording_order(tmp_path: Path) -> None:
     v6 = {"version": 6, "owner_asks": [], "decisions": [], "sessions": {}, "milestones": [],
-          "rulings": [{"at": "2026-11-26T02:00+04:00", "text": "второе"}, {"at": "2026-11-26T01:00+04:00", "text": "первое"}]}
+          "rulings": [{"at": "2026-11-26T02:00+00:00", "text": "второе"}, {"at": "2026-11-26T01:00+00:00", "text": "первое"}]}
     (tmp_path / "state.json").write_text(json.dumps(v6, ensure_ascii=False))
     ok(tmp_path, "migrate")
     assert {r["text"]: r["id"] for r in state(tmp_path)["rulings"]} == {"первое": "R-1", "второе": "R-2"}
@@ -369,7 +369,7 @@ def test_v6_file_gets_ruling_ids_in_recording_order(tmp_path: Path) -> None:
 
 def test_a_write_on_an_old_version_file_migrates_instead_of_refusing(tmp_path: Path) -> None:
     v6 = {"version": 6, "owner_asks": [], "decisions": [], "sessions": {}, "milestones": [],
-          "rulings": [{"at": "2026-11-26T01:00+04:00", "text": "первое"}]}
+          "rulings": [{"at": "2026-11-26T01:00+00:00", "text": "первое"}]}
     (tmp_path / "state.json").write_text(json.dumps(v6, ensure_ascii=False))
     ok(tmp_path, "decide", "--can-stop-work", "no", "--area", "host", "--what", "a", "--why", "b", "--undo", "no")
     s = state(tmp_path)
@@ -496,20 +496,20 @@ def test_owner_messages_before_the_last_check_are_not_asked_about(tmp_path: Path
 def test_an_open_ask_not_confirmed_since_the_last_check_blocks_checked(tmp_path: Path) -> None:
     owner_ready(tmp_path)
     (tmp_path / "log.jsonl").write_text("")
-    ok(tmp_path, "checked", "--at", "2026-11-26T14:20+04:00")                 # first look: new asks count as confirmed
+    ok(tmp_path, "checked", "--at", "2026-11-26T14:20+00:00")                 # first look: new asks count as confirmed
     ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Ещё?", "--action", "Ответить", "--at",
-       "2026-11-26T14:10+04:00")
+       "2026-11-26T14:10+00:00")
     ok(tmp_path, "ask", "A-3", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Новое?", "--action", "Ответить", "--at",
-       "2026-11-26T14:30+04:00")                                              # made after the look: confirmed
+       "2026-11-26T14:30+00:00")                                              # made after the look: confirmed
     ok(tmp_path, "close", "A-1")
-    err = refused(tmp_path, "checked", "--at", "2026-11-26T14:50+04:00")
+    err = refused(tmp_path, "checked", "--at", "2026-11-26T14:50+00:00")
     assert "A-2" in err and "A-1" not in err and "A-3" not in err and "still-open" in err
     refused(tmp_path, "still-open", "A-1")                                    # closed
     refused(tmp_path, "still-open", "A-9")                                    # no such ask
-    ok(tmp_path, "still-open", "A-2", "A-3", "--at", "2026-11-26T14:45+04:00")
+    ok(tmp_path, "still-open", "A-2", "A-3", "--at", "2026-11-26T14:45+00:00")
     assert state(tmp_path)["owner_asks"][1]["confirmed"].startswith("2026-11-26T14:45")
-    ok(tmp_path, "checked", "--at", "2026-11-26T14:50+04:00")
-    refused(tmp_path, "checked", "--at", "2026-11-26T15:20+04:00")            # every look needs a fresh confirmation
+    ok(tmp_path, "checked", "--at", "2026-11-26T14:50+00:00")
+    refused(tmp_path, "checked", "--at", "2026-11-26T15:20+00:00")            # every look needs a fresh confirmation
 
 
 # ---------- agents' deadlines ----------
@@ -542,20 +542,20 @@ def test_a_task_message_without_an_estimate_blocks_checked(tmp_path: Path) -> No
     err = refused(tmp_path, "checked")
     assert "сроки" in err and "Сделай прогон" in err
     assert "сообщений без отметки: 1" in run(tmp_path, "untracked").stdout
-    refused(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45")          # an estimate needs its basis
-    r = run(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45", "--basis", "прошлый 40", "--msg", "1",
+    refused(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45")          # an estimate needs its basis
+    r = run(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45", "--basis", "прошлый 40", "--msg", "1",
             "--at", ago(44))
     assert r.returncode == 0 and r.stdout.startswith("T-1")
     assert state(tmp_path)["timing"]["marks"][0]["task"] == "T-1"
     ok(tmp_path, "task-start", "T-1", "--at", ago(40))
     ok(tmp_path, "checked")
-    assert "| T-1 | forms | Прогон | 45 мин |" in (tmp_path / "tracker.md").read_text()
+    assert "| T-1 | alpha | Прогон | 45 мин |" in (tmp_path / "tracker.md").read_text()
 
 
 def test_an_expired_estimate_without_a_fact_blocks_checked(tmp_path: Path) -> None:
     """Guard b: the estimate ran out and there is neither an end nor a new estimate."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(60))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(60))
     ok(tmp_path, "task-start", "T-1", "--at", ago(50))
     assert "оценка истекла" in refused(tmp_path, "checked")
     ok(tmp_path, "task-more", "T-1", "--minutes", "90", "--why", "модель думает дольше")
@@ -565,9 +565,9 @@ def test_an_expired_estimate_without_a_fact_blocks_checked(tmp_path: Path) -> No
 
 def test_a_task_never_started_blocks_checked(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     assert "начало не отмечено" in refused(tmp_path, "checked")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Другое", "--minutes", "40", "--basis", "x", "--at", ago(39))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Другое", "--minutes", "40", "--basis", "x", "--at", ago(39))
     ok(tmp_path, "task-start", "T-2", "--at", ago(38))
     ok(tmp_path, "checked")                                                   # queued behind a running one: fine
     ok(tmp_path, "task-done", "T-2", "--at", ago(1))
@@ -580,26 +580,26 @@ def test_a_task_never_started_blocks_checked(tmp_path: Path) -> None:
 def test_a_miss_past_the_threshold_without_a_cause_blocks_checked(tmp_path: Path) -> None:
     """Guard c: closed with actual and estimate apart by more than the threshold, and no cause written."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "как человек", "--at", ago(30))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "как человек", "--at", ago(30))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     ok(tmp_path, "task-done", "T-1", "--at", ago(11))                          # 9 min against 60
     assert "причина не записана" in refused(tmp_path, "checked")
     r = run(tmp_path, "task-cause", "T-1", "--text", "оценивала как человек", "--new-cause", "Текст оценивает как человек")
     assert r.returncode == 0 and "C-1" in r.stdout
     ok(tmp_path, "checked")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Ещё правки", "--minutes", "50", "--basis", "x", "--at", ago(9))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Ещё правки", "--minutes", "50", "--basis", "x", "--at", ago(9))
     ok(tmp_path, "task-start", "T-2", "--at", ago(8))
     ok(tmp_path, "task-done", "T-2", "--at", ago(1))
     ok(tmp_path, "task-cause", "T-2", "--text", "снова", "--repeat", "C-1")
     assert state(tmp_path)["timing"]["causes"][0]["times"] == 2
     md = (tmp_path / "tracker.md").read_text()
-    assert "−51 мин — разошлось" in md and "| C-1 | forms | Текст оценивает как человек | 2 |" in md
+    assert "−51 мин — разошлось" in md and "| C-1 | alpha | Текст оценивает как человек | 2 |" in md
 
 
 def test_within_the_threshold_needs_no_cause(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "timing", "--threshold", "0.5")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "20", "--basis", "x", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "20", "--basis", "x", "--at", ago(40))
     ok(tmp_path, "task-start", "T-1", "--at", ago(31))
     ok(tmp_path, "task-done", "T-1", "--at", ago(1))                           # 30 against 20: +50 %, not past 0.5
     ok(tmp_path, "checked")
@@ -621,12 +621,12 @@ def heard(tmp: Path, *msgs: tuple[str, str, int]) -> None:
 def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp_path: Path) -> None:
     """Guard d: every message a session sends needs a mark; closing the task with --msg gives it one."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("forms", "до начала", 95), ("forms", "закончила прогон", 40), ("other", "не про задачу", 40))
+    heard(tmp_path, ("alpha", "до начала", 95), ("alpha", "закончила прогон", 40), ("other", "не про задачу", 40))
     err = refused(tmp_path, "checked")
-    assert "← forms: до начала" in err
+    assert "← alpha: до начала" in err
     assert "сообщений без отметки: 3" in run(tmp_path, "untracked").stdout
     ok(tmp_path, "track", "1", "--task", "T-1", "--kind", "off")
     ok(tmp_path, "task-done", "T-1", "--at", ago(39), "--msg", "1")             # closes it and marks «закончила»
@@ -638,43 +638,43 @@ def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp
 def test_a_task_touch_without_msg_leaves_the_message_listed(tmp_path: Path) -> None:
     """A case: the task was extended, the message was about the order of work, and slipped by."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
        "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
-    heard(tmp_path, ("forms", "1. Стендовый прогон: порядок действий", 40))
+    heard(tmp_path, ("alpha", "1. Стендовый прогон: порядок действий", 40))
     ok(tmp_path, "task-more", "T-1", "--minutes", "120", "--why", "очередь машин")
-    assert "← forms: 1. Стендовый прогон" in refused(tmp_path, "checked")
+    assert "← alpha: 1. Стендовый прогон" in refused(tmp_path, "checked")
     ok(tmp_path, "task-more", "T-1", "--minutes", "121", "--why", "очередь машин", "--msg", "1")
     ok(tmp_path, "checked")
 
 
 def test_a_session_message_marked_not_a_finish(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("forms", "вопрос по стенду", 40))
+    heard(tmp_path, ("alpha", "вопрос по стенду", 40))
     refused(tmp_path, "checked")
     ok(tmp_path, "track", "1", "--task", "T-1", "--kind", "off")
     ok(tmp_path, "checked")
 
 
 def test_timing_parser_refuses_impossible_tasks() -> None:
-    base = empty_state() | {"timing": {"since": "2026-11-27T00:00+04:00", "threshold": 0.25, "causes": [],
+    base = empty_state() | {"timing": {"since": "2026-11-27T00:00+00:00", "threshold": 0.25, "causes": [],
                                        "measures": [], "marks": []}}
-    task = {"id": "T-1", "session": "s", "what": "w", "asked": "2026-11-27T00:00+04:00", "more": [],
+    task = {"id": "T-1", "session": "s", "what": "w", "asked": "2026-11-27T00:00+00:00", "more": [],
             "estimate": {"minutes": 10, "basis": "b"}}
-    for bad in ({"ended": "2026-11-27T01:00+04:00"},                                     # end without start
-                {"started": "2026-11-27T02:00+04:00", "ended": "2026-11-27T01:00+04:00"},  # end before start
+    for bad in ({"ended": "2026-11-27T01:00+00:00"},                                     # end without start
+                {"started": "2026-11-27T02:00+00:00", "ended": "2026-11-27T01:00+00:00"},  # end before start
                 {"cut": "x"},                                                             # cut without end
                 {"id": "X-1"}, {"estimate": {"minutes": 0, "basis": "b"}}):
         with pytest.raises(ParseError):
             parse_state(base | {"timing": base["timing"] | {"tasks": [task | bad]}})
-    parse_state(base | {"timing": base["timing"] | {"tasks": [task | {"started": "2026-11-27T00:10+04:00"}]}})
+    parse_state(base | {"timing": base["timing"] | {"tasks": [task | {"started": "2026-11-27T00:10+00:00"}]}})
 
 
 def test_export_refuses_on_a_deadline_hole(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl")}
     r = subprocess.run([sys.executable, str(HERE / "export_artifact.py"), "--out", str(tmp_path / "a")], env=env,
                        capture_output=True, text=True)
@@ -743,15 +743,15 @@ def test_a_message_that_arrived_mid_turn_is_heard_too(tmp_path: Path) -> None:
     from datetime import datetime, timedelta, timezone
     timing_ready(tmp_path)
     ts = (datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat().replace("+00:00", "Z")
-    prompt = ('<cross-session-message from="uds:/x.sock" from-name="forms" from-mode="prompting">\n'
+    prompt = ('<cross-session-message from="uds:/x.sock" from-name="alpha" from-mode="prompting">\n'
               "1. Стендовый прогон 8, 98 мин\n</cross-session-message>")
     lines = [json.dumps({"type": "attachment", "uuid": "q-1", "timestamp": ts,
                          "attachment": {"type": "queued_command", "prompt": prompt}}, ensure_ascii=False),
              json.dumps({"type": "user", "uuid": "p-1", "timestamp": ts, "origin": {           # the same, delivered later
-                 "kind": "peer", "name": "forms", "msg_id": "m-1", "body": "1. Стендовый прогон 8, 98 мин"}},
+                 "kind": "peer", "name": "alpha", "msg_id": "m-1", "body": "1. Стендовый прогон 8, 98 мин"}},
                  ensure_ascii=False)]
     (tmp_path / "log.jsonl").write_text(lines[0] + "\n")                                # only the mid-turn shape
-    assert "← forms: 1. Стендовый прогон 8" in refused(tmp_path, "checked")
+    assert "← alpha: 1. Стендовый прогон 8" in refused(tmp_path, "checked")
     (tmp_path / "log.jsonl").write_text("\n".join(lines) + "\n")
     assert "сообщений без отметки: 1" in run(tmp_path, "untracked").stdout              # kept once
     ok(tmp_path, "track", "1", "--none", "--kind", "off")
@@ -761,15 +761,15 @@ def test_a_message_that_arrived_mid_turn_is_heard_too(tmp_path: Path) -> None:
 def test_a_task_needs_the_slow_spots_question(tmp_path: Path) -> None:
     """At every task the session names what is slow or awkward and could be faster."""
     timing_ready(tmp_path)
-    assert "медленные" in refused(tmp_path, "task", "forms", "--what", "Прогон", "--minutes", "30", "--basis", "x")
-    ok(tmp_path, "task", "forms", "--what", "Прогон", "--minutes", "30", "--basis", "x",
+    assert "медленные" in refused(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "30", "--basis", "x",
        "--slow-spots", "ожидание сборки; ручной вход на чистой машине")
     assert state(tmp_path)["timing"]["tasks"][0]["slow"] == {"named": "ожидание сборки; ручной вход на чистой машине"}
 
 
 def test_a_missed_task_without_a_later_review_of_the_order_blocks_checked(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "x",
        "--at", ago(30 * 60))
     ok(tmp_path, "task-start", "T-1", "--at", ago(25 * 60 + 5))
     ok(tmp_path, "task-done", "T-1", "--at", ago(25 * 60))                       # missed, 25 hours ago
@@ -780,7 +780,7 @@ def test_a_missed_task_without_a_later_review_of_the_order_blocks_checked(tmp_pa
     ok(tmp_path, "checked")                                                       # the setting moves the window
     ok(tmp_path, "timing", "--review-hours", "24")
     ok(tmp_path, "decide", "--can-stop-work", "no", "--area", "agents", "--what", "Берём два ускорения", "--why", "x", "--undo", "yes")
-    ok(tmp_path, "review", "forms", "--found", "долго ждёт сборку", "--taken", "2", "--decision", "D-1",
+    ok(tmp_path, "review", "alpha", "--found", "долго ждёт сборку", "--taken", "2", "--decision", "D-1",
        "--detail", "порядок: 10 мин код, 30 ожидание")
     ok(tmp_path, "checked")
     assert load(tmp_path).timing.reviews[0].taken == 2
@@ -798,7 +798,7 @@ def test_deferred_work_whose_condition_came_blocks_checked(tmp_path: Path) -> No
     r = run(tmp_path, "defer", "--what", "Раздать ускорения сессиям", "--who", "диспетчер", "--when", "pause_lifted",
             "--at", ago(60 * 30))
     assert r.returncode == 0 and "W-1" in r.stdout
-    ok(tmp_path, "defer", "--what", "Слить отчёт", "--who", "forms", "--when", "merged", "--text", "4170",
+    ok(tmp_path, "defer", "--what", "Слить отчёт", "--who", "alpha", "--when", "merged", "--text", "4170",
        "--at", ago(60 * 30))
     ok(tmp_path, "happened", "merged", "--text", "4171", "--at", ago(60 * 26))  # another work: W-2 waits
     ok(tmp_path, "checked")
@@ -824,7 +824,7 @@ def test_a_date_condition_is_seen_by_the_clock(tmp_path: Path) -> None:
 
 def test_a_report_is_shown_only_after_a_reading_round(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    assert "P-1" in run(tmp_path, "report", "forms", "--feature", "checkout", "--path", "/tmp/r.md").stdout
+    assert "P-1" in run(tmp_path, "report", "alpha", "--feature", "checkout", "--path", "/tmp/r.md").stdout
     assert "кругов чтения ещё нет" in refused(tmp_path, "report-shown", "P-1")
     ok(tmp_path, "report-read", "P-1", "--returned", "1. нет цифр; 2. лишние слова")
     ok(tmp_path, "report-fixed", "P-1", "--fixed", "оба")
@@ -843,7 +843,7 @@ def test_a_report_is_shown_only_after_a_reading_round(tmp_path: Path) -> None:
 
 def test_a_gated_feature_cannot_be_marked_merged_without_approval(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "report", "forms", "--feature", "search", "--path", "/tmp/r.md")
+    ok(tmp_path, "report", "alpha", "--feature", "search", "--path", "/tmp/r.md")
     assert "без одобренного" in refused(tmp_path, "happened", "merged", "--text", "search")
     ok(tmp_path, "report-read", "P-1", "--returned", "ок")
     ok(tmp_path, "report-shown", "P-1")
@@ -899,7 +899,7 @@ def questions_ready(tmp: Path) -> None:
 
 def test_a_task_is_not_set_without_the_setting_questions(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    base = ("task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    base = ("task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
     err = refused(tmp_path, *base)
     assert "Q-2 «Чтобы что?»" in err and "Q-3" not in err                          # the estimate covers Q-3
     refused(tmp_path, *base, "--answer", "Q-9", "x")                                # no such question
@@ -910,7 +910,7 @@ def test_a_task_is_not_set_without_the_setting_questions(tmp_path: Path) -> None
 
 def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -922,7 +922,7 @@ def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> No
 
 def test_a_report_needs_acceptance_answers_and_a_real_answer_to_what_was_tested(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    ok(tmp_path, "report", "forms", "--feature", "search", "--path", "/tmp/r.md")
+    ok(tmp_path, "report", "alpha", "--feature", "search", "--path", "/tmp/r.md")
     assert "Q-1" in refused(tmp_path, "report-read", "P-1", "--returned", "ок")
     ok(tmp_path, "report-read", "P-1", "--returned", "ок", "--na", "Q-1", "не применимо: копия формы",
        "--answer", "Q-4", "видел снимки")
@@ -970,7 +970,7 @@ def hamster_ready(tmp: Path, feature: str = "search") -> None:
     ok(tmp, "question-add", "--stage", "accept", "--text", "Не будет ли это раздражать человека?")   # Q-5
     ok(tmp, "question-set", "Q-5", "--hamster")
     ok(tmp, "question-set", "Q-4", "--no-na")
-    ok(tmp, "report", "forms", "--feature", feature, "--path", "/tmp/r.md")
+    ok(tmp, "report", "alpha", "--feature", feature, "--path", "/tmp/r.md")
     (tmp / "path.md").write_text("1. Окно открывается поверх\n")
     (tmp / "s1.png").write_bytes(b"png")
 
@@ -1002,7 +1002,7 @@ def test_not_applicable_needs_a_reason_and_never_for_the_three_features(tmp_path
     na = ("report-hamster", "P-1", "--verdict", "not_applicable", "--path", str(tmp_path / "path.md"))
     refused(tmp_path, *na)                                                          # no reason
     assert "всегда что-то видит" in refused(tmp_path, *na, "--why", "ничего не видно")
-    ok(tmp_path, "report", "forms", "--feature", "other", "--path", "/tmp/r2.md")
+    ok(tmp_path, "report", "alpha", "--feature", "other", "--path", "/tmp/r2.md")
     ok(tmp_path, "report-hamster", "P-2", "--verdict", "not_applicable", "--path", str(tmp_path / "path.md"),
        "--why", "служебный отчёт, человек ничего не видит")
     raw = state(tmp_path)
@@ -1013,7 +1013,7 @@ def test_not_applicable_needs_a_reason_and_never_for_the_three_features(tmp_path
 
 def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "П", "--minutes", "30",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "П", "--minutes", "30",
        "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(70))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -1026,7 +1026,7 @@ def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) 
 def test_a_big_task_is_set_in_steps(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "timing", "--split-minutes", "45")
-    base = ("task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "мерка")
+    base = ("task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "мерка")
     assert "разбей на подзадачи" in refused(tmp_path, *base, "--minutes", "90")
     refused(tmp_path, *base, "--minutes", "90", "--step", "a", "--step-minutes", "30", "--step", "b", "--step-minutes", "30")
     ok(tmp_path, *base, "--step", "подготовка", "--step-minutes", "15", "--step", "прогон", "--step-minutes", "40",
@@ -1039,20 +1039,20 @@ def test_a_step_that_wants_a_checkin_blocks_until_one_is_held(tmp_path: Path) ->
     hamster_ready(tmp_path)                    # Q-4 «what you saw» takes no «n/a»
     ok(tmp_path, "question-set", "Q-1", "--during")
     ok(tmp_path, "question-set", "Q-5", "--during")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(95))
-    refused(tmp_path, "task-step", "T-1", "2", "--by", "forms")                 # in order
-    ok(tmp_path, "task-step", "T-1", "1", "--by", "forms")                      # step 1 needs no check-in (every 2nd, before last)
-    ok(tmp_path, "task-step", "T-1", "2", "--by", "forms")
+    refused(tmp_path, "task-step", "T-1", "2", "--by", "alpha")                 # in order
+    ok(tmp_path, "task-step", "T-1", "1", "--by", "alpha")                      # step 1 needs no check-in (every 2nd, before last)
+    ok(tmp_path, "task-step", "T-1", "2", "--by", "alpha")
     st_ = state(tmp_path)
     for s_ in st_["timing"]["tasks"][0]["steps"][:2]:
         s_["done"] = ago(40)                                                     # ended 40 minutes ago
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "task-more", "T-1", "--minutes", "200", "--why", "x")
     assert "шаг 2 отмечен, а сверки по ходу после него нет" in refused(tmp_path, "checked")
-    heard(tmp_path, ("forms", "иду на настоящих данных, окно не всплывает", 5), ("other", "чужое", 4))
+    heard(tmp_path, ("alpha", "иду на настоящих данных, окно не всплывает", 5), ("other", "чужое", 4))
     refused(tmp_path, "checkin", "T-1", "--step", "3", "--msg", "1", "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not done
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "2", "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not its session
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "1", "--answer", "Q-1", "a")                           # Q-5 missing
@@ -1062,7 +1062,7 @@ def test_a_step_that_wants_a_checkin_blocks_until_one_is_held(tmp_path: Path) ->
     ok(tmp_path, "checked")
     import owner_data
     from datetime import datetime
-    assert owner_data.last_qcheck(load(tmp_path), "forms") is not None
+    assert owner_data.last_qcheck(load(tmp_path), "alpha") is not None
     steps = owner_data.steps_data(load(tmp_path).timing.tasks[0])
     assert [s_["state"] for s_ in steps] == ["done", "done", "now"] and steps[1]["checkin"] == ["Q-1", "Q-5", "Q-2"]
 
@@ -1094,19 +1094,19 @@ def drawn(tmp: Path, questions: list[str], sessions: list[str]) -> None:
 
 def test_rounds_count_sessions_and_want_a_result_at_the_goal(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    drawn(tmp_path, ["Q-1", "Q-2", "Q-4"], ["forms"])
+    drawn(tmp_path, ["Q-1", "Q-2", "Q-4"], ["alpha"])
     base = ("--questions", "Q-1", "Q-2", "Q-4", "--found-on", "Q-2", "--findings", "1", "--actions", "1", "--empty", "2",
             "--cost", "одно сообщение в каждую сторону")
-    refused(tmp_path, "round", "--sessions", "forms", "--questions", "Q-99", "--findings", "0", "--actions", "0",
+    refused(tmp_path, "round", "--sessions", "alpha", "--questions", "Q-99", "--findings", "0", "--actions", "0",
             "--empty", "1", "--cost", "x")
-    ok(tmp_path, "round", "--sessions", "forms", *base, "--detail", "ЗАМЕР-КРУГА")
+    ok(tmp_path, "round", "--sessions", "alpha", *base, "--detail", "ЗАМЕР-КРУГА")
     out = run(tmp_path, "rounds").stdout
     assert "спрошено сессий: 1 из 40" in out and "ответов с находкой: 1 из 3 (33 %)" in out and "Q-2: задан 1 раз, находок 1" in out
     st_ = state(tmp_path); st_["rounds"]["goal"] = 3
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "checked")
-    drawn(tmp_path, ["Q-1", "Q-2", "Q-4"], ["forms", "typing"])
-    ok(tmp_path, "round", "--sessions", "forms", "typing", *base)                 # 3 of 3
+    drawn(tmp_path, ["Q-1", "Q-2", "Q-4"], ["alpha", "gamma"])
+    ok(tmp_path, "round", "--sessions", "alpha", "gamma", *base)                 # 3 of 3
     assert "пора подвести итог" in refused(tmp_path, "checked", "--at", ago(-40))
     assert "пора подвести итог" in run(tmp_path, "untracked").stdout
     ok(tmp_path, "round-result", "--text", "Находку даёт каждый третий ответ; оставляем")
@@ -1154,7 +1154,7 @@ def test_whenever_is_confirmed_at_every_look_too(tmp_path: Path) -> None:
 
 
 def test_requests_made_before_urgency_read_as_blocking() -> None:
-    old = empty_state() | {"owner_asks": [{"id": "A-1", "what": "w", "from": "s", "since": "2026-11-26T10:00+04:00",
+    old = empty_state() | {"owner_asks": [{"id": "A-1", "what": "w", "from": "s", "since": "2026-11-26T10:00+00:00",
                                            "action": "a", "state": "open"}]}
     assert parse_state(old).owner_asks[0].urgency == "blocking"
     with pytest.raises(ParseError):
@@ -1330,11 +1330,11 @@ def test_told_takes_an_already_marked_message_newer_than_mains_last_move(tmp_pat
 def test_a_checkin_takes_the_sessions_already_marked_message_by_time(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "question-set", "Q-1", "--during")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20")
     ok(tmp_path, "task-start", "T-1")
     ok(tmp_path, "task-step", "T-1", "1"); ok(tmp_path, "task-step", "T-1", "2")
-    heard(tmp_path, ("forms", "два шага готовы, шла на настоящих данных", 3), ("other", "чужое", 3))
+    heard(tmp_path, ("alpha", "два шага готовы, шла на настоящих данных", 3), ("other", "чужое", 3))
     ok(tmp_path, "track", "1", "--none", "--kind", "off"); ok(tmp_path, "track", "1", "--none", "--kind", "off")   # both marked: nothing left to pick
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "1", "--answer", "Q-1", "на настоящей")
     from datetime import datetime
@@ -1518,7 +1518,7 @@ def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> Non
     assert "сначала ctl.py checked" in export().stderr                                   # never checked: nothing to publish
     ok(tmp_path, "checked", "--at", ago(15))
     assert "сначала ctl.py checked" in export().stderr                                   # checked long ago
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "forms", "--what", "Можно ли?",
+    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "alpha", "--what", "Можно ли?",
        "--action", "Ответить", "--at", ago(20))
     assert "не подтверждены" in refused(tmp_path, "checked")                             # the refused look leaves the old time
     assert "сначала ctl.py checked" in export().stderr
@@ -1535,26 +1535,26 @@ def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> Non
 
 def test_a_condition_the_tool_sees_itself_blocks_at_once(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "defer", "--what", "Повторить прогон", "--who", "forms", "--when", "pause_lifted", "--at", ago(30))
-    ok(tmp_path, "defer", "--what", "Проверить стенд", "--who", "forms", "--when", "stand_free", "--at", ago(30))
+    ok(tmp_path, "defer", "--what", "Повторить прогон", "--who", "alpha", "--when", "pause_lifted", "--at", ago(30))
+    ok(tmp_path, "defer", "--what", "Проверить стенд", "--who", "alpha", "--when", "stand_free", "--at", ago(30))
     ok(tmp_path, "checked")                                                    # nothing is seen yet
     ok(tmp_path, "pause", "on", "--said", "стоп всем", "--at", ago(25))
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     ok(tmp_path, "checked")                                                    # a recorded pause is on: a started task proves nothing
     ok(tmp_path, "pause", "off", "--said", "продолжаем", "--at", ago(10))
     err = refused(tmp_path, "checked")
     assert "W-1" in err and "defer-move" in err and "W-2" not in err           # the stand is not something the tool sees
     refused(tmp_path, "defer-move", "W-1", "--when", "owner_word")             # a move says why
-    ok(tmp_path, "defer-move", "W-1", "--when", "session_up", "--text", "forms", "--why", "ждём, пока сессию поднимут")
+    ok(tmp_path, "defer-move", "W-1", "--when", "session_up", "--text", "alpha", "--why", "ждём, пока сессию поднимут")
     ok(tmp_path, "checked")
     assert "по слову владельца (0)" in run(tmp_path, "handover").stdout and "уже наступило: 0" in run(tmp_path, "handover").stdout
 
 
 def test_work_going_means_the_pause_is_over_when_no_pause_was_recorded(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "defer", "--what", "Повторить прогон", "--who", "forms", "--when", "pause_lifted", "--at", ago(30))
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
+    ok(tmp_path, "defer", "--what", "Повторить прогон", "--who", "alpha", "--when", "pause_lifted", "--at", ago(30))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     assert "W-1" in refused(tmp_path, "checked")
     assert "уже наступило: 1" in run(tmp_path, "handover").stdout
@@ -1562,13 +1562,13 @@ def test_work_going_means_the_pause_is_over_when_no_pause_was_recorded(tmp_path:
 
 def test_unaccepted_tasks_are_listed_and_a_gone_sessions_task_closes_with_a_reason(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     ok(tmp_path, "task-start", "T-1", "--at", ago(40)); ok(tmp_path, "task-done", "T-1", "--at", ago(10))
     out = run(tmp_path, "tracker", "--unaccepted").stdout
-    assert "T-1  forms" in out and "Прогон" in out and "не принято: 1" in out
-    ok(tmp_path, "session", "forms", "--about", "x", "--where", "y")
+    assert "T-1  alpha" in out and "Прогон" in out and "не принято: 1" in out
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y")
     assert "карточка" in refused(tmp_path, "task-accept", "T-1", "--stale", "--why", "x")    # its session is here: accept properly
-    ok(tmp_path, "session-end", "forms")
+    ok(tmp_path, "session-end", "alpha")
     refused(tmp_path, "task-accept", "T-1", "--stale")                                         # no reason
     ok(tmp_path, "task-accept", "T-1", "--stale", "--why", "сессия снята, работу довела другая")
     assert "не принято: 0" in run(tmp_path, "tracker", "--unaccepted").stdout
@@ -1586,48 +1586,48 @@ def tell(tmp: Path, to: str, message: str) -> None:
 def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(tmp_path: Path) -> None:
     questions_ready(tmp_path)
     tail = ("--findings", "0", "--actions", "0", "--empty", "3", "--cost", "одно сообщение")
-    assert "round-draw" in refused(tmp_path, "round", "--sessions", "forms", "--questions", "Q-1", *tail)   # no lot, no round
+    assert "round-draw" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", "Q-1", *tail)   # no lot, no round
     refused(tmp_path, "round-draw")                                                # nobody works: nobody to ask
-    ok(tmp_path, "session", "forms", "--about", "x", "--where", "y", "--no-code", "тест")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка",
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка",
        "--answer", "Q-2", "чтобы проверить жребий")
     ok(tmp_path, "task-start", "T-1")
     out = run(tmp_path, "round-draw", "--at", ago(50)).stdout
     qs = out.splitlines()[0].split()
-    assert len(qs) == 3 and len(set(qs)) == 3 and "спросить: forms" in out
+    assert len(qs) == 3 and len(set(qs)) == 3 and "спросить: alpha" in out
     refused(tmp_path, "round-draw")                                                # the last lot is still open
     assert "не закрыт больше 45 минут" in refused(tmp_path, "checked")
-    assert qs[2] in refused(tmp_path, "round", "--sessions", "forms", "--questions", *qs[:2], *tail)   # «этот недавно спрашивал» does not pass
+    assert qs[2] in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs[:2], *tail)   # «этот недавно спрашивал» does not pass
     refused(tmp_path, "round-skip", "nobody", "--why", "x")
     texts = state(tmp_path)["rounds"]["draws"][-1]["texts"]
     assert all(t in out for t in texts) and "все обязательны" in out               # the ready message is printed
-    assert "сообщения ей после жребия нет" in refused(tmp_path, "round", "--sessions", "forms", "--questions", *qs, *tail)
-    tell(tmp_path, "forms", "Три вопроса.\n" + texts[0] + "\n" + texts[1] + "\n" + texts[2].replace("?", " по твоей работе с формами?"))
-    err = refused(tmp_path, "round", "--sessions", "forms", "--questions", *qs, *tail)
+    assert "сообщения ей после жребия нет" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)
+    tell(tmp_path, "alpha", "Три вопроса.\n" + texts[0] + "\n" + texts[1] + "\n" + texts[2].replace("?", " по твоей работе с формами?"))
+    err = refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)
     assert "не дословно (1 из 3)" in err and "по твоей работе с формами" in err     # questions are asked word for word
-    tell(tmp_path, "forms", "\n".join(texts) + "\nСлужебное: в 01:26 пропадала сеть.")
-    ok(tmp_path, "round", "--sessions", "forms", "--questions", *qs, *tail)
+    tell(tmp_path, "alpha", "\n".join(texts) + "\nСлужебное: в 01:26 пропадала сеть.")
+    ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)
     ok(tmp_path, "checked")
-    assert "закрыт" in refused(tmp_path, "round", "--sessions", "forms", "--questions", *qs, *tail)     # a closed lot takes no more rounds
+    assert "закрыт" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)     # a closed lot takes no more rounds
     assert "раньше" in refused(tmp_path, "round-draw", "--at", ago(50))   # dated before the round: that round would close it
     ok(tmp_path, "round-draw")
-    ok(tmp_path, "round-skip", "forms", "--why", "сжимает историю")
+    ok(tmp_path, "round-skip", "alpha", "--why", "сжимает историю")
     ok(tmp_path, "checked")
     qs2 = state(tmp_path)["rounds"]["draws"][-1]["questions"]
-    refused(tmp_path, "round", "--late", "--sessions", "forms", "--questions", *qs2[:2], *tail)        # late, but still all three
-    refused(tmp_path, "round", "--late", "--sessions", "typing", "--questions", *qs2, *tail)           # was not skipped
-    tell(tmp_path, "forms", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
-    ok(tmp_path, "round", "--late", "--sessions", "forms", "--questions", *qs2, *tail)
-    refused(tmp_path, "round", "--before-draw", "--sessions", "forms", "--questions", "Q-1", *tail)    # no time given
-    refused(tmp_path, "round", "--before-draw", "--at", ago(5), "--sessions", "forms", "--questions", "Q-1", *tail)   # after the first draw
-    ok(tmp_path, "round", "--before-draw", "--at", ago(90), "--sessions", "forms", "--questions", "Q-1", *tail)
+    refused(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2[:2], *tail)        # late, but still all three
+    refused(tmp_path, "round", "--late", "--sessions", "gamma", "--questions", *qs2, *tail)           # was not skipped
+    tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
+    ok(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2, *tail)
+    refused(tmp_path, "round", "--before-draw", "--sessions", "alpha", "--questions", "Q-1", *tail)    # no time given
+    refused(tmp_path, "round", "--before-draw", "--at", ago(5), "--sessions", "alpha", "--questions", "Q-1", *tail)   # after the first draw
+    ok(tmp_path, "round", "--before-draw", "--at", ago(90), "--sessions", "alpha", "--questions", "Q-1", *tail)
     assert state(tmp_path)["rounds"]["items"][-1]["detail"] == "до жребия"
 
 
 def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> None:
     """Every incoming message is marked with one of six kinds or «off»; without a kind track refuses."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("forms", "ГОТОВО | T-1 | прогон слит", 10), ("forms", "приняла", 5))
+    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 10), ("alpha", "приняла", 5))
     assert "--kind" in refused(tmp_path, "track", "1", "--none")
     assert "invalid choice" in refused(tmp_path, "track", "1", "--none", "--kind", "chat")
     ok(tmp_path, "track", "1", "--none", "--kind", "done")
@@ -1637,11 +1637,11 @@ def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> N
 
 def test_protocol_counts_kinds_per_session_and_flags_stale_cards(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("forms", "СТЕНД | освободил", 30), ("forms", "жду", 20), ("other", "НАХОДКА | x", 2000))
+    heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "жду", 20), ("other", "НАХОДКА | x", 2000))
     ok(tmp_path, "track", "2", "--none", "--kind", "stand")     # 1 is other's day-old message, left unmarked
     ok(tmp_path, "track", "2", "--none", "--kind", "off")
     out = run(tmp_path, "protocol").stdout
-    assert "forms: за час стенд 1, вне протокола 1; за сутки стенд 1, вне протокола 1" in out
+    assert "alpha: за час стенд 1, вне протокола 1; за сутки стенд 1, вне протокола 1" in out
     assert "other: за час —; за сутки —; не отмечено 1" in out
     assert "обращений диспетчера к модели: за час 0, за сутки 0" in out
     assert "proj-96: карточка 0 мин назад" in out
@@ -1654,9 +1654,9 @@ def test_protocol_counts_kinds_per_session_and_flags_stale_cards(tmp_path: Path)
 def test_merged_needs_the_works_number(tmp_path: Path) -> None:
     """The code host is asked by number; a name («search») is never seen, so such an item waited forever."""
     timing_ready(tmp_path)
-    assert "номер" in refused(tmp_path, "defer", "--what", "x", "--who", "forms", "--when", "merged", "--text", "search")
-    refused(tmp_path, "defer", "--what", "x", "--who", "forms", "--when", "merged")
-    ok(tmp_path, "defer", "--what", "x", "--who", "forms", "--when", "stand_free")
+    assert "номер" in refused(tmp_path, "defer", "--what", "x", "--who", "alpha", "--when", "merged", "--text", "search")
+    refused(tmp_path, "defer", "--what", "x", "--who", "alpha", "--when", "merged")
+    ok(tmp_path, "defer", "--what", "x", "--who", "alpha", "--when", "stand_free")
     assert "номер" in refused(tmp_path, "defer-move", "W-1", "--when", "merged", "--text", "#4238", "--why", "ждёт слияния")
     ok(tmp_path, "defer-move", "W-1", "--when", "merged", "--text", "4238", "--why", "ждёт слияния")
 
@@ -1721,24 +1721,24 @@ def test_measure_day_says_no_data_and_keeps_the_variant(tmp_path: Path) -> None:
 
 def board_task(tmp: Path) -> None:
     timing_ready(tmp)
-    ok(tmp, "task", "forms", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
 
 
 def test_say_takes_only_non_blocking_kinds(tmp_path: Path) -> None:
     board_task(tmp_path)
-    assert "сообщением" in refused(tmp_path, "say", "forms", "--kind", "decision", "--task", "T-1", "нужен выбор")
-    assert "сообщением" in refused(tmp_path, "say", "forms", "--kind", "stop", "стою")
-    refused(tmp_path, "say", "forms", "--kind", "done", "--task", "T-9", "нет такой задачи")
-    ok(tmp_path, "say", "forms", "--kind", "done", "--task", "T-1", "прогон слит")
+    assert "сообщением" in refused(tmp_path, "say", "alpha", "--kind", "decision", "--task", "T-1", "нужен выбор")
+    assert "сообщением" in refused(tmp_path, "say", "alpha", "--kind", "stop", "стою")
+    refused(tmp_path, "say", "alpha", "--kind", "done", "--task", "T-9", "нет такой задачи")
+    ok(tmp_path, "say", "alpha", "--kind", "done", "--task", "T-1", "прогон слит")
     ok(tmp_path, "say", "vms", "--kind", "finding", "диск растёт")
 
 
 def test_board_prints_unread_by_session_and_read_marks_them(tmp_path: Path) -> None:
     board_task(tmp_path)
-    ok(tmp_path, "say", "forms", "--kind", "done", "--task", "T-1", "прогон слит")
-    ok(tmp_path, "say", "forms", "--kind", "finding", "форма прячется за кнопкой")
+    ok(tmp_path, "say", "alpha", "--kind", "done", "--task", "T-1", "прогон слит")
+    ok(tmp_path, "say", "alpha", "--kind", "finding", "форма прячется за кнопкой")
     out = run(tmp_path, "board").stdout
-    assert "forms (2)" in out and "готово T-1: прогон слит" in out
+    assert "alpha (2)" in out and "готово T-1: прогон слит" in out
     assert "подано 2 / прочитано 0" in out and "‼ не прочитано 2" in out
     assert "форма прячется" in run(tmp_path, "board", "--read").stdout             # prints what it marks
     out = run(tmp_path, "board").stdout
@@ -1747,18 +1747,18 @@ def test_board_prints_unread_by_session_and_read_marks_them(tmp_path: Path) -> N
 
 def test_an_unread_note_older_than_an_hour_is_flagged(tmp_path: Path) -> None:
     board_task(tmp_path)
-    ok(tmp_path, "say", "forms", "--kind", "round", "три ответа", "--at", ago(61))
-    ok(tmp_path, "say", "forms", "--kind", "round", "ещё", "--at", ago(5))
+    ok(tmp_path, "say", "alpha", "--kind", "round", "три ответа", "--at", ago(61))
+    ok(tmp_path, "say", "alpha", "--kind", "round", "ещё", "--at", ago(5))
     out = run(tmp_path, "board").stdout
-    assert "‼ forms: запись старше 60 минут не прочитана" in out
+    assert "‼ alpha: запись старше 60 минут не прочитана" in out
 
 
 def test_a_headed_message_is_tracked_by_itself(tmp_path: Path) -> None:
     """ВИД | T-N | … gives the kind and the task; only a message without such a head waits for a hand mark."""
     board_task(tmp_path)
     ok(tmp_path, "task-start", "T-1")
-    heard(tmp_path, ("forms", "ГОТОВО | T-1 | прогон слит", 10), ("forms", "СТЕНД | задача стенда | освободил", 8),
-          ("forms", "приняла, начинаю", 5), ("forms", "НАХОДКА | T-77 | задачи такой нет", 4))
+    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 10), ("alpha", "СТЕНД | задача стенда | освободил", 8),
+          ("alpha", "приняла, начинаю", 5), ("alpha", "НАХОДКА | T-77 | задачи такой нет", 4))
     left = run(tmp_path, "untracked").stdout
     assert "прогон слит" not in left and "освободил" not in left
     assert "приняла" in left and "T-77" in left
@@ -1784,7 +1784,7 @@ def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
 
 def test_the_dispatchers_record_is_every_listed_file_once(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("forms", "ГОТОВО | T-9 | старый файл", 30), ("forms", "приняла", 5))
+    heard(tmp_path, ("alpha", "ГОТОВО | T-9 | старый файл", 30), ("alpha", "приняла", 5))
     both = (tmp_path / "log.jsonl").read_text().splitlines()
     (tmp_path / "new.jsonl").write_text("\n".join(both) + "\n")                  # the resumed copy repeats the first record
     (tmp_path / "log.jsonl").write_text(both[0] + "\n")
@@ -1841,18 +1841,18 @@ def test_dispatcher_scratch_is_the_newest_dispatcher_files_scratchpad(tmp_path: 
 
 def test_incoming_lists_a_sessions_own_messages_with_time_and_kind(tmp_path: Path) -> None:
     board_task(tmp_path)
-    heard(tmp_path, ("forms", "КРУГ | T-1 | три ответа", 10), ("forms", "просто строка", 5), ("other", "чужое", 4))
-    out = run(tmp_path, "incoming", "forms").stdout
+    heard(tmp_path, ("alpha", "КРУГ | T-1 | три ответа", 10), ("alpha", "просто строка", 5), ("other", "чужое", 4))
+    out = run(tmp_path, "incoming", "alpha").stdout
     assert "три ответа" in out and "просто строка" in out and "чужое" not in out
     for kind in ("круг", "round"):
-        out = run(tmp_path, "incoming", "forms", "--kind", kind).stdout
+        out = run(tmp_path, "incoming", "alpha", "--kind", kind).stdout
         assert "три ответа" in out and "просто строка" not in out
 
 
 def test_a_checkin_takes_the_sessions_last_round_answer_after_the_step(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "question-set", "Q-1", "--during")
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(95))
@@ -1861,17 +1861,17 @@ def test_a_checkin_takes_the_sessions_last_round_answer_after_the_step(tmp_path:
     for s_ in st_["timing"]["tasks"][0]["steps"][:2]:
         s_["done"] = ago(40)
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
-    heard(tmp_path, ("forms", "КРУГ | T-1 | до шага", 50), ("forms", "просто после шага", 20))
+    heard(tmp_path, ("alpha", "КРУГ | T-1 | до шага", 50), ("alpha", "просто после шага", 20))
     assert "КРУГ" in refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "last-round", "--answer", "Q-1", "x")
-    heard(tmp_path, ("forms", "КРУГ | T-1 | до шага", 50), ("forms", "КРУГ | T-1 | на настоящих данных", 20),
-          ("forms", "КРУГ | T-1 | свежее", 5), ("other", "КРУГ | T-1 | чужое", 2))
+    heard(tmp_path, ("alpha", "КРУГ | T-1 | до шага", 50), ("alpha", "КРУГ | T-1 | на настоящих данных", 20),
+          ("alpha", "КРУГ | T-1 | свежее", 5), ("other", "КРУГ | T-1 | чужое", 2))
     ok(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "last-round", "--answer", "Q-1", "на настоящих данных")
     assert state(tmp_path)["timing"]["tasks"][0]["checkins"][0]["msg"] == "m-2"   # the latest of hers, not the other session's
 
 
 def test_tasks_closed_without_acceptance_are_one_slip(tmp_path: Path) -> None:
     board_task(tmp_path)
-    ok(tmp_path, "task", "forms", "--slow-spots-none", "тест", "--what", "Второй", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Второй", "--minutes", "30", "--basis", "x")
     ok(tmp_path, "task-start", "T-1"); ok(tmp_path, "task-done", "T-1")
     refused(tmp_path, "task-unaccepted", "T-1", "T-2", "--why", "зонтичные")        # T-2 not ended: nothing written
     refused(tmp_path, "task-unaccepted", "T-1")                                       # a reason is required
@@ -1990,10 +1990,10 @@ def test_a_milestone_or_decision_is_marked_replaced_withdrawn_or_expired(tmp_pat
     refused(tmp_path, "supersede", "M-1")                                                # --by or --why
     refused(tmp_path, "supersede", "M-1", "--by", "D-2", "--why", "x")
     ok(tmp_path, "supersede", "M-1", "--by", "D-2")
-    ok(tmp_path, "supersede", "M-2", "--why", "пауза снята 30.11")
+    ok(tmp_path, "supersede", "M-2", "--why", "пауза снята")
     ok(tmp_path, "forget", "M-3")
     assert page_event(tmp_path, "m-M-1")["gone"] == {"kind": "replaced", "by": "D-2"}
-    assert page_event(tmp_path, "m-M-2")["gone"] == {"kind": "withdrawn", "why": "пауза снята 30.11"}
+    assert page_event(tmp_path, "m-M-2")["gone"] == {"kind": "withdrawn", "why": "пауза снята"}
     assert page_event(tmp_path, "d-D-1")["gone"]["kind"] == "expired" and "gone" not in page_event(tmp_path, "d-D-2")
     assert [m["id"] for m in state(tmp_path)["milestones"]] == ["M-1", "M-2"]
 
@@ -2002,8 +2002,8 @@ def test_version_7_milestones_get_numbers_in_time_order(tmp_path: Path) -> None:
     seed(tmp_path)
     st_ = state(tmp_path)
     st_["version"] = 7
-    st_["milestones"] = [{"at": "2026-11-29T10:00+04:00", "session": "proj-96", "text": "позже"},
-                         {"at": "2026-11-28T10:00+04:00", "session": "proj-96", "text": "раньше"}]
+    st_["milestones"] = [{"at": "2026-11-29T10:00+00:00", "session": "proj-96", "text": "позже"},
+                         {"at": "2026-11-28T10:00+00:00", "session": "proj-96", "text": "раньше"}]
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "session", "proj-96")                                        # any writing command moves the version
     assert state(tmp_path)["version"] == 8
@@ -2043,11 +2043,11 @@ def test_an_unaccepted_look_sends_the_data_under_the_published_page(tmp_path: Pa
     for x in st_["page_accepted"]:
         x["hash"] = "0" * 16                                                            # the look changed, nobody accepted it
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
-    served["events"].append({"id": "a-2", "k": "you", "x": "4. Отменяй", "about": "отмена двух устаревших задач плана"})
+    served["events"].append({"id": "a-2", "k": "you", "x": "2. Да, так", "about": "отмена двух устаревших задач плана"})
     r = export()
     assert r.returncode == 0 and "шаблон ждёт приёмки вида" in r.stdout, r.stderr
     got = json.loads((out / "owner.json").read_text())["events"][-1]   # the old look has no «О чём»: it rides in the text
-    assert (got["x"], got["about"]) == ("«4. Отменяй» — отмена двух устаревших задач плана", "отмена двух устаревших задач плана")
+    assert (got["x"], got["about"]) == ("«2. Да, так» — отмена двух устаревших задач плана", "отмена двух устаревших задач плана")
     assert (out / "index.html").read_text() == "<p>старый вид</p>"                      # the page as published, not the new one
     assert (out / "changes.txt").read_text().startswith("+ events[a-2]")
     (pub / "index.html").unlink(); (out / "index.html").unlink()
@@ -2062,8 +2062,8 @@ ABOUT = "о порядке работ после паузы: какая сесс
 def test_owner_ruling_needs_what_it_is_about(tmp_path: Path) -> None:
     """His words alone are unreadable later: no «about», a token one, or his words again is refused."""
     seed(tmp_path)
-    assert "--about" in refused(tmp_path, "ruling", "4. Отменяй", "--area", "product")
-    refused(tmp_path, "ruling", "4. Отменяй", "--area", "product", "--about", "отмена")
+    assert "--about" in refused(tmp_path, "ruling", "2. Да, так", "--area", "product")
+    refused(tmp_path, "ruling", "2. Да, так", "--area", "product", "--about", "отмена")
     refused(tmp_path, "ruling", "Сначала работа Ивана, потом оформление заказа", "--area", "product",
             "--about", "сначала работа Ивана, потом оформление заказа!")
     refused(tmp_path, "ruling", "Да", "--area", "product", "--about", "сливать ли в main сразу после ревью или ждать")
@@ -2072,11 +2072,11 @@ def test_owner_ruling_needs_what_it_is_about(tmp_path: Path) -> None:
     assert (r.text, r.about) == ("Мёржи в main, PR не жди", ABOUT)
     ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Отменять ли две устаревшие задачи плана?",
        "--action", "Ответить", "--blocks", "План", "--reply", "да", "--minutes", "1")
-    ok(tmp_path, "ruling", "4. Отменяй", "--area", "product", "--ask", "A-1")
+    ok(tmp_path, "ruling", "2. Да, так", "--area", "product", "--ask", "A-1")
     assert load(tmp_path).rulings[1].about == "Отменять ли две устаревшие задачи плана?"
     refused(tmp_path, "reword", "ruling", "R-2", "--about", "x")
     ok(tmp_path, "reword", "ruling", "R-2", "--about", "отмена двух устаревших задач плана проверки поиска")
-    assert load(tmp_path).rulings[1].text == "4. Отменяй"
+    assert load(tmp_path).rulings[1].text == "2. Да, так"
     import owner_data
     ev = {e["id"]: e for e in owner_data.build(load(tmp_path), datetime.now().astimezone(), datetime.now().astimezone())["events"]}
     assert ev["r-R-1"]["about"] == ABOUT

@@ -16,7 +16,7 @@ def rec(mins: float, **kw: object) -> str:
 
 
 def test_wakeups_are_sorted_by_who_woke_the_dispatcher() -> None:
-    lines = [rec(0, type="user", origin={"kind": "peer", "name": "forms"}, isMeta=True, message={"content": "x"}),
+    lines = [rec(0, type="user", origin={"kind": "peer", "name": "alpha"}, isMeta=True, message={"content": "x"}),
              rec(1, type="user", origin={"kind": "human"}, message={"content": "привет"}),
              rec(2, type="user", origin={"kind": "task-notification"}, message={"content": "<task-notification>"}),
              rec(3, type="user", isMeta=True, message={"content": "Плановая проверка"}),
@@ -38,8 +38,8 @@ def test_cache_misses_are_bucketed_by_the_pause_in_each_conversation() -> None:
 
 
 def test_blocking_answer_time_is_to_the_first_message_to_that_session() -> None:
-    blocking = [(T0, "forms"), (T0 + timedelta(minutes=30), "vms")]
-    sent = [(T0 - timedelta(minutes=1), "forms"), (T0 + timedelta(minutes=4), "other"), (T0 + timedelta(minutes=6), "forms")]
+    blocking = [(T0, "alpha"), (T0 + timedelta(minutes=30), "vms")]
+    sent = [(T0 - timedelta(minutes=1), "alpha"), (T0 + timedelta(minutes=4), "other"), (T0 + timedelta(minutes=6), "alpha")]
     assert measure.answer_minutes(blocking, sent) == [6.0]               # vms never answered: not a zero
     assert measure.median_max([]) is None
     assert measure.median_max([6.0, 2.0, 10.0]) == (6.0, 10.0)

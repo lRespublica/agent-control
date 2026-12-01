@@ -66,7 +66,7 @@ def test_a_sample_keeps_every_counter_and_the_raw_spend_since_the_last_one(tmp_p
     assert s["spent"]["tokens"] == {"input": 8, "read": 6400, "write5m": 0, "write1h": 500, "output": 105}
     assert s["weights"]["read"] == 0.1                                              # the assumption travels with the numbers
     good(tmp_path, "usage-event", "Владелец сбросил лимит")
-    good(tmp_path, "usage-sample", "--counter", "week (all models)=80", "--at", "2026-11-25T17:01+04:00", "--note", "из запроса")
+    good(tmp_path, "usage-sample", "--counter", "week (all models)=80", "--at", "2026-11-25T17:01+00:00", "--note", "из запроса")
     assert log_rows(tmp_path, "event")[0]["text"] == "Владелец сбросил лимит"
     assert log_rows(tmp_path, "sample")[1]["source"] == "entered by hand"
     assert list((tmp_path / "backups").glob("usage-log-*.jsonl"))                   # copied beside the state's backups
@@ -74,29 +74,29 @@ def test_a_sample_keeps_every_counter_and_the_raw_spend_since_the_last_one(tmp_p
 
 def test_a_finished_task_gets_a_row_measured_from_its_sessions_log(tmp_path: Path) -> None:
     logs(tmp_path)
-    good(tmp_path, "session", "forms", "--about", "a", "--where", "b")
+    good(tmp_path, "session", "alpha", "--about", "a", "--where", "b")
     good(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
-    good(tmp_path, "task", "forms", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
-    good(tmp_path, "task-start", "T-1", "--by", "forms", CLAUDE_CODE_SESSION_ID=SID)
+    good(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
+    good(tmp_path, "task-start", "T-1", "--by", "alpha", CLAUDE_CODE_SESSION_ID=SID)
     st = json.loads((tmp_path / "state.json").read_text())
     assert st["timing"]["tasks"][0]["sids"] == [SID]
     st["timing"]["tasks"][0]["started"] = (datetime.now().astimezone() - timedelta(minutes=35)).isoformat(timespec="minutes")
     (tmp_path / "state.json").write_text(json.dumps(st, ensure_ascii=False))
-    good(tmp_path, "task-done", "T-1", "--by", "forms", CLAUDE_CODE_SESSION_ID=SID)
+    good(tmp_path, "task-done", "T-1", "--by", "alpha", CLAUDE_CODE_SESSION_ID=SID)
     row = log_rows(tmp_path, "task")[0]
     assert row["binding"] == "session id" and row["estimate_min"] == 40 and row["declared"]["minutes"] == 35
     m = row["measured"]
     assert m["answers"] == 4 and m["sub_answers"] == 1
     assert m["work_min"] == pytest.approx(3.0, abs=0.2) and m["wait_min"] == pytest.approx(10.0, abs=0.2) and m["idle_min"] == 0
     assert m["tokens"]["read"] == 6400
-    assert "T-1 forms: 40 / 35 /" in good(tmp_path, "usage", "--hours", "2")
+    assert "T-1 alpha: 40 / 35 /" in good(tmp_path, "usage", "--hours", "2")
 
 
 def test_a_task_marked_by_the_dispatcher_is_bound_by_name_and_says_so(tmp_path: Path) -> None:
     logs(tmp_path)
-    good(tmp_path, "session", "forms", "--about", "a", "--where", "b")
+    good(tmp_path, "session", "alpha", "--about", "a", "--where", "b")
     good(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
-    good(tmp_path, "task", "forms", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
+    good(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
     good(tmp_path, "task-start", "T-1")
     good(tmp_path, "task-done", "T-1")
     row = log_rows(tmp_path, "task")[0]
@@ -105,9 +105,9 @@ def test_a_task_marked_by_the_dispatcher_is_bound_by_name_and_says_so(tmp_path: 
 
 def test_the_page_line_has_both_counters_and_the_counters_own_speed() -> None:
     import usage
-    samples = [{"kind": "sample", "at": "2026-11-27T16:00:00+04:00", "counters": [{"window": "week (all models)", "pct": 57}]},
-               {"kind": "sample", "at": "2026-11-27T18:00:00+04:00", "counters": [{"window": "week (all models)", "pct": 65}]},
-               {"kind": "sample", "at": "2026-11-27T19:00:00+04:00", "counters": [{"window": "week (all models)", "pct": 65}]}]
+    samples = [{"kind": "sample", "at": "2026-11-27T16:00:00+00:00", "counters": [{"window": "week (all models)", "pct": 57}]},
+               {"kind": "sample", "at": "2026-11-27T18:00:00+00:00", "counters": [{"window": "week (all models)", "pct": 65}]},
+               {"kind": "sample", "at": "2026-11-27T19:00:00+00:00", "counters": [{"window": "week (all models)", "pct": 65}]}]
     assert usage.pct_per_hour(samples, "week (all models)") == 4.0                  # the last stretch where it grew
     assert usage.pct_per_hour(samples[:1], "week (all models)") is None
     assert usage.bands([]) == (0, 0, 0)
@@ -117,7 +117,7 @@ def test_the_page_line_is_the_measurement_only(tmp_path: Path, monkeypatch: pyte
     import usage
     monkeypatch.setattr(usage, "LOG", tmp_path / "u.jsonl")
     assert usage.page_line() is None
-    (tmp_path / "u.jsonl").write_text(json.dumps({"kind": "sample", "at": "2026-11-27T18:00:00+04:00",
+    (tmp_path / "u.jsonl").write_text(json.dumps({"kind": "sample", "at": "2026-11-27T18:00:00+00:00",
                                                   "counters": [{"window": "week (all models)", "pct": 65}]}) + "\n")
     line = usage.page_line()
     assert line is not None and set(line) == {"at", "counters"}   # a speed or a threshold invites a forecast
@@ -141,9 +141,9 @@ def test_a_token_is_priced_by_its_model_and_the_factor_is_recounted_from_samples
         return usage.Answer(datetime.fromisoformat(at), model, "s", False, (0, 0, 0, 0, out))
     # Fable +4 own = +2 common on 2 M output (10 M weighted); Opus 6 common on 30 M weighted: factor (2/10)/(6/30) = 1.
     # The 11:00 sample is entered last, out of time order; the 12:00 one is after a reset, so its interval is skipped.
-    samples = [s("2026-11-30T10:00+04:00", 0, 0), s("2026-11-30T12:00+04:00", 1, 1), s("2026-11-30T11:00+04:00", 8, 4)]
-    answers = [a("2026-11-30T10:30+04:00", "claude-fable-5-2", 2_000_000), a("2026-11-30T10:40+04:00", "claude-opus-5-5", 6_000_000),
-               a("2026-11-30T11:30+04:00", "claude-opus-5-5", 99)]
+    samples = [s("2026-11-30T10:00+00:00", 0, 0), s("2026-11-30T12:00+00:00", 1, 1), s("2026-11-30T11:00+00:00", 8, 4)]
+    answers = [a("2026-11-30T10:30+00:00", "claude-fable-5-2", 2_000_000), a("2026-11-30T10:40+00:00", "claude-opus-5-5", 6_000_000),
+               a("2026-11-30T11:30+00:00", "claude-opus-5-5", 99)]
     ivs = usage.intervals(samples, answers)
     assert [iv.end.hour for iv in ivs] == [11, 12]
     assert usage.measure_factor(ivs) == (1.0, 1)

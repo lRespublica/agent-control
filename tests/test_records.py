@@ -5,7 +5,7 @@ import records
 
 SAMPLE = {"now": 5, "events": [{"id": "a-1", "x": "один"}, {"id": "a-2", "x": "два"}, {"id": "a-2", "x": "дубль"}],
           "ahead": [], "slips": {"open": 1, "s:x": {"q": "w"}}, "areas": ["p", "q"], "checked": None,
-          "agents": [{"x": 1}, {"x": 1}], "usage": {"at": "2026-11-30T20:25:47+04:00", "pct": 3}}
+          "agents": [{"x": 1}, {"x": 1}], "usage": {"at": "2026-11-30T20:25:47+00:00", "pct": 3}}
 
 
 def summary(old: dict, new: dict) -> list[str]:
@@ -29,7 +29,7 @@ def test_one_changed_field_is_one_line_with_that_field() -> None:
 
 
 def test_the_snapshots_own_stamps_are_left_out_only_while_they_are_stamps() -> None:
-    assert summary(SAMPLE, dict(SAMPLE, now=6, usage={"at": "2026-11-30T21:25:47+04:00", "pct": 3})) == []
+    assert summary(SAMPLE, dict(SAMPLE, now=6, usage={"at": "2026-11-30T21:25:47+00:00", "pct": 3})) == []
     assert summary(SAMPLE, dict(SAMPLE, now="тайный текст")) == ['+ now\t"тайный текст"']          # text is never a stamp
 
 

@@ -1,6 +1,6 @@
 """Strict parse of state.json (written by the dispatcher through ctl.py) into frozen types. Pure: no I/O.
 
-Holds only what the owner's page shows (v6, 2026-11-26): agents' cards, owner items, decisions made without him,
+Holds only what the owner's page shows: agents' cards, owner items, decisions made without him,
 his own rulings and the agents' milestones.
 """
 
