@@ -461,9 +461,9 @@ def dispatcher_stale(st: Raw) -> str | None:
     last = max(f.stat().st_mtime for f in files)
     if datetime.now().timestamp() - last <= DISPATCHER_STALE.total_seconds():
         return None
-    title = f'"customTitle":"{DISPATCHER_NAME}"'
+    title = re.compile(rf'"customTitle":\s*"{re.escape(DISPATCHER_NAME)}(?: \(\d+\))?"')   # a reopened window: «name (2)»
     newer = [f for f in files[-1].parent.glob("*.jsonl") if f not in files and f.stat().st_mtime > last
-             and title in f.read_text(encoding="utf-8", errors="replace").replace(" ", "")]
+             and title.search(f.read_text(encoding="utf-8", errors="replace"))]
     if not newer:
         return None
     return (f"‼ журнал диспетчера устарел: последняя запись {datetime.fromtimestamp(last):%H:%M}, свежее — {newer[0].name}; "

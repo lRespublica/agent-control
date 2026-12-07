@@ -2167,3 +2167,18 @@ def test_not_a_slip_needs_its_own_reason_so_messages_cannot_be_waved_through_in_
     assert state(tmp_path)["owner_reconciled"]["items"][-1]["no_slip"] == "просьба показать, не поправка"
     assert "уже" in refused(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "Просьба показать,  не поправка")
     ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "вопрос о сроке отчёта, а не указание на ошибку")
+
+
+def test_a_dispatcher_window_reopened_under_a_numbered_title_is_still_found(tmp_path: Path) -> None:
+    """A reopened window is titled «<name> (2)»: its file is the dispatcher's; «<name>-x» is another session's."""
+    import os as os_
+    import time
+    timing_ready(tmp_path)
+    ok(tmp_path, "dispatcher-log", str(tmp_path / "log.jsonl"))
+    old = time.time() - 20 * 60
+    os_.utime(tmp_path / "log.jsonl", (old, old))
+    (tmp_path / "other.jsonl").write_text(json.dumps({"type": "custom-title", "customTitle": "dispatcher-x"}) + "\n")
+    assert "журнал диспетчера устарел" not in run(tmp_path, "protocol").stdout
+    (tmp_path / "reopened.jsonl").write_text(json.dumps({"type": "custom-title", "customTitle": "dispatcher (2)"}) + "\n")
+    out = run(tmp_path, "protocol").stdout
+    assert "‼ журнал диспетчера устарел" in out and "reopened.jsonl" in out
