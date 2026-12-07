@@ -566,13 +566,24 @@ def c_owner_reconcile(st: Raw, a: argparse.Namespace) -> None:
             if kind == "ruling" and not x.get("about"):
                 raise Refused(f"у {ref} нет «о чём»: сначала ctl.py reword ruling {ref} --about …")
             handled = {"kind": kind, "ref": ref}
-    if (a.slip is None) == (not a.no_slip):   # every message of his passes the question «did he point at a slip?»
-        raise Refused("владелец указал на промах? Нужно одно из двух: --slip S-N (сначала ctl.py slip …) или --no-slip")
+    if (a.slip is None) == (a.no_slip is None):   # every message of his passes the question «did he point at a slip?»
+        raise Refused("владелец указал на промах? Нужно одно из двух: --slip S-N (сначала ctl.py slip …) "
+                      "или --no-slip «почему не промах»")
+    if a.no_slip is not None:
+        why = " ".join(a.no_slip.split())
+        if not why:
+            raise Refused("--no-slip: нужна причина одной фразой — почему это сообщение не указывает на промах")
+        seen = {" ".join(o.no_slip.split()).casefold(): o.head for o in parse_state(st).owner_reconciled if o.no_slip}
+        if why.casefold() in seen:
+            raise Refused(f"та же причина уже записана для «{seen[why.casefold()]}»: «не промах» решается по каждому "
+                          "сообщению отдельно — напиши, почему не промах именно это")
     s = hit[0]
     item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "head": s.head, "handled": handled}
     if a.slip:
         find(cast(list[Raw], st.get("slips") or []), "id", a.slip, "промах")
         item["slip"] = a.slip
+    else:
+        item["no_slip"] = " ".join(cast(str, a.no_slip).split())
     o = cast(Raw, st.setdefault("owner_reconciled", {"items": []}))
     lst(o, "items").append(item)
 
@@ -2270,7 +2281,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--decision", help="id решения, которым оно записано")
     g.add_argument("--none", action="store_true", help="записывать нечего: вопрос, просьба показать, разговор")
     s.add_argument("--slip", help="S-N: в этом сообщении владелец указал на промах")
-    s.add_argument("--no-slip", action="store_true", help="на промах он не указывал")
+    s.add_argument("--no-slip", metavar="ПОЧЕМУ", help="на промах он не указывал: почему, одной фразой своей для сообщения")
     s = cmd("still-open", "запросы владельцу ещё нужны: подтверждение к этой проверке", at=True)
     s.add_argument("ids", nargs="+", metavar="A-N")
     s = cmd("unwait", "снять ожидание")

@@ -457,8 +457,8 @@ def test_an_owner_message_blocks_checked_until_reconciled(tmp_path: Path) -> Non
     assert r.returncode == 0 and "заведи их сам" in r.stdout and "без отметки: 2" in r.stdout
     refused(tmp_path, "owner-reconcile", "1", "--ask", "A-9")                 # no such ask
     refused(tmp_path, "owner-reconcile", "1")                                 # needs one of the four
-    ok(tmp_path, "owner-reconcile", "1", "--ask", "A-1", "--no-slip")
-    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip")
+    ok(tmp_path, "owner-reconcile", "1", "--ask", "A-1", "--no-slip", "закрыл запрос")
+    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "разговор")
     assert "без отметки: 0" in run(tmp_path, "unanswered").stdout
     items = state(tmp_path)["owner_reconciled"]["items"]
     assert items[0]["handled"] == {"kind": "ask", "ref": "A-1"} and items[1]["handled"] == {"kind": "none"}
@@ -971,7 +971,7 @@ def test_an_owner_message_typed_mid_turn_is_asked_about_too(tmp_path: Path) -> N
     assert "сообщений владельца без отметки: 1" in refused(tmp_path, "checked")
     (tmp_path / "log.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in (att, peer, turn)) + "\n")
     assert "без отметки: 1" in run(tmp_path, "unanswered").stdout                                     # counted once
-    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip")
+    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "разговор")
     ok(tmp_path, "checked")
 
 
@@ -2154,3 +2154,16 @@ def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_w
     st_["tick"]["at"] = ago(31)
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     assert "просрочен" in refused(tmp_path, *decide)
+
+
+def test_not_a_slip_needs_its_own_reason_so_messages_cannot_be_waved_through_in_a_batch(tmp_path: Path) -> None:
+    """«Not a slip» is a decision per message: a reason is required, and one already written for another is refused."""
+    owner_ready(tmp_path)
+    said(tmp_path, {"origin": HUMAN, "message": {"role": "user", "content": "покажи страницу"}, "ago": 3},
+         {"origin": HUMAN, "message": {"role": "user", "content": "а где отчёт?"}, "ago": 2})
+    refused(tmp_path, "owner-reconcile", "1", "--none", "--no-slip")                          # no reason
+    assert "причин" in refused(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "  ")
+    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "просьба показать, не поправка")
+    assert state(tmp_path)["owner_reconciled"]["items"][-1]["no_slip"] == "просьба показать, не поправка"
+    assert "уже" in refused(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "Просьба показать,  не поправка")
+    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "вопрос о сроке отчёта, а не указание на ошибку")

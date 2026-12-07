@@ -358,6 +358,7 @@ class OwnerReconciled:
     head: str                # its first 40 characters
     handled: HandledAs | NothingToRecord
     slip: str | None = None  # the slip (S-N) he pointed at in this message; None = not a slip, or marked before the register
+    no_slip: str | None = None   # why this message is not a slip, in the dispatcher's words; None only on older marks
 
 
 # ---------- agents' deadlines: estimate before the start, the host clock's start and end ----------
@@ -1173,10 +1174,13 @@ def _owner_reconciled(v: object) -> tuple[OwnerReconciled, ...]:
     r = _obj(v, "owner_reconciled", {"items"})
 
     def item(x: object, w: str) -> OwnerReconciled:
-        i = _obj(x, w, {"id", "at", "head", "handled"}, {"slip"})
+        i = _obj(x, w, {"id", "at", "head", "handled"}, {"slip", "no_slip"})
+        if "slip" in i and "no_slip" in i:
+            raise ParseError(f"{w}: и промах, и «не промах» сразу")
         return OwnerReconciled(_str(i["id"], f"{w}.id"), _time(i["at"], f"{w}.at"), _str(i["head"], f"{w}.head"),
                                _handled(i["handled"], f"{w}.handled"),
-                               _id(i["slip"], f"{w}.slip", SLIP_ID) if "slip" in i else None)
+                               _id(i["slip"], f"{w}.slip", SLIP_ID) if "slip" in i else None,
+                               _str(i["no_slip"], f"{w}.no_slip") if "no_slip" in i else None)
     items = tuple(item(x, f"owner_reconciled.items[{n}]")
                   for n, x in enumerate(_list(r["items"], "owner_reconciled.items")))
     _unique([x.id for x in items], "owner_reconciled.items.id")
