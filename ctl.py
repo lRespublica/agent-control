@@ -867,15 +867,17 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
 
 
 TICK_LIMIT = timedelta(minutes=90)
+TICK_OPEN = timedelta(minutes=30)   # an open tick lets decide record the debts it lists, but only this long
 
 
 def tick_overdue(s: State, now: datetime) -> timedelta | None:
-    """How long since the last clean hourly tick, or the owner's lift of a pause if later; None when in time or paused."""
+    """How long since the last clean hourly tick, or the owner's lift of a pause if later; None when in time, paused,
+    or a tick was opened under half an hour ago and not yet taken."""
     t = s.tick
     if t is None:
         return None
     pauses = s.later.pause if s.later is not None else ()
-    if pauses and pauses[-1].on:
+    if pauses and pauses[-1].on or t.accept is None and now - t.at <= TICK_OPEN:
         return None
     since = max([t.clean_at or t.at, *(p.at for p in pauses if not p.on)])
     return now - since if now - since > TICK_LIMIT else None
@@ -884,7 +886,7 @@ def tick_overdue(s: State, now: datetime) -> timedelta | None:
 def no_overdue_tick(st: Raw) -> None:
     if (late := tick_overdue(parse_state(st), datetime.now().astimezone())) is not None:
         raise Refused(f"часовой круг просрочен на {timing.minutes(late - TICK_LIMIT)} мин (не принят чисто "
-                      f"{timing.minutes(late)} мин): сначала ctl.py tick-open, tick-status, затем ctl.py tick-accept")
+                      f"{timing.minutes(late)} мин): сначала ctl.py tick-open (решения записываются полчаса после него), tick-status, tick-accept")
 
 
 def no_timing_holes(st: Raw) -> None:

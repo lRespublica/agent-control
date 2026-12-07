@@ -2132,7 +2132,13 @@ def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_w
     err = refused(tmp_path, *decide)
     assert "часовой круг просрочен" in err and "tick-accept" in err and len(err.strip().splitlines()) == 1
     ok(tmp_path, "ruling", "Отложить", "--area", "product", "--about", ABOUT, "--session", "proj-96")
-    ok(tmp_path, "tick-open")                        # opening is not taking
+    ok(tmp_path, "tick-open")                        # an open tick is the dispatcher clearing debts: decide is allowed
+    ok(tmp_path, *decide)
+    st_ = state(tmp_path)
+    st_["tick"]["at"] = ago(31)
+    (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
+    assert "просрочен" in refused(tmp_path, *decide)   # but not held open for ever
+    ok(tmp_path, "tick-open")
     sent(tmp_path, ("решение по стенду", 5))
     ok(tmp_path, "tick-accept", "--why", "сверю после стенда")
     assert "просрочен" in refused(tmp_path, *decide)   # a bypass does not reset the deadline
@@ -2144,4 +2150,7 @@ def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_w
     st_["tick"] = {"at": ago(100)}; st_["later"]["pause"] = []
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "tick-open")
+    st_ = state(tmp_path)
+    st_["tick"]["at"] = ago(31)
+    (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     assert "просрочен" in refused(tmp_path, *decide)
