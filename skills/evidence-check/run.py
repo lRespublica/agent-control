@@ -25,7 +25,7 @@ from settings import S as SETTINGS  # noqa: E402
 ROOT = SETTINGS.evidence_dir
 TSV = ROOT / "evidence-ab.tsv"
 RUNS = ROOT / "evidence-ab"
-VERDICTS = ("confirmed", "not shown", "contradicts", "nothing to check with")
+VERDICTS = ("confirmed", "not shown", "contradicts", "nothing to check with", "after merge")
 URL = re.compile(r"https?://[^] )>\"\s]+")
 SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
@@ -66,13 +66,17 @@ def rounds_block(pr: str) -> str:
     if len(runs) < ROUNDS_FREE:
         return ""
     last = runs[-1] / "report.md"
-    return (f"\n\nRound {len(runs) + 1}. This pull request was checked {len(runs)} times before; your last table is "
-            f"{last}. Read it first.\n"
-            "Do not look for new gaps in how the evidence is presented. For each row of that table whose verdict "
-            "was not `confirmed`, say whether the change since then settles it, and give its verdict now. Rows that "
-            "were `confirmed` stay `confirmed` unless a later commit changed the fix's runtime code (name the commit).\n"
-            "A claim the pull request no longer makes gets no row: say in one line under the table which rows were "
-            "dropped because the author withdrew them.\n"
+    rows = table_rows(last.read_text()) if last.exists() else []
+    open_rows = [c for c in rows if len(c) == 7 and verdict_of(c[5]) != "confirmed"]
+    listed = "\n".join(f"- {c[1]} (was: {c[5]}; would settle it: {c[6]})" for c in open_rows) or "- none"
+    return (f"\n\nRound {len(runs) + 1}. This pull request was checked {len(runs)} times before. Earlier checks left "
+            f"these findings open:\n{listed}\n"
+            "They are only things to recheck, not facts: the author may have changed the PR body or the evidence "
+            "since. Read the PR body as it is now (gh pr view, as in phase 2) and skip its `## Evidence check` "
+            "section, which holds old tables. For each finding above, quote what the current body says about it "
+            "(or say it no longer makes that claim) and give its verdict now.\n"
+            "Do not look for new gaps in how the evidence is presented. A claim the pull request no longer makes gets "
+            "no row: say in one line under the table which findings were dropped because the author withdrew them.\n"
             "You may add a new row only for a defect in behaviour: the code on the head does the wrong thing, shown "
             "by the diff or an artefact, or a test passes on an input that differs from the real record in a field "
             "the changed code reads. Never add a row about the form of the evidence (a missing log line, a missing "
@@ -130,13 +134,19 @@ def table_rows(report: str) -> list[list[str]]:
     return rows
 
 
+def verdict_of(cell: str) -> str:
+    """Pure: the verdict a cell gives, a note in brackets after it allowed; the bare text when it is none of them."""
+    text = cell.strip("`* ").lower()
+    return next((v for v in VERDICTS if text == v or text.startswith(f"{v} (")), text)
+
+
 def verdicts(report: str) -> tuple[list[list[str]], dict[str, int], int, str]:
     """Pure: the table's rows, the count per verdict, rows with no valid verdict, and the gate."""
     rows = table_rows(report)
     count: dict[str, int] = dict.fromkeys(VERDICTS, 0)
     bad = symptom_nothing = 0
     for cells in rows:
-        verdict = cells[5].strip("`* ").lower() if len(cells) == 7 else ""
+        verdict = verdict_of(cells[5]) if len(cells) == 7 else ""
         if verdict in count:
             count[verdict] += 1
             symptom_nothing += verdict == VERDICTS[3] and cells[0].strip("`* ").lower() == "symptom"

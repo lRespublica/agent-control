@@ -35,3 +35,36 @@ def test_no_verdict_parsed_from_a_report_never_opens_the_gate() -> None:
 
 def test_junit_matching_passes_its_own_self_check() -> None:
     run._selfcheck()   # exits with the wrong answers listed if a matching rule broke
+
+
+def test_a_verdict_with_a_note_in_brackets_counts_by_its_verdict() -> None:
+    report = (HEAD + "---|---|---|---|---|---|---\n"
+              "symptom | a | b | c | stated only | confirmed (shown by the build) | n/a\n"
+              "other | d | e | f | stated only | not shown (heavy suite runs on main) | g\n"
+              "other | h | i | j | stated only | confirmedish | k\n")
+    _, count, bad, gate = run.verdicts(report)
+    assert (count["confirmed"], count["not shown"], bad, gate) == (1, 1, 1, "closed")
+
+
+def test_a_claim_the_pr_leaves_to_after_the_merge_does_not_close_the_gate() -> None:
+    report = (HEAD + "---|---|---|---|---|---|---\n"
+              "symptom | a | b | the PR says it is observed on main after the merge | stated only | after merge | main run\n"
+              "other | c | d | e | confirmed by artefact | confirmed | n/a\n")
+    _, count, bad, gate = run.verdicts(report)
+    assert (count["after merge"], bad, gate) == (1, 0, "open")
+
+
+def test_a_later_round_gets_the_open_findings_to_recheck_not_the_last_table(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    import time
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    for n, report in enumerate(("x", HEAD + "---|---|---|---|---|---|---\n"
+                                "symptom | fixed on the job page | shot.png | the old page | stated only | not shown | a new shot\n"
+                                "other | red before | log | red run | confirmed by artefact | confirmed | n/a\n")):
+        d = tmp_path / f"77-abc{n}-x"
+        d.mkdir()
+        (d / "report.md").write_text(report)
+        time.sleep(0.01)
+    block = run.rounds_block("77")
+    assert "fixed on the job page" in block and "not shown" in block and "red before" not in block
+    assert "report.md" not in block and "last table" not in block
+    assert "gh pr view" in block and "## Evidence check" in block

@@ -30,11 +30,12 @@ If this skill or its helper fails or misleads, tell the dispatcher session.
 4. **The gate.** No `gh pr ready` and no merge request while any row says `not shown` or
    `contradicts`, or a `symptom` row says `nothing to check with`. Ways out: add the evidence, narrow
    the sentence in the PR body to what is shown, or say plainly it was not observed (`**INCOMPLETE:**`).
-   Then run the check again, whole. Origin `stated only` does not block.
+   Then run the check again, whole. Origin `stated only` does not block, and neither does `after merge`: a
+   claim the PR itself leaves to the main branch after the merge (merge when ready, check after).
    **Rounds** (added after seven rounds on one PR): from the third run of a PR the
-   helper adds a block to the brief with the verifier's last table. The verifier then only says
-   whether each open row is settled; a new row is allowed for a defect in behaviour, never for the
-   form of the evidence. A green required job with the test's file in the diff and "red before"
+   helper adds to the brief the findings earlier rounds left open, as things to recheck, never the old
+   table as fact. The verifier reads the PR body afresh, quotes what it now says about each, and gives
+   its verdict; a new row is allowed for a defect in behaviour, never for the form of the evidence. A green required job with the test's file in the diff and "red before"
    stated counts as shown by the build (brief, phase 3).
 5. **Stale after a push** that changes runtime code or evidence (the heading's SHA is not the head): run again.
 6. **Keep the run** (the runs are kept to be read again). After every
@@ -67,6 +68,7 @@ window, page, state, control texts, version or build marks, clock times, error l
 
 Phase 2 — claims.
   gh pr view <N> --json body,comments,headRefOid,commits
+Skip the body's `## Evidence check` section: it holds tables of earlier checks, not claims.
 Read the issues it names (gh issue view); take the symptom from the issue, not from the PR.
 List the claims, one per row; split a claim that says two things, or that is only partly shown.
 Kind `symptom`: what a person sees or does, before or after, including each symptom the issue names
@@ -107,7 +109,9 @@ Seven columns; every line, header and separator included, starts and ends with `
 | kind | claim | evidence | what it shows | origin | verdict | what would settle it |
 |---|---|---|---|---|---|---|
 `symptom` rows first. Verdict is exactly one of: confirmed / not shown / contradicts /
-nothing to check with. Put all `other` claims that have no evidence into one last row.
+nothing to check with / after merge, optionally followed by a short note in brackets. `after merge` only
+for a claim the PR itself says is not observed before the merge and names where it will be seen on main
+(a heavy suite, a main push run); quote that sentence in "what it shows". Put all `other` claims that have no evidence into one last row.
 Plain English. Ids, counts and hostnames only: no page content, names, emails or tokens.
 ```
 
