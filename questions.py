@@ -14,7 +14,7 @@ def active(qs: Sequence[Question], stage: Stage) -> list[Question]:
 def missing(qs: Sequence[Question], stage: Stage, answers: Sequence[Answer]) -> list[str]:
     """Ids of this stage's questions with neither an answer nor «does not apply, because…»."""
     given = {a.q for a in answers}
-    return [q.id for q in active(qs, stage) if q.id not in given]
+    return [q.id for q in active(qs, stage) if q.id not in given and not q.rounds_only]
 
 
 def unanswered_for_report(qs: Sequence[Question], answers: Sequence[Answer]) -> list[str]:
@@ -36,7 +36,8 @@ def render(qs: Sequence[Question]) -> str:
                                          ("«не применимо» не принимается", q.no_na),
                                          ("у отчёта отвечает проверка глазами пользователя", q.by_hamster),
                                          ("задаётся и по ходу задачи", q.during),
-                                         ("диспетчер отвечает на него при каждом своём решении", q.decide)) if on]
+                                         ("диспетчер отвечает на него при каждом своём решении", q.decide),
+                                         ("только в кругах", q.rounds_only)) if on]
                 out.append(f"- {q.id}. {q.text}{note}" + (" — " + "; ".join(marks) if marks else ""))
         out.append("")
     return "\n".join(out)

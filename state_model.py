@@ -438,6 +438,7 @@ class Question:
     during: bool = False      # also asked during a long task (ctl checkin)
     decide: bool = False      # the dispatcher answers it at each decision of its own
     decide_no_na: bool = False
+    rounds_only: bool = False  # a setting question asked in rounds only, not required when a task is set
 
 
 @dataclass(frozen=True)
@@ -887,6 +888,16 @@ class TickBypass:   # taken with something still unentered: the reason and the s
 class Tick:
     at: datetime
     accept: TickClean | TickBypass | None
+    bypasses: tuple[PastBypass, ...] = ()   # the last week's bypasses, carried from tick to tick, oldest first
+
+
+@dataclass(frozen=True)
+class PastBypass:
+    at: datetime
+    why: str
+    slip: str
+    n: int                    # how many records were left unentered
+    left: tuple[str, ...]     # the records themselves; kept on the newest bypass only, to refuse a second one for them
 
 
 TickKind = Literal["clean", "bypass"]
@@ -894,7 +905,7 @@ TICK_KINDS: tuple[TickKind, ...] = ("clean", "bypass")
 
 
 def _tick(x: object) -> Tick:
-    d = _obj(x, "tick", {"at"}, {"accept"})
+    d = _obj(x, "tick", {"at"}, {"accept", "bypasses"})
     acc: TickClean | TickBypass | None = None
     if "accept" in d:
         a = _obj(d["accept"], "tick.accept", {"kind", "at"}, {"why", "slip"})
@@ -906,7 +917,16 @@ def _tick(x: object) -> Tick:
             case "bypass":
                 _obj(a, "tick.accept", {"kind", "at", "why", "slip"})
                 acc = TickBypass(at, _str(a["why"], "tick.accept.why"), _id(a["slip"], "tick.accept.slip", SLIP_ID))
-    return Tick(_time(d["at"], "tick.at"), acc)
+    past = []
+    for k, b in enumerate(_list(d.get("bypasses", []), "tick.bypasses")):
+        w = f"tick.bypasses[{k}]"
+        bd = _obj(b, w, {"at", "why", "slip", "n"}, {"left"})
+        n = bd["n"]
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise ParseError(f"{w}.n: целое больше нуля")
+        past.append(PastBypass(_time(bd["at"], f"{w}.at"), _str(bd["why"], f"{w}.why"), _id(bd["slip"], f"{w}.slip", SLIP_ID),
+                               n, tuple(_str(x, f"{w}.left") for x in _list(bd.get("left", []), f"{w}.left"))))
+    return Tick(_time(d["at"], "tick.at"), acc, tuple(past))
 
 
 @dataclass(frozen=True)
@@ -1409,7 +1429,7 @@ def _correction(v: object, w: str) -> Correction:
 
 
 def _question(v: object, w: str) -> Question:
-    d = _obj(v, w, {"id", "text", "stage", "added", "history"}, {"retired", "retired_why", "covered_by", "report", "detail", "no_na", "by_hamster", "during", "decide", "decide_no_na"})
+    d = _obj(v, w, {"id", "text", "stage", "added", "history"}, {"retired", "retired_why", "covered_by", "report", "detail", "no_na", "by_hamster", "during", "decide", "decide_no_na", "rounds_only"})
     hist = tuple(Reworded(_time(_obj(h, f"{w}.history[{k}]", {"at", "was", "why"})["at"], f"{w}.history[{k}].at"),
                           _str(cast(dict[str, object], h)["was"], f"{w}.history[{k}].was"),
                           _str(cast(dict[str, object], h)["why"], f"{w}.history[{k}].why"))
@@ -1422,13 +1442,15 @@ def _question(v: object, w: str) -> Question:
     stage = _lit(d["stage"], f"{w}.stage", STAGES)
     if rep_ and stage != "accept":
         raise ParseError(f"{w}: условие приёмки отчёта бывает только у вопроса приёмки")
+    if _flag(d, "rounds_only", w) and stage != "set":
+        raise ParseError(f"{w}: «только в кругах» бывает только у вопроса постановки")
     return Question(_id(d["id"], f"{w}.id", QUESTION_ID), _str(d["text"], f"{w}.text"), stage,
                     _time(d["added"], f"{w}.added"), hist,
                     (_time(d["retired"], f"{w}.retired"), _str(d["retired_why"], f"{w}.retired_why"))
                     if "retired" in d else None,
                     _lit(d["covered_by"], f"{w}.covered_by", COVERED) if "covered_by" in d else None,
                     rep_, _opt_str(d, "detail", w), _flag(d, "no_na", w), _flag(d, "by_hamster", w),
-                    _flag(d, "during", w), _flag(d, "decide", w), _flag(d, "decide_no_na", w))
+                    _flag(d, "during", w), _flag(d, "decide", w), _flag(d, "decide_no_na", w), _flag(d, "rounds_only", w))
 
 
 def _flag(d: Mapping[str, object], key: str, w: str) -> bool:

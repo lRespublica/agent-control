@@ -30,6 +30,7 @@ import behind
 import deferred
 import questions
 import rounds
+import similar
 import protocol
 import measure
 from state_model import FIX_KIND_KEYS, FIX_KINDS, State, Worktree, URGENCIES, URGENCY_WORDS, GATED, FEATURES, WHENS, AREAS, SECTIONS, VERSION, ParseError, empty_state, parse_state, target_from_cli, target_to_json
@@ -272,7 +273,21 @@ def c_ask(st: Raw, a: argparse.Namespace) -> None:
     whole_on_page(item)
     options_in_words(item)
     with_detail(item, a)
+    not_asked_before(st, a.what, a.seen or [])
     lst(st, "owner_asks").insert(0, item)
+
+
+def not_asked_before(st: Raw, what: str, seen: list[str]) -> None:
+    """A request like one he already answered is written only once his rulings on it were read (--seen R-N …)."""
+    rulings = {r.id: r for r in parse_state(st).rulings}
+    if unknown := [x for x in seen if x not in rulings]:
+        raise Refused(f"--seen: таких решений нет: {', '.join(unknown)}")
+    found = similar.similar(what, [(r.id, f"{r.text} {r.about or ''}") for r in rulings.values()])
+    if unread := [x for x in found if x not in seen]:
+        raise Refused("похоже, владелец уже отвечал на это:\n"
+                      + "\n".join(f"  {x} {rulings[x].at.astimezone():%d.%m}: «{rulings[x].text}» — {rulings[x].about or 'о чём не записано'}"
+                                   for x in unread)
+                      + f"\nесли прочёл и вопрос не тот же: --seen {' '.join(unread)}")
 
 
 def c_close(st: Raw, a: argparse.Namespace) -> None:
@@ -813,7 +828,10 @@ def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
     t = parse_state(st).tick
     if t is not None and t.accept is None:
         print(f"‼ прошлый тик ({t.at.astimezone():%H:%M}) не принят: ctl.py tick-status, затем ctl.py tick-accept")
-    st["tick"] = {"at": now_iso()}
+    week = datetime.now().astimezone() - timedelta(days=7)
+    kept = [b for b in cast(list[Raw], cast(Raw, st.get("tick", {})).get("bypasses", []))
+            if datetime.fromisoformat(cast(str, b["at"])) >= week]
+    st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {})}
 
 
 def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
@@ -827,13 +845,21 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     if not a.why:
         raise Refused(f"тик не принят, не внесено {len(left)}:\n" + "\n".join(f"  — {x}" for x in left)
                       + "\nвнеси или прими в обход: ctl.py tick-accept --why «почему» (уйдёт в реестр промахов)")
+    if t.bypasses and (same := set(left) & set(t.bypasses[-1].left)):
+        raise Refused(f"те же записи не внесены и при прошлом обходе ({t.bypasses[-1].slip}): {len(same)}; второй обход "
+                      "по ним не принимается — внеси их: ctl.py untracked, unrecorded, unanswered")
     slips = cast(list[Raw], st.setdefault("slips", []))
     sid = next_id(slips, "S")
     slips.append({"id": sid, "at": now_iso(), "who": "диспетчер",
                   "what": f"часовой тик {t.at.astimezone():%H:%M} принят в обход, не внесено {len(left)}: {a.why}",
                   "said": "(слов владельца нет: обход стража тика)", "cost": "; ".join(left[:3]),
                   "fix": "—", "fix_kind": "word"})
-    cast(Raw, st["tick"])["accept"] = {"kind": "bypass", "at": now_iso(), "why": a.why, "slip": sid}
+    tick = cast(Raw, st["tick"])
+    tick["accept"] = {"kind": "bypass", "at": now_iso(), "why": a.why, "slip": sid}
+    past = cast(list[Raw], tick.setdefault("bypasses", []))
+    for b in past:
+        b.pop("left", None)   # only the newest bypass is compared with the next one
+    past.append({"at": now_iso(), "why": a.why, "slip": sid, "n": len(left), "left": left})
     print(sid)
 
 
@@ -1108,8 +1134,16 @@ def hamster_ids(st: Raw) -> frozenset[str]:
 
 def c_question_set(st: Raw, a: argparse.Namespace) -> None:
     x = find(questions_raw(st), "id", a.id, "вопрос")
-    if not (a.no_na or a.hamster or a.during or a.decide or a.decide_no_na):
-        raise Refused("нужно --no-na, --hamster, --during, --decide и/или --decide-no-na")
+    if not (a.no_na or a.hamster or a.during or a.decide or a.decide_no_na or a.rounds_only or a.at_task):
+        raise Refused("нужно --no-na, --hamster, --during, --decide, --decide-no-na, --rounds-only или --at-task")
+    if a.rounds_only and a.at_task:
+        raise Refused("--rounds-only и --at-task вместе не бывают")
+    if (a.rounds_only or a.at_task) and x["stage"] != "set":
+        raise Refused(f"{a.id} — вопрос приёмки; «только в кругах» бывает у вопроса постановки")
+    if a.rounds_only:
+        x["rounds_only"] = True
+    if a.at_task:
+        x.pop("rounds_only", None)
     if a.decide or a.decide_no_na:
         x["decide"] = True
     if a.decide_no_na:
@@ -2232,6 +2266,7 @@ def parser() -> argparse.ArgumentParser:
                    help="; ".join(f"{k} — {v}" for k, v in URGENCY_WORDS.items()))
     s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
     s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
+    s.add_argument("--seen", nargs="+", help="решения владельца R-N, похожие на запрос: прочитаны, и вопрос не тот же")
     s = cmd("close", "закрыть пункт для владельца", at=True)
     s.add_argument("id")
     s.add_argument("--answer", help="что владелец ответил, одной фразой")
@@ -2406,6 +2441,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--during", action="store_true", help="задаётся и по ходу длинной задачи (ctl.py checkin)")
     s.add_argument("--decide", action="store_true", help="диспетчер отвечает на него при каждом своём решении")
     s.add_argument("--decide-no-na", action="store_true", help="то же, и «не применимо» не принимается")
+    s.add_argument("--rounds-only", action="store_true", help="вопрос постановки задаётся только в кругах: ctl.py task его не требует")
+    s.add_argument("--at-task", action="store_true", help="вернуть вопрос постановки в обязательные при ctl.py task")
     cmd("questions", "список простых вопросов")
     s = cmd("checkin", "сверка по ходу задачи: ответы сессии на вопросы «по ходу», с её сообщением")
     s.add_argument("id")

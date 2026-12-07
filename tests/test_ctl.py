@@ -908,6 +908,18 @@ def test_a_task_is_not_set_without_the_setting_questions(tmp_path: Path) -> None
     assert "Q-1. На чём настоящем это проверено? — без ответа отчёт не принимается" in (tmp_path / "QUESTIONS.md").read_text()
 
 
+def test_a_rounds_only_question_is_not_required_when_a_task_is_set_and_can_be_moved_back(tmp_path: Path) -> None:
+    questions_ready(tmp_path)
+    base = ("task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "question-set", "Q-2", "--rounds-only")
+    ok(tmp_path, *base)                                                             # Q-2 is asked in rounds only
+    assert "Q-2. Чтобы что? — только в кругах" in (tmp_path / "QUESTIONS.md").read_text()
+    ok(tmp_path, "question-set", "Q-2", "--at-task")
+    assert "Q-2 «Чтобы что?»" in refused(tmp_path, *base)
+    refused(tmp_path, "question-set", "Q-1", "--rounds-only")                        # an acceptance question: no
+    refused(tmp_path, "question-set", "Q-2", "--rounds-only", "--at-task")
+
+
 def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> None:
     questions_ready(tmp_path)
     ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
@@ -1828,6 +1840,10 @@ def test_a_tick_is_accepted_only_when_nothing_is_left_unentered(tmp_path: Path) 
     slip = state(tmp_path)["slips"][-1]
     assert "сверю после стенда" in slip["what"] and state(tmp_path)["tick"]["accept"]["slip"] == slip["id"]
     assert "не принят" not in run(tmp_path, "tick-open").stdout
+    # the same record still unentered at the next tick: a second bypass for it is refused
+    assert "те же" in refused(tmp_path, "tick-accept", "--why", "опять после стенда")
+    e = page_event(tmp_path, "tb-" + slip["id"])                  # the owner's page carries the bypass as its own line
+    assert (e["k"], e["x"], e["why"]) == ("auto", "Часовой круг принят в обход: не внесено 1", "сверю после стенда")
 
 
 def test_dispatcher_scratch_is_the_newest_dispatcher_files_scratchpad(tmp_path: Path) -> None:
@@ -2085,3 +2101,17 @@ def test_owner_ruling_needs_what_it_is_about(tmp_path: Path) -> None:
     (tmp_path / "state.json").write_text(json.dumps(st, ensure_ascii=False))
     assert "R-3" in run(tmp_path, "rulings", "--no-context").stdout
     assert "R-1" not in run(tmp_path, "rulings", "--no-context").stdout
+
+
+def test_a_request_like_an_answered_one_is_written_only_after_his_rulings_on_it_were_read(tmp_path: Path) -> None:
+    seed(tmp_path)
+    ok(tmp_path, "ruling", "Ставим 93", "--area", "host", "--about", "предел недельного лимита на сегодня")
+    ok(tmp_path, "ruling", "Синюю", "--area", "product", "--about", "цвет кнопки на странице обзора владельца")
+    ask = ("ask", "A-1", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "ответить числом",
+           "--what", "Какой предел недельного лимита на сегодня?")
+    err = refused(tmp_path, *ask)
+    assert "R-1" in err and "Ставим 93" in err and "R-2" not in err               # his answer is printed, the other is not
+    refused(tmp_path, *ask, "--seen", "R-9")                                      # no such ruling
+    ok(tmp_path, *ask, "--seen", "R-1")                                           # read, and the question is not the same
+    ok(tmp_path, "ask", "A-2", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "да или нет",
+       "--what", "Перезапустить ли сервер сейчас?")                               # nothing like it: no --seen needed

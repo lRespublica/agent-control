@@ -88,6 +88,9 @@ def build(st: State, now: datetime,
                 e["end"] = ms(closed)
                 e["answer"] = answer or ""
         events.append(e)
+    for b in st.tick.bypasses if st.tick else ():   # the dispatcher took an hourly notice with records still unentered
+        events.append({"id": "tb-" + b.slip, "k": "auto", "t": ms(min(b.at, now)), "a": "",
+                       "x": f"Часовой круг принят в обход: не внесено {b.n}", "why": b.why, "undo": ""})
     for d in st.decisions:
         match d.undo:
             case Undoable(how):
