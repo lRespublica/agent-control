@@ -303,6 +303,7 @@ def c_close(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_decide(st: Raw, a: argparse.Namespace) -> None:
+    no_overdue_tick(st)
     if a.id is not None and not re.fullmatch(r"D-[1-9][0-9]*", a.id):
         raise Refused(f"id решения вида D-число, получено {a.id!r}; лучше не указывать — инструмент выдаст сам")
     if a.id is None:  # the tool hands out the number under the lock: two sessions never pick the same one
@@ -831,7 +832,8 @@ def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
     week = datetime.now().astimezone() - timedelta(days=7)
     kept = [b for b in cast(list[Raw], cast(Raw, st.get("tick", {})).get("bypasses", []))
             if datetime.fromisoformat(cast(str, b["at"])) >= week]
-    st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {})}
+    clean = {"clean_at": (t.clean_at or t.at).isoformat()} if t is not None else {}   # none clean yet: since the first
+    st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {}), **clean}
 
 
 def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
@@ -840,7 +842,8 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
         raise Refused("нечего принимать: тик не открыт или уже принят")
     left = [x for part in tick_left(st) for x in part]
     if not left:
-        cast(Raw, st["tick"])["accept"] = {"kind": "clean", "at": now_iso()}
+        at = now_iso()
+        cast(Raw, st["tick"]).update(accept={"kind": "clean", "at": at}, clean_at=at)
         return
     if not a.why:
         raise Refused(f"тик не принят, не внесено {len(left)}:\n" + "\n".join(f"  — {x}" for x in left)
@@ -861,6 +864,27 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
         b.pop("left", None)   # only the newest bypass is compared with the next one
     past.append({"at": now_iso(), "why": a.why, "slip": sid, "n": len(left), "left": left})
     print(sid)
+
+
+TICK_LIMIT = timedelta(minutes=90)
+
+
+def tick_overdue(s: State, now: datetime) -> timedelta | None:
+    """How long since the last clean hourly tick, or the owner's lift of a pause if later; None when in time or paused."""
+    t = s.tick
+    if t is None:
+        return None
+    pauses = s.later.pause if s.later is not None else ()
+    if pauses and pauses[-1].on:
+        return None
+    since = max([t.clean_at or t.at, *(p.at for p in pauses if not p.on)])
+    return now - since if now - since > TICK_LIMIT else None
+
+
+def no_overdue_tick(st: Raw) -> None:
+    if (late := tick_overdue(parse_state(st), datetime.now().astimezone())) is not None:
+        raise Refused(f"часовой круг просрочен на {timing.minutes(late - TICK_LIMIT)} мин (не принят чисто "
+                      f"{timing.minutes(late)} мин): сначала ctl.py tick-open, tick-status, затем ctl.py tick-accept")
 
 
 def no_timing_holes(st: Raw) -> None:

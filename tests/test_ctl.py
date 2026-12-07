@@ -2115,3 +2115,33 @@ def test_a_request_like_an_answered_one_is_written_only_after_his_rulings_on_it_
     ok(tmp_path, *ask, "--seen", "R-1")                                           # read, and the question is not the same
     ok(tmp_path, "ask", "A-2", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "да или нет",
        "--what", "Перезапустить ли сервер сейчас?")                               # nothing like it: no --seen needed
+
+
+def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_words_never_are(tmp_path: Path) -> None:
+    """Past 90 minutes since the last clean tick, decide refuses; a bypass does not reset it, a pause stops it."""
+    timing_ready(tmp_path)
+    decide = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "a", "--why", "b", "--undo", "yes")
+    ok(tmp_path, "tick-open"); ok(tmp_path, "tick-accept")
+    ok(tmp_path, *decide)
+
+    def shift(minutes: int) -> None:   # the last clean acceptance moves into the past
+        st_ = state(tmp_path)
+        st_["tick"]["clean_at"] = st_["tick"]["accept"]["at"] = ago(minutes)
+        (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
+    shift(100)
+    err = refused(tmp_path, *decide)
+    assert "часовой круг просрочен" in err and "tick-accept" in err and len(err.strip().splitlines()) == 1
+    ok(tmp_path, "ruling", "Отложить", "--area", "product", "--about", ABOUT, "--session", "proj-96")
+    ok(tmp_path, "tick-open")                        # opening is not taking
+    sent(tmp_path, ("решение по стенду", 5))
+    ok(tmp_path, "tick-accept", "--why", "сверю после стенда")
+    assert "просрочен" in refused(tmp_path, *decide)   # a bypass does not reset the deadline
+    ok(tmp_path, "pause", "on", "--said", "стоп до вечера")
+    ok(tmp_path, *decide)                            # paused by the owner: not overdue
+    ok(tmp_path, "pause", "off", "--said", "продолжаем")
+    ok(tmp_path, *decide)                            # the deadline counts from the lift
+    st_ = state(tmp_path)                            # never taken clean: the deadline counts from the first tick
+    st_["tick"] = {"at": ago(100)}; st_["later"]["pause"] = []
+    (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
+    ok(tmp_path, "tick-open")
+    assert "просрочен" in refused(tmp_path, *decide)
