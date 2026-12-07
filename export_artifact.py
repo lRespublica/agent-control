@@ -23,12 +23,23 @@ OUT = Path(os.environ.get("CONTROL_EXPORT_DIR", "/tmp/control/artifact"))
 OWNER_URL = os.environ.get("CONTROL_OWNER_URL", "http://127.0.0.1:8765/api/owner")
 PUBLISHED = SETTINGS.published_dir   # what the last publish carried
 SERVICE_HINT = "systemctl --user start control.service"
-PERSONAL = re.compile(r"/home/\w+|/Users/\w+|[\w.+-]+@[\w-]+\.[\w.]+")
+HOME = re.compile(r"/home/\w+|/Users/\w+")
+PERSONAL = re.compile(HOME.pattern + r"|[\w.+-]+@[\w-]+\.[\w.]+")
+
+
+def _shorten(x: records.Json) -> records.Json:
+    if isinstance(x, str):
+        return HOME.sub("~", x)
+    if isinstance(x, list):
+        return [_shorten(v) for v in x]
+    if isinstance(x, dict):
+        return {k: _shorten(v) for k, v in x.items()}
+    return x
 
 
 def sanitize(owner: dict[str, records.Json]) -> dict[str, records.Json]:
-    """The owner view's data already carries only what the page shows; nothing to drop."""
-    return owner
+    """Pure: a home folder quoted in any text (the owner's own words too) becomes «~»; anything else is refused later."""
+    return {k: _shorten(v) for k, v in owner.items()}
 
 
 def problems(text: str) -> list[str]:
@@ -133,7 +144,8 @@ def main(argv: list[str]) -> int:
         return 2
     if hold:
         owner = under_old_look(owner)
-    ls = records.lines(sanitize(owner))
+    owner = sanitize(owner)
+    ls = records.lines(owner)
     if records.rebuild(ls) != owner:
         print("ОТКАЗ: записи сводки не покрывают данные страницы", file=sys.stderr)
         return 2

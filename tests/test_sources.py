@@ -69,3 +69,12 @@ def test_route_fingerprint_change_empty_and_timeouts() -> None:
     assert src.outages(s) == [("api.github.com", "2026-11-25T17:42+00:00")]  # since the first failure
     s = src.net_step(s, fb, ok_, t0 + timedelta(minutes=6))
     assert src.outages(s) == [] and dict(s.first_fail) == {}
+
+
+def test_a_home_folder_quoted_in_the_owner_view_is_shortened_and_a_mail_still_refuses() -> None:
+    import export_artifact as ex
+    owner = {"events": [{"x": "save to /home/" + "someone/pages and /Users/" + "x/y"}], "n": 3,
+             "m": ["a.b@example.org"]}
+    clean = ex.sanitize(owner)
+    assert clean["events"] == [{"x": "save to ~/pages and ~/y"}] and clean["n"] == 3
+    assert ex.problems(json.dumps(clean)) == ["a.b@example.…"]
