@@ -35,7 +35,9 @@ If this skill or its helper fails or misleads, tell the dispatcher session.
    **Rounds** (added after seven rounds on one PR): from the third run of a PR the
    helper adds to the brief the findings earlier rounds left open, as things to recheck, never the old
    table as fact. The verifier reads the PR body afresh, quotes what it now says about each, and gives
-   its verdict; a new row is allowed for a defect in behaviour, never for the form of the evidence. A green required job with the test's file in the diff and "red before"
+   its verdict; a new row is allowed for a defect in behaviour, never for the form of the evidence.
+   Every repeat run also gets the diff of the PR body since the last round: a removed sentence is
+   withdrawn and gets no row. A green required job with the test's file in the diff and "red before"
    stated counts as shown by the build (brief, phase 3).
 5. **Stale after a push** that changes runtime code or evidence (the heading's SHA is not the head): run again.
 6. **Keep the run** (the runs are kept to be read again). After every
@@ -43,7 +45,7 @@ If this skill or its helper fails or misleads, tell the dispatcher session.
    `python3 ~/.claude/skills/evidence-check/run.py log <scratch dir> <session name> <opus|session model> <tokens> <tool uses> <seconds>`
    It saves the verifier's reply, its notes, the PR body as it was, the evidence links and the brief
    under `evidence_dir` from the control settings, redacts secrets and e-mails, counts the verdicts and
-   adds the journal line. `gate closed: verdicts not parsed` means no row with a verdict was read: the gate
+   adds the journal line. It refuses zero or missing numbers: log only after the completion notice. `gate closed: verdicts not parsed` means no row with a verdict was read: the gate
    is closed; rerun the check, never treat it as open. Before asking for the merge:
    `run.py outcome <PR> <session name> <rows accepted> <rows disputed and dropped> "<how each dispute ended>"`
    (accepted = you narrowed the sentence or added evidence). Whoever later finds what the verifier

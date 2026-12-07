@@ -64,7 +64,27 @@ def test_a_later_round_gets_the_open_findings_to_recheck_not_the_last_table(tmp_
         d.mkdir()
         (d / "report.md").write_text(report)
         time.sleep(0.01)
-    block = run.rounds_block("77")
+    block = run.rounds_block("77", "body")
     assert "fixed on the job page" in block and "not shown" in block and "red before" not in block
     assert "report.md" not in block and "last table" not in block
     assert "gh pr view" in block and "## Evidence check" in block
+
+
+def test_a_log_without_the_usage_numbers_is_refused() -> None:
+    import pytest
+    for tokens, tools in (("0", "7"), ("106937", "0"), ("", "7"), ("many", "7")):
+        with pytest.raises(SystemExit):
+            run.usage_counts(tokens, tools, "93")
+    assert run.usage_counts("106937", "7", "93") == (106937, 7, 93)
+
+
+def test_a_repeat_round_gets_how_the_body_changed_since_the_last_one(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    assert run.rounds_block("78", "now") == ""
+    d = tmp_path / "78-abc0-x"
+    d.mkdir()
+    (d / "report.md").write_text("x")
+    (d / "pr-body.md").write_text("keep this\nfixed on every page\n")
+    block = run.rounds_block("78", "keep this\nfixed on the job page\n")
+    assert "-fixed on every page" in block and "+fixed on the job page" in block and "Earlier checks left" not in block
+    assert run.rounds_block("78", "keep this\nfixed on every page\n").count("unchanged") == 1

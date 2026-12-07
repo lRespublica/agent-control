@@ -9,6 +9,7 @@
 """
 import enum
 import io
+import difflib
 import json
 import xml.etree.ElementTree as ET
 import zipfile
@@ -60,11 +61,25 @@ def pick_opus(pr: str) -> bool:
 ROUNDS_FREE = 2  # the first two runs of a PR look for anything; later ones only settle what was open
 
 
-def rounds_block(pr: str) -> str:
-    """From the third run of a PR: the last table, and the rule that only behaviour may add a row."""
+def body_diff(pr: str, body: str) -> str:
+    """How the PR body changed since the last saved round, so withdrawn sentences are dropped by the verifier."""
+    runs = sorted(RUNS.glob(f"{pr}-*"), key=lambda p: p.stat().st_mtime) if RUNS.exists() else []
+    saved = runs[-1] / "pr-body.md" if runs else None
+    if saved is None or not saved.exists():
+        return ""
+    lines = list(difflib.unified_diff(saved.read_text().splitlines(), SECRET.sub("[REDACTED]", body).splitlines(),
+                                      "body at the last round", "body now", lineterm="", n=1))
+    if not lines:
+        return "\n\nThe PR body is unchanged since the last round."
+    return ("\n\nThe PR body changed since the last round. A sentence removed here is withdrawn: give it no row.\n"
+            "```diff\n" + "\n".join(lines) + "\n```")
+
+
+def rounds_block(pr: str, body: str) -> str:
+    """A repeat run: the body's change since the last round; from the third run also the findings left open."""
     runs = sorted(RUNS.glob(f"{pr}-*"), key=lambda p: p.stat().st_mtime) if RUNS.exists() else []
     if len(runs) < ROUNDS_FREE:
-        return ""
+        return body_diff(pr, body)
     last = runs[-1] / "report.md"
     rows = table_rows(last.read_text()) if last.exists() else []
     open_rows = [c for c in rows if len(c) == 7 and verdict_of(c[5]) != "confirmed"]
@@ -80,7 +95,7 @@ def rounds_block(pr: str) -> str:
             "You may add a new row only for a defect in behaviour: the code on the head does the wrong thing, shown "
             "by the diff or an artefact, or a test passes on an input that differs from the real record in a field "
             "the changed code reads. Never add a row about the form of the evidence (a missing log line, a missing "
-            "build mark, a claim that could be split further).")
+            "build mark, a claim that could be split further)." + body_diff(pr, body))
 
 
 def same_evidence(pr: str, sha: str, body: str) -> Path | None:
@@ -94,8 +109,10 @@ def same_evidence(pr: str, sha: str, body: str) -> Path | None:
 
 def brief(pr: str, repo: str, scratch: str, again: str | None = None) -> None:
     gh = subprocess.run(["gh", "pr", "view", pr, "--json", "body,headRefOid"], cwd=repo, capture_output=True, text=True)
+    body: str | None = None
     if gh.returncode == 0:   # the host not answering is not a reason to refuse a check
         data = json.loads(gh.stdout)
+        body = data["body"]
         last = same_evidence(pr, data["headRefOid"], data["body"])
         if last and not again:
             sys.exit(f"нечего перепроверять: доказательства те же — голова PR и его описание не менялись с круга {last.name}.\n"
@@ -105,7 +122,7 @@ def brief(pr: str, repo: str, scratch: str, again: str | None = None) -> None:
     text = SKILL.read_text().split("\n```\n")[1]
     text = text.replace("<N>", pr).replace("<repo path>", f"{repo} (run gh from there)")
     text = text.replace("<scratchpad>", scratch)
-    text += rounds_block(pr)
+    text += rounds_block(pr, body) if body is not None else ""
     (Path(scratch) / "ev").mkdir(parents=True, exist_ok=True)
     (Path(scratch) / "brief.txt").write_text(text + "\n")
     (Path(scratch) / "run.json").write_text(json.dumps({"pr": pr, "repo": repo}))
@@ -158,7 +175,19 @@ def verdicts(report: str) -> tuple[list[list[str]], dict[str, int], int, str]:
     return rows, count, bad, "closed" if closed else "open"
 
 
+def usage_counts(tokens: str, tools: str, seconds: str) -> tuple[int, int, int]:
+    """Pure: the completion notice's numbers, all positive; a log written before they arrived is refused."""
+    try:
+        n = (int(tokens), int(tools), int(seconds))
+    except ValueError:
+        sys.exit(f"числа расхода не целые: {tokens!r} {tools!r} {seconds!r}; возьми их из уведомления о завершении")
+    if min(n) <= 0:
+        sys.exit("ноль в числах расхода: запись делается после уведомления о завершении проверяющего, с его числами")
+    return n
+
+
 def log(scratch: str, session: str, model: str, tokens: str, tools: str, seconds: str) -> None:
+    usage_counts(tokens, tools, seconds)
     sp = Path(scratch)
     run = json.loads((sp / "run.json").read_text())
     pr = run["pr"]
