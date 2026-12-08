@@ -928,7 +928,7 @@ class Tick:
     accept: TickClean | TickBypass | None
     bypasses: tuple[PastBypass, ...] = ()   # the last week's bypasses, carried from tick to tick, oldest first
     clean_at: datetime | None = None        # the last clean acceptance, carried from tick to tick; a bypass is not one
-    limit: TickLimit | None = None          # opened within 3 points of the owner's cap
+    limit: TickLimit | None = None          # opened with the weekly limit at the owner's cap
 
 
 @dataclass(frozen=True)
@@ -1318,8 +1318,6 @@ def _accepted(v: object, w: str) -> Accepted:
         if uc.at >= uc.review_at:
             raise ParseError(f"{w}.user_check: проверка глазами пользователя после ревью или слияния")
     feature = _opt_str(a, "feature", w)
-    if feature in GATED and uc is None:
-        raise ParseError(f"{w}: задача на {feature} принята без проверки глазами пользователя")
     return Accepted(_time(a["at"], f"{w}.at"), _answers(a["answers"], f"{w}.answers"), _opt_str(a, "stale", w),
                     feature, uc)
 

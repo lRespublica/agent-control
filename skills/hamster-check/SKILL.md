@@ -1,6 +1,6 @@
 ---
 name: hamster-check
-description: Required when the dispatcher accepts a report on a feature listed under `gated` in the control settings; optional for any other report about what a person sees or clicks — a subagent playing a non-technical user who only wants the program to work and not get in the way reads the feature step by step and gives a verdict. "/hamster-check", "пользователь-хомячок", "покажи хомячку", "проверь глазами пользователя".
+description: Optional, not required at any acceptance — a subagent playing a non-technical user who only wants the program to work and not get in the way reads the feature step by step and gives a verdict. "/hamster-check", "пользователь-хомячок", "покажи хомячку", "проверь глазами пользователя".
 ---
 
 # Hamster check: would an ordinary person put up with this
@@ -14,9 +14,7 @@ never the reason for it.
 **What it is not:** proof that the feature is comfortable. The proof is the recording and the path
 stated as facts; the skill is one cheap reader on top of them. If this skill fails or misleads, tell the dispatcher session.
 
-1. **Required** only when accepting a report on a feature listed under `gated` in the control settings
-   (`python3 <control>/ctl.py setting gated`). For anything else a person sees, clicks or waits for: the
-   dispatcher's choice. Not for code-only work.
+1. **Never required**: no acceptance asks for it. Run only when the dispatcher asks. Not for code-only work.
 2. **Write the path** to a file in your scratchpad, numbered steps, as plain facts in the order a
    person meets them. When a screen recording with its event tape exists (frame by time),
    write the path from the recording, not from the report's retelling; otherwise from the report and

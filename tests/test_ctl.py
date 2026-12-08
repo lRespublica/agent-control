@@ -957,8 +957,8 @@ def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> No
     ok(tmp_path, "checked")
 
 
-def test_a_task_on_a_gated_feature_is_accepted_only_after_the_user_check_before_merge(tmp_path: Path) -> None:
-    """The plain-user verdict (word and time) is required, and it must come before the review or merge record."""
+def test_a_task_on_a_gated_feature_is_accepted_with_no_user_check(tmp_path: Path) -> None:
+    """The owner dropped the plain-user check: no acceptance asks for its verdict, and the flags are gone."""
     questions_ready(tmp_path)
     ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
@@ -966,60 +966,10 @@ def test_a_task_on_a_gated_feature_is_accepted_only_after_the_user_check_before_
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
     ans = ("--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
     refused(tmp_path, "task-accept", "T-1", *ans)                                     # feature or none must be said
-    assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans)
-    hand = ("--review-at", ago(10), "--no-pr", "правка на стенде, работы нет")
-    assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
-                                              "--user-check", "ok", *hand)
-    assert "--no-pr" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok",
-                                "--user-check-at", ago(20), "--review-at", ago(10))      # by hand only for work without a PR
-    assert "после слияния" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
-                                       "--user-check", "ok", "--user-check-at", ago(5), *hand)
-    refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "fine",
-            "--user-check-at", ago(20), *hand)
-    ok(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok", "--user-check-at", ago(20), *hand)
+    refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok")
+    ok(tmp_path, "task-accept", "T-1", "--feature", "search", *ans)
     acc = state(tmp_path)["timing"]["tasks"][0]["accepted"]
-    assert acc["feature"] == "search" and acc["user_check"]["verdict"] == "ok"
-    assert acc["user_check"]["review_from"] == "по слову: правка на стенде, работы нет"
-
-
-def fake_gh_pr(tmp: Path, merged: str | None, reviews: list[str], records: dict[str, str]) -> None:
-    """A code host answering `pr view` (merge time, reviews, files) and `api …/commits?path=` (each record's commits)."""
-    pr = {"mergedAt": merged, "headRefOid": "abc", "reviews": [{"submittedAt": r} for r in reviews],
-          "files": [{"path": p} for p in records] + [{"path": "app/x.py"}]}
-    commits = {p: [{"commit": {"committer": {"date": d}}}] for p, d in records.items()}
-    (tmp / "gh.json").write_text(json.dumps({"pr": pr, "commits": commits}))
-    (tmp / "gh").write_text(f"""#!{sys.executable}
-import json, sys, urllib.parse
-d = json.load(open({str(tmp / "gh.json")!r}))
-a = sys.argv[1:]
-if a[:2] == ["pr", "view"]:
-    print(json.dumps(d["pr"]) if a[2] == "7" else ""); sys.exit(0 if a[2] == "7" else 1)
-q = urllib.parse.parse_qs(a[1].split("?", 1)[1])
-print(json.dumps(d["commits"].get(q["path"][0], [])))
-""")
-    (tmp / "gh").chmod(0o755)
-
-
-def test_the_review_time_comes_from_the_code_host_by_the_works_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The earliest of: a review on the host, the first commit of a review record in the work, the merge."""
-    monkeypatch.setenv("CONTROL_REPO", str(tmp_path))
-    questions_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x",
-       "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
-    ok(tmp_path, "task-start", "T-1", "--at", ago(75))
-    ok(tmp_path, "task-done", "T-1", "--at", ago(45))
-    ans = ("--feature", "search", "--answer", "Q-1", "x", "--na", "Q-4", "не применимо: видел сам", "--user-check", "ok")
-    from datetime import datetime, timedelta, timezone
-    z = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fake_gh_pr(tmp_path, None, [], {})
-    assert "ни ревью, ни слияния" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7")
-    assert "не ответил" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "8")
-    refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7", "--review-at", ago(1))
-    fake_gh_pr(tmp_path, z(5), [z(15)], {"docs/reviews/2026-12-08-review-x.md": z(25)})
-    assert "после слияния" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30 - 7), "--pr", "7")
-    ok(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7")
-    uc = state(tmp_path)["timing"]["tasks"][0]["accepted"]["user_check"]
-    assert uc["review_from"] == "работа 7: запись ревью docs/reviews/2026-12-08-review-x.md"
+    assert acc["feature"] == "search" and "user_check" not in acc
 
 
 def test_a_task_off_the_gated_features_needs_no_user_check(tmp_path: Path) -> None:
@@ -1081,33 +1031,19 @@ def test_an_owner_message_typed_mid_turn_is_asked_about_too(tmp_path: Path) -> N
 def hamster_ready(tmp: Path, feature: str = "search") -> None:
     questions_ready(tmp)                       # Q-1 report, Q-2 set, Q-3 covered, Q-4 accept
     ok(tmp, "question-add", "--stage", "accept", "--text", "Не будет ли это раздражать человека?")   # Q-5
-    ok(tmp, "question-set", "Q-5", "--hamster")
     ok(tmp, "question-set", "Q-4", "--no-na")
     ok(tmp, "report", "alpha", "--feature", feature, "--path", "/tmp/r.md")
     (tmp / "path.md").write_text("1. Окно открывается поверх\n")
     (tmp / "s1.png").write_bytes(b"png")
 
 
-def test_a_report_is_not_accepted_without_a_fresh_ok_from_the_plain_user_check(tmp_path: Path) -> None:
+def test_a_report_on_a_gated_feature_is_accepted_without_the_plain_user_check(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
-    assert "отвечает только проверка" in refused(tmp_path, "report-read", "P-1", "--returned", "ок",
-                                                 "--answer", "Q-1", "x", "--answer", "Q-4", "видел", "--answer", "Q-5", "нет")
-    ok(tmp_path, "report-read", "P-1", "--returned", "ок", "--answer", "Q-1", "заказ", "--answer", "Q-4", "видел")
-    real = ("--answer", "Q-1", "один настоящий заказ")
+    ok(tmp_path, "report-read", "P-1", "--returned", "ок", "--answer", "Q-1", "заказ", "--answer", "Q-4", "видел",
+       "--answer", "Q-5", "нет")
     ok(tmp_path, "report-evidence", "P-1", "--recording", str(tmp_path / "s1.png"), "--path", str(tmp_path / "path.md"))
-    assert "проверки глазами пользователя нет" in refused(tmp_path, "report-accept", "P-1", *real)
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "not_ok", "--main", "Окно вылезло, пока я печатал",
-       "--path", str(tmp_path / "path.md"), "--shot", str(tmp_path / "s1.png"), "--detail", "ВЕСЬ-ОТВЕТ")
-    assert "не нормально" in refused(tmp_path, "report-accept", "P-1", *real)
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "Нормально, уведомление не мешает",
-       "--path", str(tmp_path / "path.md"))
-    ok(tmp_path, "report-fixed", "P-1", "--fixed", "текст кнопки")                  # a fix after the check: stale
-    assert "старше" in refused(tmp_path, "report-accept", "P-1", *real)
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "Нормально", "--path", str(tmp_path / "path.md"))
-    ok(tmp_path, "report-accept", "P-1", *real)
-    h = state(tmp_path)["reports"][0]["hamster"][-1]
-    assert Path(h["path"]).read_text().startswith("1. Окно") and str(tmp_path / "hamster") in h["path"]   # copied
-    assert "ВЕСЬ-ОТВЕТ" not in run(tmp_path, "chronicle").stdout and "ВЕСЬ-ОТВЕТ" in (tmp_path / "CHRONICLE.md").read_text()
+    ok(tmp_path, "report-accept", "P-1", "--answer", "Q-1", "один настоящий заказ")
+    assert "hamster" not in state(tmp_path)["reports"][0]
 
 
 def test_not_applicable_needs_a_reason_and_never_for_the_three_features(tmp_path: Path) -> None:
@@ -1188,10 +1124,6 @@ def test_other_reports_need_the_recording_not_the_plain_user_check(tmp_path: Pat
     refused(tmp_path, "report-evidence", "P-1", "--recording", str(tmp_path / "s1.png"))                # both or a reason
     refused(tmp_path, "report-evidence", "P-1", "--recording", "/nonexistent.webm", "--path", str(tmp_path / "path.md"))
     ok(tmp_path, "report-evidence", "P-1", "--recording", str(tmp_path / "s1.png"), "--path", str(tmp_path / "path.md"))
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "not_ok", "--main", "Мешает", "--path", str(tmp_path / "path.md"))
-    assert "не нормально" in refused(tmp_path, "report-accept", "P-1", *real)    # optional, but a «not ok» still stops it
-    st_ = state(tmp_path); del st_["reports"][0]["hamster"]
-    (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "report-accept", "P-1", *real)                                   # no check at all: accepted
 
 
@@ -1664,10 +1596,8 @@ def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> Non
     assert "сначала ctl.py checked" in export().stderr
     ok(tmp_path, "still-open", "A-1"); ok(tmp_path, "checked")
     r = export()
-    assert r.returncode == 2 and "советник по интерфейсу, проверка глазами пользователя" in r.stderr
+    assert r.returncode == 2 and "советник по интерфейсу" in r.stderr and "глазами пользователя" not in r.stderr
     ok(tmp_path, "page-accepted", "--by", "advisor", "--verdict", "принято")
-    r = export()
-    assert r.returncode == 2 and "советник" not in r.stderr and "глазами пользователя" in r.stderr
     st_ = state(tmp_path); st_["page_accepted"][0]["hash"] = "0" * 16                     # the look changed after his pass
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     assert "советник по интерфейсу" in export().stderr
@@ -1751,6 +1681,7 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
     assert "закрыт" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)     # a closed lot takes no more rounds
     assert "раньше" in refused(tmp_path, "round-draw", "--at", ago(50))   # dated before the round: that round would close it
     ok(tmp_path, "round-draw")
+    assert "не причина" in refused(tmp_path, "round-skip", "alpha", "--why", "бережём Лимит")
     ok(tmp_path, "round-skip", "alpha", "--why", "сжимает историю")
     ok(tmp_path, "checked")
     qs2 = state(tmp_path)["rounds"]["draws"][-1]["questions"]
@@ -2004,17 +1935,17 @@ def test_a_stale_dispatcher_record_is_flagged_when_a_newer_dispatcher_file_exist
     assert "‼ журнал диспетчера устарел" in out and "resumed.jsonl" in out
 
 
-def test_three_points_before_the_cap_the_tick_says_stop_and_waits_for_who_stopped(tmp_path: Path, monkeypatch) -> None:
-    """The cap comes from settings; at cap − 3 the tick's first line is the stop order and no take before the record."""
+def test_at_the_cap_and_not_before_the_tick_says_stop_and_waits_for_who_stopped(tmp_path: Path, monkeypatch) -> None:
+    """The cap comes from settings; one point below it nothing is ordered, at it the stop order and no take before the record."""
     timing_ready(tmp_path)
     monkeypatch.setenv("CONTROL_LIMIT_CAP", "30")
-    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 26% used'")
-    assert "до предела" not in run(tmp_path, "tick-open").stdout
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 29% used'")
+    assert "останови" not in run(tmp_path, "tick-open").stdout
+    refused(tmp_path, "limit-stopped")                                             # below the cap: nothing to record
     ok(tmp_path, "tick-accept")
-    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 27% used'")
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 30% used'")
     first = run(tmp_path, "tick-open").stdout.splitlines()[0]
-    assert first == ("до предела 3 пункта: останови всё, кроме первой по важности работы и уже отрецензированных; "
-                     "владельцу один вопрос с уведомлением")
+    assert first == "недельный лимит дошёл до предела владельца: останови все сессии; владельцу один вопрос с уведомлением"
     assert "какие сессии остановлены" in refused(tmp_path, "tick-accept")
     assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", "--why", "в обход")    # not bypassable
     refused(tmp_path, "limit-stopped")
@@ -2023,7 +1954,7 @@ def test_three_points_before_the_cap_the_tick_says_stop_and_waits_for_who_stoppe
     ok(tmp_path, "tick-accept")
     monkeypatch.delenv("CONTROL_LIMIT_CAP")
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")
-    assert "до предела" not in run(tmp_path, "tick-open").stdout                   # no cap in settings: no order
+    assert "останови" not in run(tmp_path, "tick-open").stdout                     # no cap in settings: no order
     assert run(tmp_path, "setting", "limit_cap").stdout == ""
 
 

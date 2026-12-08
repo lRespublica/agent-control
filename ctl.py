@@ -639,12 +639,12 @@ def c_page_accepted(st: Raw, a: argparse.Namespace) -> None:
 
 
 def page_unaccepted(st: Raw) -> str | None:
-    """Who has not accepted the page as it looks now; None when both the advisor and the plain-user check did."""
+    """Who has not accepted the page as it looks now; None when the interface advisor did."""
     h = page_hash()
     seen = {p.by for p in parse_state(st).page_accepted if p.hash == h}
-    left = [w for k, w in (("advisor", "советник по интерфейсу"), ("user", "проверка глазами пользователя")) if k not in seen]
+    left = [w for k, w in (("advisor", "советник по интерфейсу"),) if k not in seen]
     return (f"вид страницы изменился после приёмки, не принимали: {', '.join(left)} — после прохода: "
-            "ctl.py page-accepted --by advisor|user --verdict …") if left else None
+            "ctl.py page-accepted --by advisor --verdict …") if left else None
 
 
 def c_watcher(st: Raw, a: argparse.Namespace) -> None:
@@ -847,24 +847,22 @@ def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
     return other_holes(st), out, owner
 
 
-LIMIT_MARGIN = 3   # points before the owner's cap where everything but the first work stops
-LIMIT_ORDER = (f"до предела {LIMIT_MARGIN} пункта: останови всё, кроме первой по важности работы и уже отрецензированных; "
-               "владельцу один вопрос с уведомлением")
+LIMIT_ORDER = "недельный лимит дошёл до предела владельца: останови все сессии; владельцу один вопрос с уведомлением"
 
 
-def near_cap() -> dict[str, int] | None:
-    """The weekly percent and the cap when within LIMIT_MARGIN of the cap in settings; None without a cap or a reading."""
+def at_cap() -> dict[str, int] | None:
+    """The weekly percent and the cap once the percent reached the cap in settings; None without a cap or a reading."""
     cap = SETTINGS.limit_cap
     if cap is None:
         return None
     week = [c["pct"] for c in usage.read_counter() if "all models" in str(c["window"])]
     pct = week[0] if week else None
-    return {"pct": pct, "cap": cap} if isinstance(pct, int) and pct >= cap - LIMIT_MARGIN else None
+    return {"pct": pct, "cap": cap} if isinstance(pct, int) and pct >= cap else None
 
 
 def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
-    """The hourly notice starts: its first line is the stop order near the cap, then whether the last one was taken."""
-    near = near_cap()
+    """The hourly notice starts: its first line is the stop order at the cap, then whether the last one was taken."""
+    near = at_cap()
     if near is not None:
         print(LIMIT_ORDER)
     t = parse_state(st).tick
@@ -1064,11 +1062,7 @@ def c_report(st: Raw, a: argparse.Namespace) -> None:
 
 def c_report_read(st: Raw, a: argparse.Namespace) -> None:
     given = answers_from(a)
-    by_ham = hamster_ids(st) if report(st, a.id)["feature"] in GATED else frozenset()  # others answer in words
-    if any(g["q"] in by_ham for g in given):
-        raise Refused(f"у отчёта на {', '.join(sorted(by_ham))} отвечает только проверка глазами пользователя: "
-                      f"ctl.py report-hamster {a.id} …")
-    need(st, "accept", given, f"круг чтения {a.id}", skip=by_ham)
+    need(st, "accept", given, f"круг чтения {a.id}")
     lst(report(st, a.id), "rounds").append({"read": when(a.at), "returned": a.returned, "answers": given})
 
 
@@ -1103,20 +1097,6 @@ def c_report_accept(st: Raw, a: argparse.Namespace) -> None:
     if "evidence" not in x:
         raise Refused(f"{a.id}: нет записи экрана и пути человека — ctl.py report-evidence {a.id} --recording … --path … "
                       "(или --none «почему записи нет»)")
-    gated = x["feature"] in GATED
-    hams = lst(x, "hamster") if "hamster" in x else []
-    if gated and not hams:  # the three features under the owner's rule; for the rest the check is optional
-        raise Refused(f"{a.id}: проверки глазами пользователя нет — навык hamster-check, затем ctl.py report-hamster {a.id} …")
-    if hams:
-        ham = hams[-1]
-        if ham["verdict"] == "not_ok":
-            raise Refused(f"{a.id}: проверка глазами пользователя — «не нормально»: {ham.get('main')}. Сессия меняет "
-                          "поведение, проверка прогоняется заново")
-        changed = max(datetime.fromisoformat(cast(str, t)) for t in (r["read"], r.get("fixed_at") or r["read"]))
-        if gated and datetime.fromisoformat(cast(str, ham["at"])) < changed:
-            raise Refused(f"{a.id}: проверка глазами пользователя старше последнего круга или правок — прогнать заново")
-    if gated and any(g["q"] in hamster_ids(st) for g in answers_from(a)):
-        raise Refused(f"у отчёта на {', '.join(sorted(hamster_ids(st)))} отвечает только проверка глазами пользователя")
     no_na(st, answers_from(a))
     answers = cast(list[Raw], r.setdefault("answers", []))
     answers[:] = [x for x in answers if x["q"] not in {g["q"] for g in answers_from(a)}] + answers_from(a)
@@ -1205,14 +1185,10 @@ def no_na(st: Raw, given: list[Raw]) -> None:
         raise Refused("на эти вопросы «не применимо» не принимается: " + "; ".join(f"{i} «{barred[i]}»" for i in bad))
 
 
-def hamster_ids(st: Raw) -> frozenset[str]:
-    return frozenset(q.id for q in parse_state(st).questions if q.by_hamster and q.retired is None)
-
-
 def c_question_set(st: Raw, a: argparse.Namespace) -> None:
     x = find(questions_raw(st), "id", a.id, "вопрос")
-    if not (a.no_na or a.hamster or a.during or a.decide or a.decide_no_na or a.rounds_only or a.at_task):
-        raise Refused("нужно --no-na, --hamster, --during, --decide, --decide-no-na, --rounds-only или --at-task")
+    if not (a.no_na or a.during or a.decide or a.decide_no_na or a.rounds_only or a.at_task):
+        raise Refused("нужно --no-na, --during, --decide, --decide-no-na, --rounds-only или --at-task")
     if a.rounds_only and a.at_task:
         raise Refused("--rounds-only и --at-task вместе не бывают")
     if (a.rounds_only or a.at_task) and x["stage"] != "set":
@@ -1229,8 +1205,6 @@ def c_question_set(st: Raw, a: argparse.Namespace) -> None:
         x["during"] = True
     if a.no_na:
         x["no_na"] = True
-    if a.hamster:
-        x["by_hamster"] = True
 
 
 def c_checkin(st: Raw, a: argparse.Namespace) -> None:
@@ -1346,44 +1320,6 @@ def c_task_unaccepted(st: Raw, a: argparse.Namespace) -> None:
     print(sid)
 
 
-def earliest_review(merged: str | None, reviews: Sequence[str], records: Mapping[str, str]) -> tuple[datetime, str] | None:
-    """The first of: a review on the code host, a review record's first commit in the work, the merge."""
-    def t(s: str) -> datetime:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
-    found = [(t(r), "ревью на GitHub") for r in reviews] + [(t(d), f"запись ревью {p}") for p, d in records.items()]
-    found += [(t(merged), "слияние")] if merged else []
-    return min(found, key=lambda x: x[0]) if found else None
-
-
-def gh_json(*args: str) -> object | None:
-    try:
-        r = subprocess.run([GH, *args], cwd=REPO, capture_output=True, text=True, timeout=60)
-        return cast(object, json.loads(r.stdout)) if r.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None
-
-
-def review_time(pr: int) -> tuple[datetime, str] | str:
-    """The work's review or merge time from the code host; a refusal's text when it cannot be read or is not there."""
-    got = gh_json("pr", "view", str(pr), "--json", "mergedAt,reviews,files,headRefOid")
-    if not isinstance(got, dict):
-        return f"GitHub не ответил о работе {pr}"
-    d = cast(dict[str, object], got)
-    reviews = [str(r["submittedAt"]) for r in cast(list[dict[str, object]], d.get("reviews") or []) if r.get("submittedAt")]
-    paths = [str(f["path"]) for f in cast(list[dict[str, object]], d.get("files") or [])
-             if str(f.get("path", "")).startswith("docs/reviews/")]
-    records: dict[str, str] = {}
-    for p in paths:
-        cs = gh_json("api", f"repos/{{owner}}/{{repo}}/commits?path={p}&sha={d.get('headRefOid')}")
-        dates = [str(cast(dict[str, dict[str, object]], c["commit"])["committer"]["date"])
-                 for c in cast(list[dict[str, object]], cs or [])]
-        if dates:
-            records[p] = min(dates)
-    merged = d.get("mergedAt")
-    found = earliest_review(merged if isinstance(merged, str) else None, reviews, records)
-    return found or f"у работы {pr} ни ревью, ни слияния, ни записи ревью в docs/reviews — принимать рано"
-
-
 def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
     x = task_raw(st, a.id)
     if "ended" not in x or "cut" in x:
@@ -1402,28 +1338,6 @@ def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
     given = answers_from(a)
     need(st, "accept", given, f"приёмка {a.id}")
     item: Raw = {"at": when(a.at), "answers": given}
-    check = (a.user_check, a.user_check_at, a.review_at, a.pr, a.no_pr)
-    if a.feature in GATED:
-        if a.user_check is None or a.user_check_at is None or (a.pr is None) == (a.review_at is None):
-            raise Refused(f"задача на {a.feature}: нужна проверка глазами пользователя — --user-check ВЕРДИКТ "
-                          "--user-check-at ВРЕМЯ, и --pr N (время ревью или слияния берётся с GitHub) "
-                          "или, для работы без PR, --review-at ВРЕМЯ --no-pr «почему»")
-        if a.pr is not None:
-            got = review_time(a.pr)
-            if isinstance(got, str):
-                raise Refused(got)
-            review, source = got[0].astimezone().isoformat(timespec="seconds"), f"работа {a.pr}: {got[1]}"
-        elif not (a.no_pr or "").strip():
-            raise Refused("время ревью руками — только для работы без PR: --no-pr «почему»; иначе --pr N")
-        else:
-            review, source = when(a.review_at), f"по слову: {a.no_pr.strip()}"
-        at = when(a.user_check_at)
-        if datetime.fromisoformat(at) >= datetime.fromisoformat(review):
-            raise Refused(f"проверка глазами пользователя в {at} — после слияния (ревью или слияние в {review}, "
-                          f"{source}): её делают до ревью")
-        item["user_check"] = {"verdict": a.user_check, "at": at, "review_at": review, "review_from": source}
-    elif check != (None,) * 5:
-        raise Refused(f"проверка глазами пользователя нужна только задачам на {', '.join(sorted(GATED))}")
     if a.feature is not None:
         item["feature"] = a.feature
     x["accepted"] = item
@@ -1489,6 +1403,8 @@ def c_round_skip(st: Raw, a: argparse.Namespace) -> None:
     d = open_draw(st)
     if a.session not in cast(list[str], d["sessions"]):
         raise Refused(f"{a.session} в жребии нет")
+    if "лимит" in a.reason.lower():
+        raise Refused("лимит — не причина пропустить круг: до предела работа идёт как обычно, на пределе останавливается вся")
     cast(list[Raw], d["skips"]).append({"session": a.session, "why": a.reason})
 
 
@@ -2657,7 +2573,6 @@ def parser() -> argparse.ArgumentParser:
     s = cmd("question-set", "условия вопроса: «не применимо» не принимается; у отчёта отвечает проверка пользователем")
     s.add_argument("id")
     s.add_argument("--no-na", action="store_true")
-    s.add_argument("--hamster", action="store_true")
     s.add_argument("--during", action="store_true", help="задаётся и по ходу длинной задачи (ctl.py checkin)")
     s.add_argument("--decide", action="store_true", help="диспетчер отвечает на него при каждом своём решении")
     s.add_argument("--decide-no-na", action="store_true", help="то же, и «не применимо» не принимается")
@@ -2791,14 +2706,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--stale", action="store_true", help="сессии уже нет и принимать нечего: закрыть с причиной --why")
     s.add_argument("--why", dest="stale_why")
     g = s.add_mutually_exclusive_group()
-    g.add_argument("--feature", choices=tuple(FEATURES), help="функция задачи; на " + ", ".join(sorted(GATED))
-                   + " — только с проверкой глазами пользователя")
+    g.add_argument("--feature", choices=tuple(FEATURES), help="функция задачи")
     g.add_argument("--no-feature", action="store_true", help="задача не к функции продукта")
-    s.add_argument("--user-check", choices=("ok", "not_ok", "not_applicable"), help="вердикт проверки глазами пользователя")
-    s.add_argument("--user-check-at", help="когда вердикт получен, ЧЧ:ММ или ISO")
-    s.add_argument("--pr", type=int, help="номер работы: время ревью или слияния берётся с GitHub")
-    s.add_argument("--review-at", help="только для работы без PR: время ревью или слияния, ЧЧ:ММ или ISO (с --no-pr)")
-    s.add_argument("--no-pr", help="почему у работы нет PR")
     s = cmd("report", "отчёт сессии по функции для владельца; печатает P-N")
     s.add_argument("session")
     s.add_argument("--feature", required=True, choices=tuple(FEATURES), help="; ".join(f"{k} — {v}" for k, v in FEATURES.items()))
