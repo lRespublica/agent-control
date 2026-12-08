@@ -1899,6 +1899,29 @@ def test_a_stale_dispatcher_record_is_flagged_when_a_newer_dispatcher_file_exist
     assert "‼ журнал диспетчера устарел" in out and "resumed.jsonl" in out
 
 
+def test_three_points_before_the_cap_the_tick_says_stop_and_waits_for_who_stopped(tmp_path: Path, monkeypatch) -> None:
+    """The cap comes from settings; at cap − 3 the tick's first line is the stop order and no take before the record."""
+    timing_ready(tmp_path)
+    monkeypatch.setenv("CONTROL_LIMIT_CAP", "30")
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 26% used'")
+    assert "до предела" not in run(tmp_path, "tick-open").stdout
+    ok(tmp_path, "tick-accept")
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 27% used'")
+    first = run(tmp_path, "tick-open").stdout.splitlines()[0]
+    assert first == ("до предела 3 пункта: останови всё, кроме первой по важности работы и уже отрецензированных; "
+                     "владельцу один вопрос с уведомлением")
+    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept")
+    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", "--why", "в обход")    # not bypassable
+    refused(tmp_path, "limit-stopped")
+    ok(tmp_path, "limit-stopped", "--session", "alpha", "--session", "beta")
+    assert state(tmp_path)["tick"]["limit"]["stopped"] == ["alpha", "beta"]
+    ok(tmp_path, "tick-accept")
+    monkeypatch.delenv("CONTROL_LIMIT_CAP")
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")
+    assert "до предела" not in run(tmp_path, "tick-open").stdout                   # no cap in settings: no order
+    assert run(tmp_path, "setting", "limit_cap").stdout == ""
+
+
 def test_a_tick_is_accepted_only_when_nothing_is_left_unentered(tmp_path: Path) -> None:
     """The hourly notice counts as taken only with zero left; a bypass needs a reason and goes to slips."""
     timing_ready(tmp_path)

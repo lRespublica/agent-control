@@ -47,6 +47,7 @@ _TEXTS: dict[str, tuple[str, str]] = {
 }
 _OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL"}
 _LISTS = {"stand_vms", "gated"}
+_INTS: dict[str, str] = {"limit_cap": "CONTROL_LIMIT_CAP"}   # optional whole percents, 1..100
 _TABLES = {"features", "model_factors"}
 
 
@@ -75,13 +76,14 @@ class Settings:
     stand_vms: frozenset[str]     # the shared test machines: what «stand_free» waits for
     features: Mapping[str, str]   # product features reports are written on: key → name the owner reads; «other» always
     gated: frozenset[str]         # features whose work is marked merged only after the owner approved a report on it
+    limit_cap: int | None         # the owner's cap on the weekly limit, %: the limit watcher and the tick's stop order read it
     model_factors: Mapping[str, float]   # model name part → how much faster than the baseline it spends the common limit
 
 
 def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
     """The file's table plus the environment, into Settings; anything unknown or mistyped is refused."""
-    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - set(_OPTIONAL_TEXTS) - _LISTS - _TABLES:
-        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_OPTIONAL_TEXTS, *_LISTS, *_TABLES})}")
+    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - set(_OPTIONAL_TEXTS) - _LISTS - _TABLES - set(_INTS):
+        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_OPTIONAL_TEXTS, *_LISTS, *_TABLES, *_INTS})}")
 
     def text(k: str, var: str) -> str | None:
         v = env.get(var, raw.get(k))
@@ -110,6 +112,14 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
     if not isinstance(mf, dict) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in mf.values()):
         raise SettingsError(f"{FILE}: model_factors — таблица модель = число больше нуля, получено {mf!r}")
 
+    def percent(k: str) -> int | None:
+        v = env.get(_INTS[k], raw.get(k))
+        if isinstance(v, str) and v.isdigit():
+            v = int(v)
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 100):
+            raise SettingsError(f"{FILE}: {k} — целое от 1 до 100, получено {v!r}")
+        return v
+
     def path(k: str) -> Path:
         p = paths[k]
         assert p is not None, k   # every key with a default file name has a path
@@ -126,7 +136,8 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
                     dispatcher_name=word("dispatcher_name"), session_prefix=word("session_prefix"), gh=word("gh"),
                     pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"),
                     publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
-                    gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}))
+                    gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}),
+                    limit_cap=percent("limit_cap"))
 
 
 def load() -> Settings:

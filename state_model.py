@@ -924,6 +924,14 @@ class Tick:
     accept: TickClean | TickBypass | None
     bypasses: tuple[PastBypass, ...] = ()   # the last week's bypasses, carried from tick to tick, oldest first
     clean_at: datetime | None = None        # the last clean acceptance, carried from tick to tick; a bypass is not one
+    limit: TickLimit | None = None          # opened within 3 points of the owner's cap
+
+
+@dataclass(frozen=True)
+class TickLimit:
+    pct: int
+    cap: int
+    stopped: tuple[str, ...] | None         # the sessions stopped by the order; None: not recorded yet
 
 
 @dataclass(frozen=True)
@@ -940,7 +948,7 @@ TICK_KINDS: tuple[TickKind, ...] = ("clean", "bypass")
 
 
 def _tick(x: object) -> Tick:
-    d = _obj(x, "tick", {"at"}, {"accept", "bypasses", "clean_at"})
+    d = _obj(x, "tick", {"at"}, {"accept", "bypasses", "clean_at", "limit"})
     acc: TickClean | TickBypass | None = None
     if "accept" in d:
         a = _obj(d["accept"], "tick.accept", {"kind", "at"}, {"why", "slip"})
@@ -962,7 +970,17 @@ def _tick(x: object) -> Tick:
         past.append(PastBypass(_time(bd["at"], f"{w}.at"), _str(bd["why"], f"{w}.why"), _id(bd["slip"], f"{w}.slip", SLIP_ID),
                                n, tuple(_str(x, f"{w}.left") for x in _list(bd.get("left", []), f"{w}.left"))))
     clean = _time(d["clean_at"], "tick.clean_at") if "clean_at" in d else acc.at if isinstance(acc, TickClean) else None
-    return Tick(_time(d["at"], "tick.at"), acc, tuple(past), clean)
+    lim = None
+    if "limit" in d:
+        ld = _obj(d["limit"], "tick.limit", {"pct", "cap"}, {"stopped"})
+        stopped = tuple(_str(x, "tick.limit.stopped") for x in _list(ld["stopped"], "tick.limit.stopped")) \
+            if "stopped" in ld else None
+        if stopped == ():
+            raise ParseError("tick.limit.stopped: хотя бы одна сессия")
+        lim = TickLimit(_int(ld["pct"], "tick.limit.pct"), _int(ld["cap"], "tick.limit.cap", 1), stopped)
+    if acc is not None and lim is not None and lim.stopped is None:
+        raise ParseError("tick: принят, а остановленные по пределу сессии не записаны")
+    return Tick(_time(d["at"], "tick.at"), acc, tuple(past), clean, lim)
 
 
 @dataclass(frozen=True)

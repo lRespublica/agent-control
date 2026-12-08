@@ -835,8 +835,26 @@ def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
     return other_holes(st), out, owner
 
 
+LIMIT_MARGIN = 3   # points before the owner's cap where everything but the first work stops
+LIMIT_ORDER = (f"до предела {LIMIT_MARGIN} пункта: останови всё, кроме первой по важности работы и уже отрецензированных; "
+               "владельцу один вопрос с уведомлением")
+
+
+def near_cap() -> dict[str, int] | None:
+    """The weekly percent and the cap when within LIMIT_MARGIN of the cap in settings; None without a cap or a reading."""
+    cap = SETTINGS.limit_cap
+    if cap is None:
+        return None
+    week = [c["pct"] for c in usage.read_counter() if "all models" in str(c["window"])]
+    pct = week[0] if week else None
+    return {"pct": pct, "cap": cap} if isinstance(pct, int) and pct >= cap - LIMIT_MARGIN else None
+
+
 def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
-    """The hourly notice starts: its first line says if the previous one was never taken."""
+    """The hourly notice starts: its first line is the stop order near the cap, then whether the last one was taken."""
+    near = near_cap()
+    if near is not None:
+        print(LIMIT_ORDER)
     t = parse_state(st).tick
     if t is not None and t.accept is None:
         print(f"‼ прошлый тик ({t.at.astimezone():%H:%M}) не принят: ctl.py tick-status, затем ctl.py tick-accept")
@@ -844,13 +862,23 @@ def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
     kept = [b for b in cast(list[Raw], cast(Raw, st.get("tick", {})).get("bypasses", []))
             if datetime.fromisoformat(cast(str, b["at"])) >= week]
     clean = {"clean_at": (t.clean_at or t.at).isoformat()} if t is not None else {}   # none clean yet: since the first
-    st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {}), **clean}
+    st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {}), **clean, **({"limit": near} if near else {})}
+
+
+def c_limit_stopped(st: Raw, a: argparse.Namespace) -> None:
+    t = parse_state(st).tick
+    if t is None or t.limit is None or t.accept is not None:
+        raise Refused("открытого тика с приказом о пределе нет")
+    cast(Raw, cast(Raw, st["tick"])["limit"])["stopped"] = list(a.session)
 
 
 def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     t = parse_state(st).tick
     if t is None or t.accept is not None:
         raise Refused("нечего принимать: тик не открыт или уже принят")
+    if t.limit is not None and t.limit.stopped is None:
+        raise Refused(f"недельный лимит {t.limit.pct} % при пределе {t.limit.cap} %: тик не принимается, пока не записано, "
+                      "какие сессии остановлены — ctl.py limit-stopped --session ИМЯ …")
     left = [x for part in tick_left(st) for x in part]
     if not left:
         at = now_iso()
@@ -2294,7 +2322,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
-    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
 }
 
 
@@ -2587,6 +2615,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("ids", nargs="+")
     s.add_argument("--why")
     cmd("tick-open", "часовое уведомление началось; первой строкой — если прошлое не принято")
+    s = cmd("limit-stopped", "какие сессии остановлены по приказу о пределе лимита в этом тике")
+    s.add_argument("--session", action="append", required=True, help="остановленная сессия; повторяется")
     cmd("tick-status", "три числа тика: прочего не внесено, исходящих несверено, сообщений владельца без отметки")
     s = cmd("tick-accept", "принять тик: только при трёх нулях; --why — в обход, причина уходит в реестр промахов")
     s.add_argument("--why")
