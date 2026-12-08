@@ -885,6 +885,9 @@ class Replay:
     """The stop replayed without the stand: the pass folder it read and the line where it stopped."""
     dir: str
     line: str
+    reached: str | None = None     # how far the run on saved pages got after the fix; None on windows from before the rule
+    goal: str | None = None        # what the stand pass is for
+    stand_only: str | None = None  # why the rest needs the stand: required when reached falls short of goal
 
 
 @dataclass(frozen=True)
@@ -1592,8 +1595,15 @@ def _stand_window(v: object, w: str) -> StandWindow:
     if ("replay" in d) == ("no_replay" in d):
         raise ParseError(f"{w}: нужен ровно один из replay и no_replay")
     if "replay" in d:
-        r = _obj(d["replay"], f"{w}.replay", {"dir", "line"})
-        proof: Replay | NoReplay = Replay(_str(r["dir"], f"{w}.replay.dir"), _str(r["line"], f"{w}.replay.line"))
+        r = _obj(d["replay"], f"{w}.replay", {"dir", "line"}, {"reached", "goal", "stand_only"})
+        rw = f"{w}.replay"
+        proof: Replay | NoReplay = Replay(_str(r["dir"], f"{rw}.dir"), _str(r["line"], f"{rw}.line"), _opt_str(r, "reached", rw),
+                                          _opt_str(r, "goal", rw), _opt_str(r, "stand_only", rw))
+        if ("reached" in r) != ("goal" in r):
+            raise ParseError(f"{rw}: reached и goal — только вместе")
+        if proof.reached is not None and proof.goal is not None and proof.reached.casefold() != proof.goal.casefold() \
+                and proof.stand_only is None:
+            raise ParseError(f"{rw}: до цели не дошли, а почему дальше только стенд — не сказано")
     else:
         proof = NoReplay(_str(d["no_replay"], f"{w}.no_replay"))
     return StandWindow(_time(d["at"], f"{w}.at"), _str(d["session"], f"{w}.session"), _str(d["work"], f"{w}.work"),

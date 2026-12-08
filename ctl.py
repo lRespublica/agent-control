@@ -1653,7 +1653,18 @@ def c_stand_window(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"нет папки прохода {replay_dir}")
         if not line:
             raise Refused("--stop-line: строка, на которой повтор остановился")
-        item["replay"] = {"dir": replay_dir, "line": line}
+        reached, goal = cast(str, a.reached or "").strip(), cast(str, a.goal or "").strip()
+        if not reached or not goal:
+            raise Refused("--reached «до какого состояния дошёл прогон на сохранённых страницах после правки» и "
+                          "--goal «цель прохода на стенде»: стенд — только для пути, который без него не пройти")
+        rp: Raw = {"dir": replay_dir, "line": line, "reached": reached, "goal": goal}
+        if reached.casefold() != goal.casefold():
+            only = cast(str, a.stand_only or "").strip()
+            if not only:
+                raise Refused(f"прогон дошёл до «{reached}», а цель — «{goal}»: --stand-only «почему дальше без стенда нельзя»")
+            rp["stand_only"] = only
+            print(f"‼ ДАЛЬШЕ ТОЛЬКО НА СТЕНДЕ: {only}\n‼ без стенда дошли до «{reached}», цель — «{goal}»")
+        item["replay"] = rp
     if datetime.fromisoformat(cast(str, item["until"])) <= datetime.now().astimezone():
         raise Refused("срок окна уже прошёл")
     cast(list[Raw], st.setdefault("stand_windows", [])).append(item)
@@ -2433,6 +2444,9 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--replay-dir", help="папка прохода, на которой остановку повторили без стенда (с --stop-line)")
     g.add_argument("--no-replay", help="почему повтором нельзя")
     s.add_argument("--stop-line", help="строка, на которой повтор остановился")
+    s.add_argument("--reached", help="до какого состояния дошёл прогон на сохранённых страницах после правки")
+    s.add_argument("--goal", help="цель прохода на стенде")
+    s.add_argument("--stand-only", help="когда не дошли до цели: почему дальше без стенда нельзя")
     s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
     s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
     s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")

@@ -1834,10 +1834,20 @@ def test_a_stand_window_needs_a_replay_of_the_stop_without_the_stand(tmp_path: P
     assert "строк" in refused(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", " ")
     assert "повтором нельзя" in refused(tmp_path, *base, "--no-replay", "  ")
     refused(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", "x", "--no-replay", "y")
-    ok(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", "stopped: no_admissible_intent")
+    rp = ("--replay-dir", str(tmp_path), "--stop-line", "stopped: no_admissible_intent")
+    assert "--reached" in refused(tmp_path, *base, *rp)                            # how far the saved pages got, and the goal
+    assert "--reached" in refused(tmp_path, *base, *rp, "--goal", "отклик отправлен")
+    ok(tmp_path, *base, *rp, "--reached", "отклик отправлен", "--goal", "Отклик отправлен ")
     assert "стенд поднят" not in run(tmp_path, "untracked").stdout
     w = state(tmp_path)["stand_windows"][-1]
-    assert w["session"] == "alpha" and w["replay"] == {"dir": str(tmp_path), "line": "stopped: no_admissible_intent"}
+    assert w["session"] == "alpha" and w["replay"] == {"dir": str(tmp_path), "line": "stopped: no_admissible_intent",
+                                                       "reached": "отклик отправлен", "goal": "Отклик отправлен"}
+    short = (*rp, "--reached", "форма заполнена", "--goal", "отклик отправлен")
+    assert "--stand-only" in refused(tmp_path, *base, *short)                      # short of the goal: say why only the stand
+    assert "--stand-only" in refused(tmp_path, *base, *short, "--stand-only", " ")
+    out = run(tmp_path, *base, *short, "--stand-only", "кнопку отправки сохранённая страница не нажимает").stdout
+    assert "‼ ДАЛЬШЕ ТОЛЬКО НА СТЕНДЕ: кнопку отправки сохранённая страница не нажимает" in out.splitlines()[0]
+    assert state(tmp_path)["stand_windows"][-1]["replay"]["stand_only"] == "кнопку отправки сохранённая страница не нажимает"
     ok(tmp_path, "stand-window", "beta", "--work", "капча", "--until", ago(-30), "--no-replay", "страница живая, снимка нет")
     assert state(tmp_path)["stand_windows"][-1]["no_replay"] == "повтором нельзя: страница живая, снимка нет"
     s = state(tmp_path)
