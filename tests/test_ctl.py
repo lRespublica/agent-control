@@ -1478,6 +1478,17 @@ def test_every_owner_message_passes_the_slip_question_and_repeats_are_seen(tmp_p
     assert "Промах (диспетчер)" in run(tmp_path, "chronicle").stdout
 
 
+def test_handover_gives_the_limit_watcher_the_cap_from_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stored watcher line goes stale when the owner moves the cap; the threshold and its reason come from limit_cap."""
+    ok(tmp_path, "watcher", "add", "limit", "--cmd", "cd /x; sh limit-watch.sh 25", "--why", "стоп при 25 % (предел на 7 декабря)")
+    monkeypatch.setenv("CONTROL_LIMIT_CAP", "40")
+    out = run(tmp_path, "handover").stdout
+    assert "sh limit-watch.sh 40" in out and "при 40 % недельного лимита" in out
+    assert "25" not in out.split("Фоновые сторожа")[1].split("Кто чего ждёт")[0]
+    monkeypatch.delenv("CONTROL_LIMIT_CAP")
+    assert "sh limit-watch.sh 25" in run(tmp_path, "handover").stdout                 # no cap in settings: as stored
+
+
 def test_handover_names_what_to_read_the_watchers_and_who_waits(tmp_path: Path) -> None:
     ok(tmp_path, "session", "a", "--about", "x", "--where", "y")
     ok(tmp_path, "wait", "a", "--on", "dispatcher", "ждёт слова")

@@ -1,11 +1,14 @@
 """One page for a fresh dispatcher: what to read first, which watchers to raise, who waits for what. Pure."""
+import re
+
 from settings import S as SETTINGS
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import assert_never
 
-from state_model import (AskOpen, Finished, Cut, OnDispatcher, OnNetwork, OnOwner, OnPr, OnSession, OnStand, State, Target)
+from state_model import (AskOpen, Finished, Cut, OnDispatcher, OnNetwork, OnOwner, OnPr, OnSession, OnStand, State, Target,
+                         Watcher)
 
 CTL = f"python3 {Path(__file__).resolve().with_name('ctl.py')}"
 MEMORY = SETTINGS.memory_index or "не задан (memory_index в настройках)"
@@ -29,7 +32,19 @@ def target(t: Target) -> str:
             assert_never(t)
 
 
-def render(st: State, now: datetime, owner_left: Sequence[str] = (), later_due: Sequence[str] = ()) -> str:
+LIMIT_WATCH = re.compile(r"(limit-watch\.sh)(\s+\d+)?\s*$")
+
+
+def watcher_line(w: Watcher, cap: int | None) -> str:
+    """The limit watcher takes the owner's cap from settings; its stored threshold goes stale when he moves it."""
+    if cap is not None and LIMIT_WATCH.search(w.cmd):
+        return (f"- {w.name}: стоп всех сессий при {cap} % недельного лимита (предел владельца, limit_cap в настройках)"
+                f"\n    {LIMIT_WATCH.sub(rf'\g<1> {cap}', w.cmd)}")
+    return f"- {w.name}: {w.why}\n    {w.cmd}"
+
+
+def render(st: State, now: datetime, owner_left: Sequence[str] = (), later_due: Sequence[str] = (),
+           cap: int | None = SETTINGS.limit_cap) -> str:
     tasks = st.timing.tasks if st.timing else ()
     live = [t for t in tasks if not isinstance(t.phase, (Finished, Cut))]
     unaccepted = [t for t in tasks if isinstance(t.phase, Finished) and t.accepted is None]
@@ -56,7 +71,7 @@ def render(st: State, now: datetime, owner_left: Sequence[str] = (), later_due: 
     out += ["", f"Отложенное по слову владельца ({len(word)}) — инструмент его не проверит, перечитай:"]
     out += [f"- {d.id} {d.who}: {d.what} — ждёт: {d.text}" for d in word] or ["- нет"]
     out += ["", "Фоновые сторожа, поднять заново:"]
-    out += [f"- {w.name}: {w.why}\n    {w.cmd}" for w in st.watchers] or ["- в списке нет ни одного (ctl.py watcher add ИМЯ --cmd … --why …)"]
+    out += [watcher_line(w, cap) for w in st.watchers] or ["- в списке нет ни одного (ctl.py watcher add ИМЯ --cmd … --why …)"]
     out += ["", "Кто чего ждёт:"]
     waits = [f"- {s.name} ждёт {target(w.on)} с {w.since.astimezone():%d.%m %H:%M}"
              f" ({'стоит' if w.mode == 'blocked' else 'работает над другим'}): {w.why}" for s in st.sessions for w in s.waits]
