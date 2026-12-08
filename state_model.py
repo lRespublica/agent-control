@@ -452,9 +452,10 @@ class Answer:
 @dataclass(frozen=True)
 class UserCheck:
     """The plain-user check's verdict on a gated feature's task, taken before its review or merge record."""
-    verdict: str
+    verdict: Verdict
     at: datetime
     review_at: datetime
+    review_from: str | None = None   # where review_at came from: the work on the code host, or the dispatcher's word
 
 
 @dataclass(frozen=True)
@@ -1308,9 +1309,9 @@ def _accepted(v: object, w: str) -> Accepted:
     a = _obj(v, w, {"at", "answers"}, {"stale", "feature", "user_check"})
     uc = None
     if "user_check" in a:
-        u = _obj(a["user_check"], f"{w}.user_check", {"verdict", "at", "review_at"})
+        u = _obj(a["user_check"], f"{w}.user_check", {"verdict", "at", "review_at"}, {"review_from"})
         uc = UserCheck(_lit(u["verdict"], f"{w}.user_check.verdict", VERDICTS), _time(u["at"], f"{w}.user_check.at"),
-                       _time(u["review_at"], f"{w}.user_check.review_at"))
+                       _time(u["review_at"], f"{w}.user_check.review_at"), _opt_str(u, "review_from", f"{w}.user_check"))
         if uc.at >= uc.review_at:
             raise ParseError(f"{w}.user_check: проверка глазами пользователя после ревью или слияния")
     feature = _opt_str(a, "feature", w)

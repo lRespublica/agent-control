@@ -1334,6 +1334,44 @@ def c_task_unaccepted(st: Raw, a: argparse.Namespace) -> None:
     print(sid)
 
 
+def earliest_review(merged: str | None, reviews: Sequence[str], records: Mapping[str, str]) -> tuple[datetime, str] | None:
+    """The first of: a review on the code host, a review record's first commit in the work, the merge."""
+    def t(s: str) -> datetime:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    found = [(t(r), "ревью на GitHub") for r in reviews] + [(t(d), f"запись ревью {p}") for p, d in records.items()]
+    found += [(t(merged), "слияние")] if merged else []
+    return min(found, key=lambda x: x[0]) if found else None
+
+
+def gh_json(*args: str) -> object | None:
+    try:
+        r = subprocess.run([GH, *args], cwd=REPO, capture_output=True, text=True, timeout=60)
+        return cast(object, json.loads(r.stdout)) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+
+
+def review_time(pr: int) -> tuple[datetime, str] | str:
+    """The work's review or merge time from the code host; a refusal's text when it cannot be read or is not there."""
+    got = gh_json("pr", "view", str(pr), "--json", "mergedAt,reviews,files,headRefOid")
+    if not isinstance(got, dict):
+        return f"GitHub не ответил о работе {pr}"
+    d = cast(dict[str, object], got)
+    reviews = [str(r["submittedAt"]) for r in cast(list[dict[str, object]], d.get("reviews") or []) if r.get("submittedAt")]
+    paths = [str(f["path"]) for f in cast(list[dict[str, object]], d.get("files") or [])
+             if str(f.get("path", "")).startswith("docs/reviews/")]
+    records: dict[str, str] = {}
+    for p in paths:
+        cs = gh_json("api", f"repos/{{owner}}/{{repo}}/commits?path={p}&sha={d.get('headRefOid')}")
+        dates = [str(cast(dict[str, dict[str, object]], c["commit"])["committer"]["date"])
+                 for c in cast(list[dict[str, object]], cs or [])]
+        if dates:
+            records[p] = min(dates)
+    merged = d.get("mergedAt")
+    found = earliest_review(merged if isinstance(merged, str) else None, reviews, records)
+    return found or f"у работы {pr} ни ревью, ни слияния, ни записи ревью в docs/reviews — принимать рано"
+
+
 def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
     x = task_raw(st, a.id)
     if "ended" not in x or "cut" in x:
@@ -1352,17 +1390,27 @@ def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
     given = answers_from(a)
     need(st, "accept", given, f"приёмка {a.id}")
     item: Raw = {"at": when(a.at), "answers": given}
-    check = (a.user_check, a.user_check_at, a.review_at)
+    check = (a.user_check, a.user_check_at, a.review_at, a.pr, a.no_pr)
     if a.feature in GATED:
-        if None in check:
+        if a.user_check is None or a.user_check_at is None or (a.pr is None) == (a.review_at is None):
             raise Refused(f"задача на {a.feature}: нужна проверка глазами пользователя — --user-check ВЕРДИКТ "
-                          "--user-check-at ВРЕМЯ, и --review-at ВРЕМЯ записи о ревью или слиянии")
-        at, review = when(a.user_check_at), when(a.review_at)
+                          "--user-check-at ВРЕМЯ, и --pr N (время ревью или слияния берётся с GitHub) "
+                          "или, для работы без PR, --review-at ВРЕМЯ --no-pr «почему»")
+        if a.pr is not None:
+            got = review_time(a.pr)
+            if isinstance(got, str):
+                raise Refused(got)
+            review, source = got[0].astimezone().isoformat(timespec="seconds"), f"работа {a.pr}: {got[1]}"
+        elif not (a.no_pr or "").strip():
+            raise Refused("время ревью руками — только для работы без PR: --no-pr «почему»; иначе --pr N")
+        else:
+            review, source = when(a.review_at), f"по слову: {a.no_pr.strip()}"
+        at = when(a.user_check_at)
         if datetime.fromisoformat(at) >= datetime.fromisoformat(review):
-            raise Refused(f"проверка глазами пользователя в {at} — после слияния (ревью или слияние в {review}): "
-                          "её делают до ревью")
-        item["user_check"] = {"verdict": a.user_check, "at": at, "review_at": review}
-    elif check != (None, None, None):
+            raise Refused(f"проверка глазами пользователя в {at} — после слияния (ревью или слияние в {review}, "
+                          f"{source}): её делают до ревью")
+        item["user_check"] = {"verdict": a.user_check, "at": at, "review_at": review, "review_from": source}
+    elif check != (None,) * 5:
         raise Refused(f"проверка глазами пользователя нужна только задачам на {', '.join(sorted(GATED))}")
     if a.feature is not None:
         item["feature"] = a.feature
@@ -2722,7 +2770,9 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--no-feature", action="store_true", help="задача не к функции продукта")
     s.add_argument("--user-check", choices=("ok", "not_ok", "not_applicable"), help="вердикт проверки глазами пользователя")
     s.add_argument("--user-check-at", help="когда вердикт получен, ЧЧ:ММ или ISO")
-    s.add_argument("--review-at", help="время записи о ревью или слиянии, ЧЧ:ММ или ISO")
+    s.add_argument("--pr", type=int, help="номер работы: время ревью или слияния берётся с GitHub")
+    s.add_argument("--review-at", help="только для работы без PR: время ревью или слияния, ЧЧ:ММ или ISO (с --no-pr)")
+    s.add_argument("--no-pr", help="почему у работы нет PR")
     s = cmd("report", "отчёт сессии по функции для владельца; печатает P-N")
     s.add_argument("session")
     s.add_argument("--feature", required=True, choices=tuple(FEATURES), help="; ".join(f"{k} — {v}" for k, v in FEATURES.items()))

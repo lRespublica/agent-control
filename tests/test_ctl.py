@@ -942,16 +942,59 @@ def test_a_task_on_a_gated_feature_is_accepted_only_after_the_user_check_before_
     ans = ("--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
     refused(tmp_path, "task-accept", "T-1", *ans)                                     # feature or none must be said
     assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans)
+    hand = ("--review-at", ago(10), "--no-pr", "правка на стенде, работы нет")
     assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
-                                              "--user-check", "ok", "--review-at", ago(10))
+                                              "--user-check", "ok", *hand)
+    assert "--no-pr" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok",
+                                "--user-check-at", ago(20), "--review-at", ago(10))      # by hand only for work without a PR
     assert "после слияния" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
-                                       "--user-check", "ok", "--user-check-at", ago(5), "--review-at", ago(10))
+                                       "--user-check", "ok", "--user-check-at", ago(5), *hand)
     refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "fine",
-            "--user-check-at", ago(20), "--review-at", ago(10))
-    ok(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok",
-       "--user-check-at", ago(20), "--review-at", ago(10))
+            "--user-check-at", ago(20), *hand)
+    ok(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok", "--user-check-at", ago(20), *hand)
     acc = state(tmp_path)["timing"]["tasks"][0]["accepted"]
     assert acc["feature"] == "search" and acc["user_check"]["verdict"] == "ok"
+    assert acc["user_check"]["review_from"] == "по слову: правка на стенде, работы нет"
+
+
+def fake_gh_pr(tmp: Path, merged: str | None, reviews: list[str], records: dict[str, str]) -> None:
+    """A code host answering `pr view` (merge time, reviews, files) and `api …/commits?path=` (each record's commits)."""
+    pr = {"mergedAt": merged, "headRefOid": "abc", "reviews": [{"submittedAt": r} for r in reviews],
+          "files": [{"path": p} for p in records] + [{"path": "app/x.py"}]}
+    commits = {p: [{"commit": {"committer": {"date": d}}}] for p, d in records.items()}
+    (tmp / "gh.json").write_text(json.dumps({"pr": pr, "commits": commits}))
+    (tmp / "gh").write_text(f"""#!{sys.executable}
+import json, sys, urllib.parse
+d = json.load(open({str(tmp / "gh.json")!r}))
+a = sys.argv[1:]
+if a[:2] == ["pr", "view"]:
+    print(json.dumps(d["pr"]) if a[2] == "7" else ""); sys.exit(0 if a[2] == "7" else 1)
+q = urllib.parse.parse_qs(a[1].split("?", 1)[1])
+print(json.dumps(d["commits"].get(q["path"][0], [])))
+""")
+    (tmp / "gh").chmod(0o755)
+
+
+def test_the_review_time_comes_from_the_code_host_by_the_works_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The earliest of: a review on the host, the first commit of a review record in the work, the merge."""
+    monkeypatch.setenv("CONTROL_REPO", str(tmp_path))
+    questions_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x",
+       "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
+    ok(tmp_path, "task-start", "T-1", "--at", ago(75))
+    ok(tmp_path, "task-done", "T-1", "--at", ago(45))
+    ans = ("--feature", "search", "--answer", "Q-1", "x", "--na", "Q-4", "не применимо: видел сам", "--user-check", "ok")
+    from datetime import datetime, timedelta, timezone
+    z = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake_gh_pr(tmp_path, None, [], {})
+    assert "ни ревью, ни слияния" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7")
+    assert "не ответил" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "8")
+    refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7", "--review-at", ago(1))
+    fake_gh_pr(tmp_path, z(5), [z(15)], {"docs/reviews/2026-12-08-review-x.md": z(25)})
+    assert "после слияния" in refused(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30 - 7), "--pr", "7")
+    ok(tmp_path, "task-accept", "T-1", *ans, "--user-check-at", ago(30), "--pr", "7")
+    uc = state(tmp_path)["timing"]["tasks"][0]["accepted"]["user_check"]
+    assert uc["review_from"] == "работа 7: запись ревью docs/reviews/2026-12-08-review-x.md"
 
 
 def test_a_task_off_the_gated_features_needs_no_user_check(tmp_path: Path) -> None:
