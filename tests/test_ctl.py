@@ -624,7 +624,7 @@ def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp
     ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("alpha", "до начала", 95), ("alpha", "закончила прогон", 40), ("other", "не про задачу", 40))
+    heard(tmp_path, ("alpha", "до начала?", 95), ("alpha", "закончила прогон?", 40), ("other", "не про задачу?", 40))
     err = refused(tmp_path, "checked")
     assert "← alpha: до начала" in err
     assert "сообщений без отметки: 3" in run(tmp_path, "untracked").stdout
@@ -641,7 +641,7 @@ def test_a_task_touch_without_msg_leaves_the_message_listed(tmp_path: Path) -> N
     ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
        "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
-    heard(tmp_path, ("alpha", "1. Стендовый прогон: порядок действий", 40))
+    heard(tmp_path, ("alpha", "1. Стендовый прогон: порядок действий?", 40))
     ok(tmp_path, "task-more", "T-1", "--minutes", "120", "--why", "очередь машин")
     assert "← alpha: 1. Стендовый прогон" in refused(tmp_path, "checked")
     ok(tmp_path, "task-more", "T-1", "--minutes", "121", "--why", "очередь машин", "--msg", "1")
@@ -652,7 +652,7 @@ def test_a_session_message_marked_not_a_finish(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("alpha", "вопрос по стенду", 40))
+    heard(tmp_path, ("alpha", "вопрос по стенду?", 40))
     refused(tmp_path, "checked")
     ok(tmp_path, "track", "1", "--task", "T-1", "--kind", "off")
     ok(tmp_path, "checked")
@@ -725,7 +725,7 @@ def test_detail_is_kept_shown_in_the_full_timeline_and_never_on_the_page(tmp_pat
 def test_a_card_not_updated_after_its_sessions_message_blocks_checked(tmp_path: Path) -> None:
     """A session wrote (a step, a wait, a request, its end) and its card did not change after that."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("proj-96", "встала: ждёт стенд", 40))
+    heard(tmp_path, ("proj-96", "встала: ждёт стенд?", 40))
     ok(tmp_path, "track", "1", "--none", "--kind", "off")
     import re as _re
     st_ = state(tmp_path)
@@ -744,11 +744,11 @@ def test_a_message_that_arrived_mid_turn_is_heard_too(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ts = (datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat().replace("+00:00", "Z")
     prompt = ('<cross-session-message from="uds:/x.sock" from-name="alpha" from-mode="prompting">\n'
-              "1. Стендовый прогон 8, 98 мин\n</cross-session-message>")
+              "1. Стендовый прогон 8, 98 мин?\n</cross-session-message>")
     lines = [json.dumps({"type": "attachment", "uuid": "q-1", "timestamp": ts,
                          "attachment": {"type": "queued_command", "prompt": prompt}}, ensure_ascii=False),
              json.dumps({"type": "user", "uuid": "p-1", "timestamp": ts, "origin": {           # the same, delivered later
-                 "kind": "peer", "name": "alpha", "msg_id": "m-1", "body": "1. Стендовый прогон 8, 98 мин"}},
+                 "kind": "peer", "name": "alpha", "msg_id": "m-1", "body": "1. Стендовый прогон 8, 98 мин?"}},
                  ensure_ascii=False)]
     (tmp_path / "log.jsonl").write_text(lines[0] + "\n")                                # only the mid-turn shape
     assert "← alpha: 1. Стендовый прогон 8" in refused(tmp_path, "checked")
@@ -1064,7 +1064,7 @@ def test_a_step_that_wants_a_checkin_blocks_until_one_is_held(tmp_path: Path) ->
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "task-more", "T-1", "--minutes", "200", "--why", "x")
     assert "шаг 2 отмечен, а сверки по ходу после него нет" in refused(tmp_path, "checked")
-    heard(tmp_path, ("alpha", "иду на настоящих данных, окно не всплывает", 5), ("other", "чужое", 4))
+    heard(tmp_path, ("alpha", "иду на настоящих данных, окно не всплывает?", 5), ("other", "чужое?", 4))
     refused(tmp_path, "checkin", "T-1", "--step", "3", "--msg", "1", "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not done
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "2", "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not its session
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "1", "--answer", "Q-1", "a")                           # Q-5 missing
@@ -1346,8 +1346,8 @@ def test_a_checkin_takes_the_sessions_already_marked_message_by_time(tmp_path: P
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20")
     ok(tmp_path, "task-start", "T-1")
     ok(tmp_path, "task-step", "T-1", "1"); ok(tmp_path, "task-step", "T-1", "2")
-    heard(tmp_path, ("alpha", "два шага готовы, шла на настоящих данных", 3), ("other", "чужое", 3))
-    ok(tmp_path, "track", "1", "--none", "--kind", "off"); ok(tmp_path, "track", "1", "--none", "--kind", "off")   # both marked: nothing left to pick
+    heard(tmp_path, ("alpha", "два шага готовы, шла на настоящих данных", 3), ("other", "чужое?", 3))
+    ok(tmp_path, "track", "1", "--none", "--kind", "off")   # alpha's marks itself, other's by hand: nothing left to pick
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "1", "--answer", "Q-1", "на настоящей")
     from datetime import datetime
     hms = datetime.fromisoformat(state(tmp_path)["timing"]["marks"][0]["at"]).astimezone().strftime("%H:%M:%S")
@@ -1639,7 +1639,7 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
 def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> None:
     """Every incoming message is marked with one of six kinds or «off»; without a kind track refuses."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | прогон слит", 10), ("alpha", "приняла", 5))
+    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | прогон слит", 10), ("alpha", "приняла?", 5))
     assert "--kind" in refused(tmp_path, "track", "1", "--none")
     assert "invalid choice" in refused(tmp_path, "track", "1", "--none", "--kind", "chat")
     ok(tmp_path, "track", "1", "--none", "--kind", "finding")
@@ -1649,7 +1649,7 @@ def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> N
 
 def test_protocol_counts_kinds_per_session_and_flags_stale_cards(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "жду", 20), ("other", "НАХОДКА | x", 2000))
+    heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "жду?", 20), ("other", "НАХОДКА | x", 2000))
     ok(tmp_path, "track", "2", "--none", "--kind", "off")      # СТЕНД marks itself; 1 is other's day-old finding
     out = run(tmp_path, "protocol").stdout
     assert "alpha: за час стенд 1, вне протокола 1; за сутки стенд 1, вне протокола 1" in out
@@ -1789,7 +1789,7 @@ def test_an_unread_note_older_than_an_hour_is_flagged(tmp_path: Path) -> None:
 
 
 def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: Path) -> None:
-    """Kind from the first protocol word; РЕШЕНИЕ, СТОП, НАХОДКА and unheaded ones wait for the dispatcher's mark."""
+    """Kind from the first protocol word; only РЕШЕНИЕ, СТОП, НАХОДКА wait for the dispatcher's hand mark."""
     board_task(tmp_path)
     ok(tmp_path, "task-start", "T-1")
     heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 40), ("alpha", "СТЕНД | задача стенда | освободил", 40),
@@ -1798,10 +1798,9 @@ def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: 
           ("alpha", "НАХОДКА | T-77 | задачи такой нет", 40))
     ok(tmp_path, "session", "alpha", "--about", "прогон", "--where", "идёт", "--no-code", "тест")
     left = run(tmp_path, "untracked").stdout
-    assert all(w in left for w in ("нужен выбор", "упёрлась", "T-77", "приняла"))
-    assert not any(w in left for w in ("прогон слит", "освободил", "три ответа"))
+    assert all(w in left for w in ("нужен выбор", "упёрлась", "T-77"))
+    assert not any(w in left for w in ("прогон слит", "освободил", "три ответа", "приняла"))
     assert "без отметки" in refused(tmp_path, "checked")
-    ok(tmp_path, "track", "1", "--none", "--kind", "off")
     for _ in range(3):
         ok(tmp_path, "track", "1", "--none", "--kind", "finding")
     ok(tmp_path, "checked")
@@ -1809,6 +1808,19 @@ def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: 
     assert marks["ГОТОВО"]["proto"] == "done" and marks["ГОТОВО"]["task"] == "T-1"
     assert marks["СТЕНД "]["proto"] == "stand" and "task" not in marks["СТЕНД "]
     assert marks["КРУГ: "]["proto"] == "round"
+
+
+def test_an_unheaded_message_marks_itself_unless_its_first_line_asks(tmp_path: Path) -> None:
+    """Outside the protocol: «вне протокола» by itself, unless the first line names a decision or asks."""
+    board_task(tmp_path)
+    heard(tmp_path, ("alpha", "приняла, начинаю", 5), ("alpha", "Прошу посмотреть стенд", 5),
+          ("alpha", "можно взять стенд?", 5), ("alpha", "тут нужно твоё слово", 5),
+          ("alpha", "Видела находку в логе", 5), ("alpha", "закончила шаг\nа решение по стенду — твоё?", 5))
+    left = run(tmp_path, "untracked").stdout
+    assert "приняла" not in left and "закончила шаг" not in left
+    assert all(w in left for w in ("Прошу", "можно взять", "нужно твоё", "находку"))
+    ok(tmp_path, "track", "1", "--none", "--kind", "decision")
+    assert [m["proto"] for m in state(tmp_path)["timing"]["marks"]] == ["off", "off", "decision"]
 
 
 def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
@@ -1826,7 +1838,7 @@ def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
 
 def test_the_dispatchers_record_is_every_listed_file_once(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "РЕШЕНИЕ | T-9 | старый файл", 30), ("alpha", "приняла", 5))
+    heard(tmp_path, ("alpha", "РЕШЕНИЕ | T-9 | старый файл", 30), ("alpha", "приняла?", 5))
     both = (tmp_path / "log.jsonl").read_text().splitlines()
     (tmp_path / "new.jsonl").write_text("\n".join(both) + "\n")                  # the resumed copy repeats the first record
     (tmp_path / "log.jsonl").write_text(both[0] + "\n")
@@ -1887,7 +1899,7 @@ def test_dispatcher_scratch_is_the_newest_dispatcher_files_scratchpad(tmp_path: 
 
 def test_incoming_lists_a_sessions_own_messages_with_time_and_kind(tmp_path: Path) -> None:
     board_task(tmp_path)
-    heard(tmp_path, ("alpha", "КРУГ | T-1 | три ответа", 10), ("alpha", "просто строка", 5), ("other", "чужое", 4))
+    heard(tmp_path, ("alpha", "КРУГ | T-1 | три ответа", 10), ("alpha", "просто строка", 5), ("other", "чужое?", 4))
     out = run(tmp_path, "incoming", "alpha").stdout
     assert "три ответа" in out and "просто строка" in out and "чужое" not in out
     for kind in ("круг", "round"):

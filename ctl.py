@@ -2092,6 +2092,9 @@ def heard_kinds(st: Raw) -> dict[str, state_model.Proto]:
 DECIDE: frozenset[state_model.Proto] = frozenset({"decision", "stop", "finding"})   # left to the dispatcher's hand mark
 
 
+ASKS = re.compile(r"решени|стоп|находк|нужн|прошу|\?", re.I)   # a first line with these waits for the dispatcher
+
+
 def head_kind(head: str) -> state_model.Proto | None:
     """The protocol kind named by the message's first word: «СТОП от …», «ГОТОВО | T-1 | …»."""
     m = re.match(r"\s*([^\s|:;,.!—-]+)", head)
@@ -2142,14 +2145,14 @@ def c_board(st: Raw, a: argparse.Namespace) -> None:
 
 
 def auto_track(st: Raw) -> None:
-    """A session's message marks itself, kind from its first word, task from «ВИД | T-N | …» when that task exists;
-    a decision, stop, finding or a message outside the protocol waits for the dispatcher's hand mark."""
+    """A session's message marks itself, kind from its first word (none: «вне протокола»), task from «ВИД | T-N | …»
+    when that task exists; a decision, stop, finding, or an unheaded first line that asks waits for a hand mark."""
     if not isinstance(st.get("timing"), dict):
         return
     _, heard, done = messages(st)
     tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
     for h in heard:
-        kind = head_kind(h.head)
+        kind = head_kind(h.head) or (None if ASKS.search(h.line or h.head) else "off")
         if h.id in done or kind is None or kind in DECIDE:
             continue
         parts = [x.strip() for x in h.head.split("|")]

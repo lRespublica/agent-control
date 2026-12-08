@@ -127,6 +127,7 @@ class Heard:
     at: datetime
     who: str         # the sending session's name
     head: str
+    line: str = ""   # the body's first line, whole
 
 
 _PEER_TAG = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\s*(.*)', re.S)
@@ -160,5 +161,5 @@ def heard_messages(lines: Iterable[str], since: datetime) -> list[Heard]:
         at = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
         head = " ".join(body.split())[:HEAD]
         if at >= since and (who, head) not in seen:
-            seen[(who, head)] = Heard(mid, at, who, head)
+            seen[(who, head)] = Heard(mid, at, who, head, " ".join(body.strip().split("\n", 1)[0].split()))
     return sorted(seen.values(), key=lambda s: s.at)
