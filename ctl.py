@@ -1362,15 +1362,15 @@ RNG = random.Random(int(seed)) if (seed := os.environ.get("CONTROL_SEED")) else 
 
 
 def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
-    """Three questions by lot from the list in force, for every session working now."""
+    """Three questions by lot, for every session with an open task or a task that moved in the last hour."""
     parsed = parse_state(st)
     if parsed.rounds and (d := rounds.open_draw(parsed.rounds)):
         raise Refused(f"прошлый жребий ({', '.join(d.questions)}) не закрыт; не спрошены: {', '.join(rounds.not_asked(parsed.rounds, d))}")
     live = [q for q in parsed.questions if q.retired is None]
-    who = behind.working(parsed)
+    at = when(a.at)
+    who = rounds.to_ask(parsed, datetime.fromisoformat(at))
     if not live or not who:
         raise Refused("тянуть не из чего или некого спрашивать: нужен действующий вопрос и работающая сессия")
-    at = when(a.at)
     last = max([d.at for d in parsed.rounds.draws] + [x.at for x in parsed.rounds.items] if parsed.rounds else [], default=None)
     if last is not None and datetime.fromisoformat(at) < last:
         raise Refused(f"жребий раньше последнего жребия или круга ({last.astimezone():%d.%m %H:%M}): прошлый круг закрыл бы его")

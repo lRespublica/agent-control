@@ -1653,6 +1653,24 @@ def tell(tmp: Path, to: str, message: str) -> None:
         f.write(json.dumps({"type": "assistant", "timestamp": ts, "message": {"content": [call]}}, ensure_ascii=False) + "\n")
 
 
+def test_the_draw_names_every_session_with_an_open_task_or_one_that_moved_this_hour(tmp_path: Path) -> None:
+    """Not a lot of three: running, set but not started, ended within the hour — all asked; older work and no task — not."""
+    questions_ready(tmp_path)
+    for n in ("alpha", "beta", "gamma", "delta", "eps", "zeta"):
+        ok(tmp_path, "session", n, "--about", "x", "--where", "y", "--no-code", "тест")
+    task = ("--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--answer", "Q-2", "x")
+    ok(tmp_path, "task", "alpha", *task); ok(tmp_path, "task-start", "T-1")
+    ok(tmp_path, "task", "beta", *task)                                            # set, not started yet
+    ok(tmp_path, "task", "gamma", *task, "--at", ago(90)); ok(tmp_path, "task-start", "T-3", "--at", ago(80))
+    ok(tmp_path, "task-done", "T-3", "--at", ago(30))                             # ended within the hour
+    ok(tmp_path, "task", "delta", *task, "--at", ago(300)); ok(tmp_path, "task-start", "T-4", "--at", ago(290))
+    ok(tmp_path, "task-done", "T-4", "--at", ago(200))                            # ended long ago
+    ok(tmp_path, "task", "zeta", *task); ok(tmp_path, "task-start", "T-5")
+    out = run(tmp_path, "round-draw").stdout
+    assert "спросить: alpha, beta, gamma, zeta" in out
+    assert state(tmp_path)["rounds"]["draws"][-1]["sessions"] == ["alpha", "beta", "gamma", "zeta"]
+
+
 def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(tmp_path: Path) -> None:
     questions_ready(tmp_path)
     tail = ("--findings", "0", "--actions", "0", "--empty", "3", "--cost", "одно сообщение")
