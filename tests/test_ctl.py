@@ -1238,9 +1238,9 @@ def behind_ready(tmp: Path) -> tuple[Path, Path]:
     return mainline, work
 
 
-def sent_to(tmp: Path, to: str, summary: str) -> None:
+def sent_to(tmp: Path, to: str, summary: str, ago_: int = 0) -> None:
     from datetime import datetime, timedelta, timezone
-    ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")   # after main's commit in the test
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")   # 0: after main's commit
     call = {"type": "tool_use", "id": "toolu_b", "name": "SendMessage", "input": {"to": to, "summary": summary}}
     (tmp / "log.jsonl").write_text(json.dumps({"type": "assistant", "timestamp": ts, "message": {"content": [call]}}) + "\n")
 
@@ -1552,6 +1552,22 @@ def test_a_work_where_someone_must_act_blocks_until_its_session_is_told(tmp_path
     fake_watch(tmp_path, "someone-elses-branch", 10, "19:05 action: conflicts with main: CI will not run")
     assert "ничья: работа 7" in run(tmp_path, "red").stdout
     ok(tmp_path, "checked")                                                               # nobody's work is shown, not held
+
+
+def test_a_message_sent_up_to_ten_minutes_before_the_reason_appeared_counts_as_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dispatcher often writes the session first and the tool sees the stop a few minutes later."""
+    monkeypatch.setenv("CONTROL_PR_WATCH", str(tmp_path / "watch.py")); monkeypatch.setenv("CONTROL_REPO", str(tmp_path))
+    _, work = behind_ready(tmp_path)
+    branch = subprocess.run(["git", "-C", str(work), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+    ok(tmp_path, "session", "proj-96", "--worktree", str(work))
+    ok(tmp_path, "behind")
+    fake_watch(tmp_path, branch, 10, "19:00 action: required check failed: lint")
+    ok(tmp_path, "red")
+    sent_to(tmp_path, "proj-96", "чини lint", 12)
+    assert "скажи ей заново" in refused(tmp_path, "red-told", "proj-96", "--msg", "1")
+    sent_to(tmp_path, "proj-96", "чини lint", 8)
+    ok(tmp_path, "red-told", "proj-96", "--msg", "1")
+    ok(tmp_path, "checked")
 
 
 def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> None:

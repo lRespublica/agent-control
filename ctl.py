@@ -1693,14 +1693,18 @@ def told_message(st: Raw, name: str, msg: str) -> reconcile.Sent:
     return hit[0]
 
 
+TOLD_AHEAD = timedelta(minutes=10)   # the dispatcher may write the session before the tool sees the stop
+
+
 def c_red_told(st: Raw, a: argparse.Namespace) -> None:
     red = parse_state(st).red
     held = [p for p in (red.prs if red else ()) if p.session == a.name and redchecks.holds(p)]
     if not held:
         raise Refused(f"{a.name}: стоящих работ за ней нет — отмечать нечего (ctl.py red)")
     m = told_message(st, a.name, a.msg)
-    if m.at < max(p.since for p in held):
-        raise Refused(f"сообщение {m.at.astimezone():%H:%M:%S} старше, чем причина появилась: скажи ей заново")
+    if m.at < max(p.since for p in held) - TOLD_AHEAD:
+        raise Refused(f"сообщение {m.at.astimezone():%H:%M:%S} старше, чем причина появилась, больше чем на "
+                      f"{timing.minutes(TOLD_AHEAD)} мин: скажи ей заново")
     if m.id not in messages(st)[2]:
         mark(st, m, None)
     for p in cast(list[Raw], cast(Raw, st["red"])["prs"]):
