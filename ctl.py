@@ -1504,8 +1504,8 @@ VM_TOOL = SETTINGS.vm_tool
 STAND_VMS = SETTINGS.stand_vms   # the stand: what «stand_free» waits for
 
 
-def see_stand_free(st: Raw) -> None:
-    """No stand VM under a lease while an item waits for it: the condition came now, recorded once per coming."""
+def held_stand() -> list[str] | None:
+    """Stand VMs under a lease, by name; None when the VM tool could not be read."""
     try:
         if VM_TOOL is None:
             raise OSError("vm_tool не задан в настройках")
@@ -1514,10 +1514,52 @@ def see_stand_free(st: Raw) -> None:
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         vms = None
     if vms is None:
+        return None
+    return sorted(n for v in vms if isinstance(n := cast(dict[str, object], v["spec"])["name"], str)
+                  and n in STAND_VMS and v.get("lease"))
+
+
+def stand_hole(st: Raw) -> list[str]:
+    """The stand is up and no written window covers now."""
+    held = held_stand()
+    now = datetime.now().astimezone()
+    if not held or any(w.until > now for w in parse_state(st).stand_windows):
+        return []
+    return [f"стенд поднят: {', '.join(held)}, записи окна нет — ctl.py stand-window СЕССИЯ --work … --until ЧЧ:ММ "
+            "--replay-dir ПАПКА --stop-line «…» | --no-replay «почему»"]
+
+
+def c_stand_window(st: Raw, a: argparse.Namespace) -> None:
+    """A stand window is given only after the stop was replayed without the stand, or with the reason it cannot be."""
+    replay_dir: str | None = a.replay_dir
+    no_replay: str | None = a.no_replay
+    if replay_dir is None and no_replay is None:
+        raise Refused("окно стенда — только после повтора остановки без стенда: --replay-dir ПАПКА_ПРОХОДА "
+                      "--stop-line «строка остановки», или --no-replay «почему повтором нельзя»")
+    item: Raw = {"at": now_iso(), "session": a.session, "work": a.work, "until": when(a.until)}
+    if no_replay is not None:
+        why = no_replay.strip()
+        if not why:
+            raise Refused("--no-replay: напиши, почему повтором нельзя")
+        item["no_replay"] = why if why.startswith("повтором нельзя") else f"повтором нельзя: {why}"
+    elif replay_dir is not None:
+        line = cast(str, a.stop_line or "").strip()
+        if not Path(replay_dir).is_dir():
+            raise Refused(f"нет папки прохода {replay_dir}")
+        if not line:
+            raise Refused("--stop-line: строка, на которой повтор остановился")
+        item["replay"] = {"dir": replay_dir, "line": line}
+    if datetime.fromisoformat(cast(str, item["until"])) <= datetime.now().astimezone():
+        raise Refused("срок окна уже прошёл")
+    cast(list[Raw], st.setdefault("stand_windows", [])).append(item)
+
+
+def see_stand_free(st: Raw) -> None:
+    """No stand VM under a lease while an item waits for it: the condition came now, recorded once per coming."""
+    held = held_stand()
+    if held is None:
         print("аренды машин не прочитаны: свободен ли стенд, неизвестно")
         return
-    held = sorted(n for v in vms if isinstance(n := cast(dict[str, object], v["spec"])["name"], str)
-                  and n in STAND_VMS and v.get("lease"))
     if held:
         print(f"стенд занят: {', '.join(held)}")
         return
@@ -2228,7 +2270,7 @@ def migrate(st: Raw) -> list[str]:
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
-    "checked": c_check, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
+    "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
@@ -2271,6 +2313,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--mode", choices=("blocked", "parallel"), default="blocked",
                    help="blocked — стоит; parallel — ждёт, но работает над другим")
     s.add_argument("why")
+    s = cmd("stand-window", "окно стенда сессии: только после повтора остановки без стенда или с причиной, почему нельзя")
+    s.add_argument("session")
+    s.add_argument("--work", required=True, help="какая работа")
+    s.add_argument("--until", required=True, help="срок окна, ЧЧ:ММ или ISO")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--replay-dir", help="папка прохода, на которой остановку повторили без стенда (с --stop-line)")
+    g.add_argument("--no-replay", help="почему повтором нельзя")
+    s.add_argument("--stop-line", help="строка, на которой повтор остановился")
     s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
     s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
     s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")
@@ -2755,7 +2805,7 @@ def main(argv: list[str]) -> int:
                     todo = untracked(st)
                     for n, m in enumerate(todo, 1):
                         print(f"{n:3} {describe(m)}")
-                    holes = other_holes(st)
+                    holes = other_holes(st) + stand_hole(st)
                     for h in holes:
                         print(f"  — {h}")
                     print(f"сообщений без отметки: {len(todo)}; прочего не внесено: {len(holes)}")

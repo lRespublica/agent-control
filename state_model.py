@@ -866,6 +866,29 @@ class State:
     board: tuple[BoardNote, ...] = ()
     dispatcher_logs: tuple[str, ...] = ()   # the dispatcher session's record files; a resumed session writes a new one
     tick: Tick | None = None                # the last hourly notice and whether the dispatcher took it
+    stand_windows: tuple[StandWindow, ...] = ()
+
+
+@dataclass(frozen=True)
+class Replay:
+    """The stop replayed without the stand: the pass folder it read and the line where it stopped."""
+    dir: str
+    line: str
+
+
+@dataclass(frozen=True)
+class NoReplay:
+    why: str   # «повтором нельзя: …»
+
+
+@dataclass(frozen=True)
+class StandWindow:
+    """A stand window the dispatcher gave: who, for what work, until when, and why a replay off the stand did not do."""
+    at: datetime
+    session: str
+    work: str
+    until: datetime
+    proof: Replay | NoReplay
 
 
 # A session's non-blocking note (interaction model, variant Б): read by the dispatcher in a batch, not on arrival.
@@ -1068,7 +1091,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1110,7 +1133,8 @@ def parse_state(raw: object) -> State:
                tuple(_board_note(x, f"board[{n}]") for n, x in enumerate(_list(d["board"], "board"))) if "board" in d else (),
                tuple(_str(x, f"dispatcher_logs[{n}]") for n, x in enumerate(_list(d["dispatcher_logs"], "dispatcher_logs")))
                if "dispatcher_logs" in d else (),
-               _tick(d["tick"]) if "tick" in d else None)
+               _tick(d["tick"]) if "tick" in d else None,
+               items("stand_windows", _stand_window) if "stand_windows" in d else ())
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1521,6 +1545,19 @@ def _obj_any(v: object, w: str) -> Mapping[str, object]:
     if not isinstance(v, dict):
         raise ParseError(f"{w}: ожидался объект")
     return cast(dict[str, object], v)
+
+
+def _stand_window(v: object, w: str) -> StandWindow:
+    d = _obj(v, w, {"at", "session", "work", "until"}, {"replay", "no_replay"})
+    if ("replay" in d) == ("no_replay" in d):
+        raise ParseError(f"{w}: нужен ровно один из replay и no_replay")
+    if "replay" in d:
+        r = _obj(d["replay"], f"{w}.replay", {"dir", "line"})
+        proof: Replay | NoReplay = Replay(_str(r["dir"], f"{w}.replay.dir"), _str(r["line"], f"{w}.replay.line"))
+    else:
+        proof = NoReplay(_str(d["no_replay"], f"{w}.no_replay"))
+    return StandWindow(_time(d["at"], f"{w}.at"), _str(d["session"], f"{w}.session"), _str(d["work"], f"{w}.work"),
+                       _time(d["until"], f"{w}.until"), proof)
 
 
 def _red(v: object) -> Red:

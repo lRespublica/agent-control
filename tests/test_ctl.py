@@ -1695,6 +1695,30 @@ def test_the_tool_sees_the_stand_free_by_its_leases(tmp_path: Path) -> None:
     assert "W-1" in refused(tmp_path, "checked")                                    # no grace: the tool saw it itself
 
 
+def test_a_stand_window_needs_a_replay_of_the_stop_without_the_stand(tmp_path: Path) -> None:
+    """A window is written with the pass folder and the stop line replayed off the stand, or «повтором нельзя: …»."""
+    timing_ready(tmp_path)
+    fake_vm_tool(tmp_path, {"vm-a": True, "vm-b": False})
+    assert "стенд поднят: vm-a" in run(tmp_path, "untracked").stdout
+    base = ("stand-window", "alpha", "--work", "формы", "--until", ago(-60))
+    assert "повтор" in refused(tmp_path, *base)
+    assert "нет папки" in refused(tmp_path, *base, "--replay-dir", str(tmp_path / "nope"), "--stop-line", "x")
+    assert "строк" in refused(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", " ")
+    assert "повтором нельзя" in refused(tmp_path, *base, "--no-replay", "  ")
+    refused(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", "x", "--no-replay", "y")
+    ok(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", "stopped: no_admissible_intent")
+    assert "стенд поднят" not in run(tmp_path, "untracked").stdout
+    w = state(tmp_path)["stand_windows"][-1]
+    assert w["session"] == "alpha" and w["replay"] == {"dir": str(tmp_path), "line": "stopped: no_admissible_intent"}
+    ok(tmp_path, "stand-window", "beta", "--work", "капча", "--until", ago(-30), "--no-replay", "страница живая, снимка нет")
+    assert state(tmp_path)["stand_windows"][-1]["no_replay"] == "повтором нельзя: страница живая, снимка нет"
+    s = state(tmp_path)
+    for x in s["stand_windows"]:
+        x["until"] = ago(1)
+    (tmp_path / "state.json").write_text(json.dumps(s, ensure_ascii=False))
+    assert "стенд поднят: vm-a" in run(tmp_path, "untracked").stdout              # a window past its end covers nothing
+
+
 def test_seen_without_vm_tool_records_nothing(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "defer", "--what", "x", "--who", "worker", "--when", "stand_free", "--at", ago(60))
