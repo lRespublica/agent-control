@@ -54,7 +54,10 @@ def overdue(sent: Sequence[Sent], done_ids: set[str], now: datetime) -> list[Sen
 
 # ---------- the owner's own messages (answers in chat acted on, never closed on the page) ----------
 
-SCHEDULED = ("Плановая проверка занятости", "Плановое перевзведение наблюдателя сети", "Плановое издание страницы обзора")
+SCHEDULED = ("плановая проверка занятости", "плановое перевзведение наблюдателя сети", "плановое издание страницы обзора",
+             "перевзведение наблюдателя сети", "проверка недельного лимита по слову владельца")   # compared case-folded
+NOT_TYPED = ("<task-notification", "<cross-session-message", "<agent-message", "[cross-session idle notice]",
+             "your claude.ai usage limit has reset", "/")   # a queued line with no origin: these are not his words
 HEAD = 40  # only this much of an owner message is shown or kept
 
 
@@ -63,6 +66,7 @@ class Said:
     id: str          # the record entry's uuid
     at: datetime
     head: str        # the first HEAD characters, on one line
+    aka: tuple[str, ...] = ()   # ids of the same words in another shape: a mark on any of them answers it
 
 
 def _text(content: object) -> str | None:
@@ -83,12 +87,13 @@ def _text(content: object) -> str | None:
 def owner_messages(lines: Iterable[str], since: datetime) -> list[Said]:
     """The owner's typed turns at or after `since`, oldest first: no reminders, notices, peers, schedules, summaries.
 
-    Two shapes: a turn of his own, or a queued_command attachment with a human origin (typed mid-turn).
+    Three shapes: a turn of his own, a queued_command attachment with a human origin (typed mid-turn), or a queue
+    enqueue line (typed mid-turn, no origin kept: machine lines are told apart by their start).
     The same words seen in both shapes within 15 minutes count once.
     """
     found: list[Said] = []
     for line in lines:
-        if '"human"' not in line:
+        if '"human"' not in line and '"enqueue"' not in line:
             continue
         try:
             r = json.loads(line)
@@ -104,19 +109,30 @@ def owner_messages(lines: Iterable[str], since: datetime) -> list[Said]:
                 and isinstance(att.get("origin"), dict) and att["origin"].get("kind") == "human":
             uid, text = str(att.get("source_uuid") or r.get("uuid")), att.get("prompt")
             text = text if isinstance(text, str) else None
+        elif r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and isinstance(r.get("content"), str):
+            uid, text = f"q-{r['timestamp']}", r["content"]
+            if text.lstrip().casefold().startswith(NOT_TYPED):
+                continue
         else:
             continue
-        if text is None or not text.strip() or "<cross-session-message" in text or text.lstrip().startswith(SCHEDULED):
+        if text is None or not text.strip() or "<cross-session-message" in text \
+                or text.lstrip().casefold().startswith(SCHEDULED):
             continue
         at = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
         head = " ".join(text.split())[:HEAD]
-        if at >= since and not any(s.head == head and abs(s.at - at) < timedelta(minutes=15) for s in found):
+        same = [k for k, s in enumerate(found) if s.head == head and abs(s.at - at) < timedelta(minutes=15)]
+        if at < since:
+            continue
+        if not same:
             found.append(Said(uid, at, head))
+        else:
+            s0 = found[same[0]]
+            found[same[0]] = Said(s0.id, s0.at, s0.head, (*s0.aka, uid))
     return sorted(found, key=lambda s: s.at)
 
 
 def unanswered(said: Sequence[Said], done_ids: set[str]) -> list[Said]:
-    return [s for s in said if s.id not in done_ids]
+    return [s for s in said if not ({s.id, *s.aka} & done_ids)]
 
 
 # ---------- what sessions send the dispatcher ----------

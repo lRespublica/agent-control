@@ -1026,6 +1026,27 @@ def test_an_owner_message_typed_mid_turn_is_asked_about_too(tmp_path: Path) -> N
     ok(tmp_path, "checked")
 
 
+
+def test_an_owner_message_kept_only_as_a_queue_line_is_found(tmp_path: Path) -> None:
+    """Typed while the dispatcher was busy, a message can be kept only as an enqueue line with no origin."""
+    owner_ready(tmp_path)
+    from datetime import datetime, timedelta, timezone
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat().replace("+00:00", "Z")
+    q = lambda text: {"type": "queue-operation", "operation": "enqueue", "timestamp": ts, "sessionId": "s", "content": text}  # noqa: E731
+    lines = [q("Удали старый скилл.\n\nНовые отчёты готовь через problem-brief"),
+             {"type": "queue-operation", "operation": "dequeue", "timestamp": ts, "sessionId": "s"},
+             q('<cross-session-message from="x" from-name="alpha">отчёт'), q("<task-notification>\n<task-id>1"),
+             q('<agent-message from="a">x'), q("[Cross-session idle notice] \"alpha\""), q("/usage"),
+             q("Your claude.ai usage limit has reset. Continue"), q("плановое издание страницы обзора: выполни")]
+    (tmp_path / "log.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+    out = run(tmp_path, "unanswered").stdout
+    assert "без отметки: 1" in out and "Удали старый скилл" in out
+    turn = {"type": "user", "uuid": "u-1", "timestamp": ts, "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "Удали старый скилл.\n\nНовые отчёты готовь через problem-brief"}}
+    ok(tmp_path, "owner-reconcile", "1", "--none", "--no-slip", "разговор")
+    (tmp_path / "log.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [*lines, turn]) + "\n")
+    assert "Удали" not in run(tmp_path, "unanswered").stdout                          # marked on the queue line: answered
+
 # ---------- the plain-user check gates a report ----------
 
 def hamster_ready(tmp: Path, feature: str = "search") -> None:
