@@ -694,6 +694,31 @@ def test_a_session_marks_its_own_start_and_end_by_the_host_clock(tmp_path: Path)
     assert t["started"] and t["ended"]
 
 
+def test_the_dispatchers_own_log_is_never_bound_to_a_task_and_is_labelled_as_the_dispatcher(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dispatcher marking a session's start with --by bound its own log to that task, and spend called it the session."""
+    import json as j
+    proj = tmp_path / "projects" / "p"
+    proj.mkdir(parents=True)
+    disp, worker = proj / "d1.jsonl", proj / "w1.jsonl"
+    from datetime import datetime, timezone
+    ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    for f, mid in ((disp, "a"), (worker, "b")):
+        f.write_text(j.dumps({"type": "assistant", "timestamp": ts, "message": {"id": mid, "model": "x", "usage": {
+            "input_tokens": 10, "output_tokens": 10}}}) + "\n")
+    timing_ready(tmp_path)
+    ok(tmp_path, "dispatcher-log", str(disp))
+    ok(tmp_path, "task", "proj-96", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "d1")
+    ok(tmp_path, "task-start", "T-1", "--by", "proj-96")
+    assert "sids" not in state(tmp_path)["timing"]["tasks"][0] or state(tmp_path)["timing"]["tasks"][0]["sids"] == []
+    s = state(tmp_path)
+    s["timing"]["tasks"][0]["sids"] = ["d1", "w1"]                    # a record from before the fix
+    (tmp_path / "state.json").write_text(json.dumps(s, ensure_ascii=False))
+    out = run(tmp_path, "usage", "--hours", "1").stdout
+    assert "dispatcher" in out and out.count("proj-96") == 1
+
+
 # ---------- detail and the timeline ----------
 
 def test_detail_is_kept_shown_in_the_full_timeline_and_never_on_the_page(tmp_path: Path) -> None:

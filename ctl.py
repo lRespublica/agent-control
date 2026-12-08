@@ -433,6 +433,18 @@ DISPATCHER_NAME = SETTINGS.dispatcher_name   # the dispatcher session's title: h
 DISPATCHER_STALE = timedelta(minutes=15)
 
 
+def dispatcher_sids(st: State) -> frozenset[str]:
+    """The dispatcher's own log ids: never a session's, whoever ran the command."""
+    return frozenset(Path(p).stem for p in st.dispatcher_logs)
+
+
+def sid_names(st: State) -> dict[str, str]:
+    """Log id → the session it belongs to: the dispatcher's logs by its name, others by the tasks that recorded them."""
+    disp = dispatcher_sids(st)
+    out = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids if sid not in disp}
+    return out | {sid: DISPATCHER_NAME for sid in disp}
+
+
 def dispatcher_paths(logs: Sequence[str]) -> list[Path]:
     """The listed files of the dispatcher's record, or the one default before any is listed."""
     return [Path(x) for x in logs] or ([DISPATCHER_LOG] if DISPATCHER_LOG else [])
@@ -1792,7 +1804,7 @@ def task_row(st: Raw, tid: str) -> dict[str, object]:
     sent, heard = [m.at for m in marks if m.kind == "sent"], [m.at for m in marks if m.kind == "heard"]
     log_bounds = {"start": min(sent).isoformat(), "end": max(heard).isoformat()} if sent and heard and max(heard) > min(sent) \
         else None
-    files = [f for sid in t.sids for f in usage.session_files(sid)]
+    files = [f for sid in set(t.sids) - dispatcher_sids(parse_state(st)) for f in usage.session_files(sid)]
     binding = "session id" if files else "session name (unreliable)"
     if not files:
         files = usage.titled_files(t.session)
@@ -1922,7 +1934,7 @@ def spend_report(st: State, since: datetime, protocol_at: datetime) -> str:
                           sorted(iv.by_model.items(), key=lambda kv: -usage.weight(kv[1]))) or "расхода нет"
         out.append(f"  {iv.end.astimezone():%H:%M} {pcts(iv.after)} | с {iv.start.astimezone():%H:%M}: {spend}")
     out += [] if len(smp) >= 2 else ["  замеров меньше двух: начало и конец не измерены (ctl.py usage-sample)"]
-    sid_name = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids}
+    sid_name = sid_names(st)
     titles = usage.titles()
     by: dict[str, list[usage.Answer]] = {}
     for x in ans:
@@ -1944,7 +1956,7 @@ def spend_report(st: State, since: datetime, protocol_at: datetime) -> str:
         if start is None or end < since:
             continue
         a, b = max(start, since), end
-        files = [f for sid in t.sids for f in usage.session_files(sid)]
+        files = [f for sid in set(t.sids) - dispatcher_sids(st) for f in usage.session_files(sid)]
         bind = "по id сессии" if files else "по заголовку сессии — НЕНАДЁЖНО"
         files = files or usage.titled_files(t.session)
         xs = usage.read_answers(files, a, b)
@@ -1974,7 +1986,7 @@ def usage_report(st: State, hours: int) -> str:
     since = now - timedelta(hours=hours)
     ans = usage.read_answers(usage.recent_files(since), since, now)
     tot = usage.cost(ans) or 1.0
-    sid_name = {sid: t.session for t in (st.timing.tasks if st.timing else ()) for sid in t.sids}
+    sid_name = sid_names(st)
     titles = usage.titles()   # a log's own title: less reliable than the id a session recorded, better than eight hex digits
     out = [f"Расход за {hours} ч (по журналам этой машины). Веса видов токенов — допущение: {dict(usage.WEIGHTS)}; "
            f"множители моделей — грубый замер, пересчёт ctl.py usage-factor: {dict(usage.MODEL_FACTOR)}",
@@ -2089,7 +2101,7 @@ def own_task(st: Raw, a: argparse.Namespace) -> Raw:
         if a.at or getattr(a, "cut", None):
             raise Refused("сессия отмечает только начало и конец, время ставят часы хоста: без --at и --cut")
         sid = os.environ.get("CLAUDE_CODE_SESSION_ID")   # binds the task to the session's log; its name is not reliable
-        if sid and sid not in cast(list[str], x.setdefault("sids", [])):
+        if sid and sid not in dispatcher_sids(parse_state(st)) and sid not in cast(list[str], x.setdefault("sids", [])):
             cast(list[str], x["sids"]).append(sid)
     return x
 
