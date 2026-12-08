@@ -1639,19 +1639,18 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
 def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> None:
     """Every incoming message is marked with one of six kinds or «off»; without a kind track refuses."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 10), ("alpha", "приняла", 5))
+    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | прогон слит", 10), ("alpha", "приняла", 5))
     assert "--kind" in refused(tmp_path, "track", "1", "--none")
     assert "invalid choice" in refused(tmp_path, "track", "1", "--none", "--kind", "chat")
-    ok(tmp_path, "track", "1", "--none", "--kind", "done")
+    ok(tmp_path, "track", "1", "--none", "--kind", "finding")
     ok(tmp_path, "track", "1", "--none", "--kind", "off")
-    assert [m["proto"] for m in state(tmp_path)["timing"]["marks"]] == ["done", "off"]
+    assert [m["proto"] for m in state(tmp_path)["timing"]["marks"]] == ["finding", "off"]
 
 
 def test_protocol_counts_kinds_per_session_and_flags_stale_cards(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "жду", 20), ("other", "НАХОДКА | x", 2000))
-    ok(tmp_path, "track", "2", "--none", "--kind", "stand")     # 1 is other's day-old message, left unmarked
-    ok(tmp_path, "track", "2", "--none", "--kind", "off")
+    ok(tmp_path, "track", "2", "--none", "--kind", "off")      # СТЕНД marks itself; 1 is other's day-old finding
     out = run(tmp_path, "protocol").stdout
     assert "alpha: за час стенд 1, вне протокола 1; за сутки стенд 1, вне протокола 1" in out
     assert "other: за час —; за сутки —; не отмечено 1" in out
@@ -1765,20 +1764,27 @@ def test_an_unread_note_older_than_an_hour_is_flagged(tmp_path: Path) -> None:
     assert "‼ alpha: запись старше 60 минут не прочитана" in out
 
 
-def test_a_headed_message_is_tracked_by_itself(tmp_path: Path) -> None:
-    """ВИД | T-N | … gives the kind and the task; only a message without such a head waits for a hand mark."""
+def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: Path) -> None:
+    """Kind from the first protocol word; РЕШЕНИЕ, СТОП, НАХОДКА and unheaded ones wait for the dispatcher's mark."""
     board_task(tmp_path)
     ok(tmp_path, "task-start", "T-1")
-    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 10), ("alpha", "СТЕНД | задача стенда | освободил", 8),
-          ("alpha", "приняла, начинаю", 5), ("alpha", "НАХОДКА | T-77 | задачи такой нет", 4))
+    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 40), ("alpha", "СТЕНД | задача стенда | освободил", 40),
+          ("alpha", "приняла, начинаю", 40), ("alpha", "КРУГ: три ответа", 40),
+          ("alpha", "РЕШЕНИЕ | T-1 | нужен выбор", 40), ("alpha", "СТОП от сессии: упёрлась", 40),
+          ("alpha", "НАХОДКА | T-77 | задачи такой нет", 40))
+    ok(tmp_path, "session", "alpha", "--about", "прогон", "--where", "идёт", "--no-code", "тест")
     left = run(tmp_path, "untracked").stdout
-    assert "прогон слит" not in left and "освободил" not in left
-    assert "приняла" in left and "T-77" in left
+    assert all(w in left for w in ("нужен выбор", "упёрлась", "T-77", "приняла"))
+    assert not any(w in left for w in ("прогон слит", "освободил", "три ответа"))
+    assert "без отметки" in refused(tmp_path, "checked")
     ok(tmp_path, "track", "1", "--none", "--kind", "off")
-    ok(tmp_path, "track", "1", "--none", "--kind", "finding")
+    for _ in range(3):
+        ok(tmp_path, "track", "1", "--none", "--kind", "finding")
+    ok(tmp_path, "checked")
     marks = {m["summary"][:6]: m for m in state(tmp_path)["timing"]["marks"]}
     assert marks["ГОТОВО"]["proto"] == "done" and marks["ГОТОВО"]["task"] == "T-1"
     assert marks["СТЕНД "]["proto"] == "stand" and "task" not in marks["СТЕНД "]
+    assert marks["КРУГ: "]["proto"] == "round"
 
 
 def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
@@ -1796,7 +1802,7 @@ def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
 
 def test_the_dispatchers_record_is_every_listed_file_once(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "ГОТОВО | T-9 | старый файл", 30), ("alpha", "приняла", 5))
+    heard(tmp_path, ("alpha", "РЕШЕНИЕ | T-9 | старый файл", 30), ("alpha", "приняла", 5))
     both = (tmp_path / "log.jsonl").read_text().splitlines()
     (tmp_path / "new.jsonl").write_text("\n".join(both) + "\n")                  # the resumed copy repeats the first record
     (tmp_path / "log.jsonl").write_text(both[0] + "\n")

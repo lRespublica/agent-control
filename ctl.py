@@ -2047,10 +2047,18 @@ def heard_kinds(st: Raw) -> dict[str, state_model.Proto]:
     return {m.id: m.proto for m in tm.marks if m.proto is not None} if tm is not None else {}
 
 
+DECIDE: frozenset[state_model.Proto] = frozenset({"decision", "stop", "finding"})   # left to the dispatcher's hand mark
+
+
+def head_kind(head: str) -> state_model.Proto | None:
+    """The protocol kind named by the message's first word: «СТОП от …», «ГОТОВО | T-1 | …»."""
+    m = re.match(r"\s*([^\s|:;,.!—-]+)", head)
+    return HEAD_KINDS.get(m.group(1).upper()) if m else None
+
+
 def heard_kind(h: reconcile.Heard, kinds: Mapping[str, state_model.Proto]) -> state_model.Proto | None:
-    """From the «ВИД | … | …» head, else from the hand mark."""
-    parts = [x.strip() for x in h.head.split("|")]
-    return (HEAD_KINDS.get(parts[0].upper()) if len(parts) >= 3 else None) or kinds.get(h.id)
+    """From the head's first word, else from the hand mark."""
+    return head_kind(h.head) or kinds.get(h.id)
 
 
 BOARD_STALE = timedelta(minutes=60)
@@ -2092,19 +2100,18 @@ def c_board(st: Raw, a: argparse.Namespace) -> None:
 
 
 def auto_track(st: Raw) -> None:
-    """A message headed «ВИД | T-N | …» marks itself: kind from the head, task when it names one that exists."""
+    """A session's message marks itself, kind from its first word, task from «ВИД | T-N | …» when that task exists;
+    a decision, stop, finding or a message outside the protocol waits for the dispatcher's hand mark."""
     if not isinstance(st.get("timing"), dict):
         return
     _, heard, done = messages(st)
     tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
     for h in heard:
-        parts = [x.strip() for x in h.head.split("|")]
-        kind = HEAD_KINDS.get(parts[0].upper()) if len(parts) >= 3 else None
-        if h.id in done or kind is None:
+        kind = head_kind(h.head)
+        if h.id in done or kind is None or kind in DECIDE:
             continue
-        named = re.fullmatch(r"T-[1-9][0-9]*", parts[1])
-        if named and parts[1] not in tasks:
-            continue                       # a task that does not exist: left for a hand mark
+        parts = [x.strip() for x in h.head.split("|")]
+        named = len(parts) >= 3 and parts[1] in tasks
         mark(st, h, parts[1] if named else None)
         lst(timing_raw(st), "marks")[-1]["proto"] = kind
 
