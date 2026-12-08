@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import Any, cast
 from datetime import datetime, timedelta
 
 GRACE = timedelta(minutes=30)  # a message older than this must be reconciled before «проверено» or a publish
@@ -21,27 +22,32 @@ class Sent:
     text: str = ''   # the message itself: compared, never stored
 
 
+def _sent(r: dict[str, Any]) -> list[Sent]:
+    """The SendMessage calls in one record entry."""
+    if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
+        return []
+    at = _at(r)
+    out: list[Sent] = []
+    for b in (r.get("message") or {}).get("content") or []:
+        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
+            inp = b.get("input") or {}
+            out.append(Sent(str(b.get("id")), at, str(inp.get("to", "")), str(inp.get("summary") or ""),
+                            str(inp.get("message") or "")))
+    return out
+
+
+def sent_since(found: Sequence[Sent], since: datetime) -> list[Sent]:
+    """The calls at or after `since`, each once (the record holds each call twice), oldest first."""
+    seen: dict[str, Sent] = {}
+    for x in found:
+        if x.at >= since:
+            seen.setdefault(x.id, x)
+    return sorted(seen.values(), key=lambda s: s.at)
+
+
 def parse_record(lines: Iterable[str], since: datetime) -> list[Sent]:
     """The dispatcher's SendMessage calls at or after `since`, oldest first; lines that are not such calls are skipped."""
-    seen: dict[str, Sent] = {}
-    for line in lines:
-        if '"SendMessage"' not in line:
-            continue
-        try:
-            r = json.loads(line)
-        except json.JSONDecodeError:
-            continue                                   # a line being written right now
-        if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
-            continue
-        at = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
-        if at < since:
-            continue
-        for b in (r.get("message") or {}).get("content") or []:
-            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
-                inp = b.get("input") or {}
-                seen.setdefault(str(b.get("id")), Sent(str(b.get("id")), at, str(inp.get("to", "")),
-                                                       str(inp.get("summary") or ""), str(inp.get("message") or "")))
-    return sorted(seen.values(), key=lambda s: s.at)
+    return sent_since(scan(lines).sent, since)
 
 
 def pending(sent: Sequence[Sent], done_ids: set[str]) -> list[Sent]:
@@ -84,51 +90,52 @@ def _text(content: object) -> str | None:
     return " ".join(parts)
 
 
+def _said(r: dict[str, Any]) -> Said | None:
+    """The owner's typed words in one record entry, if it is one of the three shapes; no reminders, peers, schedules."""
+    if not isinstance(r.get("timestamp"), str):
+        return None
+    origin, att = r.get("origin"), r.get("attachment")
+    if r.get("type") == "user" and isinstance(origin, dict) and origin.get("kind") == "human" \
+            and not r.get("isMeta") and not r.get("isCompactSummary"):
+        uid, text = str(r.get("uuid")), _text((r.get("message") or {}).get("content"))
+    elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
+            and isinstance(att.get("origin"), dict) and att["origin"].get("kind") == "human":
+        uid, text = str(att.get("source_uuid") or r.get("uuid")), att.get("prompt")
+        text = text if isinstance(text, str) else None
+    elif r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and isinstance(r.get("content"), str):
+        uid, text = f"q-{r['timestamp']}", r["content"]
+        if text.lstrip().casefold().startswith(NOT_TYPED):
+            return None
+    else:
+        return None
+    if text is None or not text.strip() or "<cross-session-message" in text \
+            or text.lstrip().casefold().startswith(SCHEDULED):
+        return None
+    return Said(uid, _at(r), " ".join(text.split())[:HEAD])
+
+
+def said_since(found: Sequence[Said], since: datetime) -> list[Said]:
+    """At or after `since`, oldest first; the same words in two shapes within 15 minutes count once, with both ids."""
+    out: list[Said] = []
+    for x in found:
+        same = [k for k, s in enumerate(out) if s.head == x.head and abs(s.at - x.at) < timedelta(minutes=15)]
+        if x.at < since:
+            continue
+        if not same:
+            out.append(x)
+        else:
+            s0 = out[same[0]]
+            out[same[0]] = Said(s0.id, s0.at, s0.head, (*s0.aka, x.id))
+    return sorted(out, key=lambda s: s.at)
+
+
 def owner_messages(lines: Iterable[str], since: datetime) -> list[Said]:
-    """The owner's typed turns at or after `since`, oldest first: no reminders, notices, peers, schedules, summaries.
+    """The owner's typed turns at or after `since`, oldest first.
 
     Three shapes: a turn of his own, a queued_command attachment with a human origin (typed mid-turn), or a queue
     enqueue line (typed mid-turn, no origin kept: machine lines are told apart by their start).
-    The same words seen in both shapes within 15 minutes count once.
     """
-    found: list[Said] = []
-    for line in lines:
-        if '"human"' not in line and '"enqueue"' not in line:
-            continue
-        try:
-            r = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(r.get("timestamp"), str):
-            continue
-        origin, att = r.get("origin"), r.get("attachment")
-        if r.get("type") == "user" and isinstance(origin, dict) and origin.get("kind") == "human" \
-                and not r.get("isMeta") and not r.get("isCompactSummary"):
-            uid, text = str(r.get("uuid")), _text((r.get("message") or {}).get("content"))
-        elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
-                and isinstance(att.get("origin"), dict) and att["origin"].get("kind") == "human":
-            uid, text = str(att.get("source_uuid") or r.get("uuid")), att.get("prompt")
-            text = text if isinstance(text, str) else None
-        elif r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and isinstance(r.get("content"), str):
-            uid, text = f"q-{r['timestamp']}", r["content"]
-            if text.lstrip().casefold().startswith(NOT_TYPED):
-                continue
-        else:
-            continue
-        if text is None or not text.strip() or "<cross-session-message" in text \
-                or text.lstrip().casefold().startswith(SCHEDULED):
-            continue
-        at = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
-        head = " ".join(text.split())[:HEAD]
-        same = [k for k, s in enumerate(found) if s.head == head and abs(s.at - at) < timedelta(minutes=15)]
-        if at < since:
-            continue
-        if not same:
-            found.append(Said(uid, at, head))
-        else:
-            s0 = found[same[0]]
-            found[same[0]] = Said(s0.id, s0.at, s0.head, (*s0.aka, uid))
-    return sorted(found, key=lambda s: s.at)
+    return said_since(scan(lines).said, since)
 
 
 def unanswered(said: Sequence[Said], done_ids: set[str]) -> list[Said]:
@@ -149,33 +156,88 @@ class Heard:
 _PEER_TAG = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\s*(.*)', re.S)
 
 
-def heard_messages(lines: Iterable[str], since: datetime) -> list[Heard]:
-    """Messages other sessions sent the dispatcher at or after `since`, oldest first.
+def _heard(r: dict[str, Any]) -> Heard | None:
+    """A message another session sent the dispatcher, in either shape: a peer turn or a queued_command attachment."""
+    if not isinstance(r.get("timestamp"), str):
+        return None
+    o, att = r.get("origin"), r.get("attachment")
+    if r.get("type") == "user" and isinstance(o, dict) and o.get("kind") == "peer":
+        mid, who, body = str(o.get("msg_id") or r.get("uuid")), str(o.get("name") or o.get("from") or "?"), \
+            str(o.get("body") or "")
+    elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
+            and (m := _PEER_TAG.match(str(att.get("prompt") or "").lstrip())):
+        mid, who, body = str(r.get("uuid")), m.group(1), m.group(2).split("</cross-session-message>")[0]
+    else:
+        return None
+    return Heard(mid, _at(r), who, " ".join(body.split())[:HEAD], " ".join(body.strip().split("\n", 1)[0].split()))
 
-    Two shapes in the record: a peer turn (between turns), or a queued_command attachment (arrived mid-turn).
-    A message seen in both shapes is kept once, by sender and opening words.
-    """
+
+def heard_since(found: Sequence[Heard], since: datetime) -> list[Heard]:
+    """At or after `since`, oldest first; a message seen in both shapes is kept once, by sender and opening words."""
     seen: dict[tuple[str, str], Heard] = {}
+    for x in found:
+        if x.at >= since and (x.who, x.head) not in seen:
+            seen[(x.who, x.head)] = x
+    return sorted(seen.values(), key=lambda s: s.at)
+
+
+def heard_messages(lines: Iterable[str], since: datetime) -> list[Heard]:
+    """Messages other sessions sent the dispatcher at or after `since`, oldest first."""
+    return heard_since(scan(lines).heard, since)
+
+
+# ---------- one pass over the record, kept between calls ----------
+
+@dataclass(frozen=True)
+class Found:
+    """Every candidate entry of the three kinds, in record order, before the time cut and the merging of duplicates."""
+    sent: tuple[Sent, ...] = ()
+    said: tuple[Said, ...] = ()
+    heard: tuple[Heard, ...] = ()
+
+    def __add__(self, o: Found) -> Found:
+        return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard)
+
+
+def _at(r: dict[str, Any]) -> datetime:
+    return datetime.fromisoformat(str(r["timestamp"]).replace("Z", "+00:00"))
+
+
+def scan(lines: Iterable[str]) -> Found:
+    """One pass: each line is read as JSON only if one of the three kinds can be in it; a half-written line is skipped."""
+    sent: list[Sent] = []
+    said: list[Said] = []
+    heard: list[Heard] = []
     for line in lines:
-        if '"peer"' not in line and "queued_command" not in line:
+        s_, o_, h_ = '"SendMessage"' in line, '"human"' in line or '"enqueue"' in line, \
+            '"peer"' in line or "queued_command" in line
+        if not (s_ or o_ or h_):
             continue
         try:
             r = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(r.get("timestamp"), str):
+        if not isinstance(r, dict):
             continue
-        o, att = r.get("origin"), r.get("attachment")
-        if r.get("type") == "user" and isinstance(o, dict) and o.get("kind") == "peer":
-            mid, who, body = str(o.get("msg_id") or r.get("uuid")), str(o.get("name") or o.get("from") or "?"), \
-                str(o.get("body") or "")
-        elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
-                and (m := _PEER_TAG.match(str(att.get("prompt") or "").lstrip())):
-            mid, who, body = str(r.get("uuid")), m.group(1), m.group(2).split("</cross-session-message>")[0]
-        else:
-            continue
-        at = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
-        head = " ".join(body.split())[:HEAD]
-        if at >= since and (who, head) not in seen:
-            seen[(who, head)] = Heard(mid, at, who, head, " ".join(body.strip().split("\n", 1)[0].split()))
-    return sorted(seen.values(), key=lambda s: s.at)
+        rd = cast(dict[str, Any], r)
+        if s_:
+            sent += _sent(rd)
+        if o_ and (x := _said(rd)):
+            said.append(x)
+        if h_ and (y := _heard(rd)):
+            heard.append(y)
+    return Found(tuple(sent), tuple(said), tuple(heard))
+
+
+def found_to_json(f: Found) -> dict[str, list[list[object]]]:
+    def row(x: Sent | Said | Heard) -> list[object]:
+        return [x.at.isoformat() if isinstance(v, datetime) else list(v) if isinstance(v, tuple) else v
+                for v in (getattr(x, k.name) for k in fields(x))]
+    return {"sent": [row(x) for x in f.sent], "said": [row(x) for x in f.said], "heard": [row(x) for x in f.heard]}
+
+
+def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
+    t = datetime.fromisoformat
+    return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
+                 tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
+                 tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]))

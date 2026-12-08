@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import fcntl
 import json
@@ -15,7 +16,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import chronicle
 import digest
@@ -454,14 +455,61 @@ def dispatcher_files(st: Raw) -> list[Path]:
     return dispatcher_paths(cast(list[str], st.get("dispatcher_logs") or []))
 
 
-def dispatcher_lines(st: Raw) -> list[str]:
-    """Every listed file's lines; a record repeated in a resumed copy is counted once by the parsers' own ids."""
-    out: list[str] = []
-    for f in dispatcher_files(st):
-        try:
-            out += f.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError as e:
-            raise Refused(f"запись сессии диспетчера недоступна ({f}): {e.strerror}") from e
+FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
+TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
+_found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
+
+
+def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
+    """What one record file holds: the cached part if the file still starts with the bytes it was read from, plus the rest."""
+    try:
+        stt = f.stat()
+        key = (str(f), stt.st_ino, stt.st_size, stt.st_mtime_ns)
+        if key in _found:
+            return _found[key]
+        with f.open("rb") as h:
+            c = cache.get(str(f))
+            off, old = 0, reconcile.Found()
+            if isinstance(c, dict) and c.get("ino") == stt.st_ino and isinstance(c.get("offset"), int) \
+                    and 0 < cast(int, c["offset"]) <= stt.st_size:
+                o = cast(int, c["offset"])
+                h.seek(max(0, o - TAIL))
+                if hashlib.sha1(h.read(o - max(0, o - TAIL))).hexdigest() == c.get("tail"):
+                    off, old = o, reconcile.found_from_json(cast(dict[str, list[list[Any]]], c["found"]))
+            h.seek(off)
+            new = h.read()
+    except OSError as e:
+        raise Refused(f"запись сессии диспетчера недоступна ({f}): {e.strerror}") from e
+    end = new.rfind(b"\n") + 1   # a line still being written waits for the next call
+    got = old + reconcile.scan(new[:end].decode("utf-8", errors="replace").splitlines())
+    if end == 0 and off > 0:   # nothing new: the cached entry stands as it is
+        _found[key] = got
+        return got
+    off += end
+    with f.open("rb") as h:
+        h.seek(max(0, off - TAIL))
+        tail = hashlib.sha1(h.read(off - max(0, off - TAIL))).hexdigest()
+    cache[str(f)] = {"ino": stt.st_ino, "offset": off, "tail": tail, "found": reconcile.found_to_json(got)}
+    _found[key] = got
+    return got
+
+
+def dispatcher_found(st: Raw) -> reconcile.Found:
+    """Everything the parsers need from the listed record files, reading only what was added since the last call."""
+    files = dispatcher_files(st)
+    try:
+        cache = cast(dict[str, Raw], json.loads(FOUND_CACHE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        cache = {}
+    entries = {k: id(v) for k, v in cache.items()}
+    out = reconcile.Found()
+    for f in files:
+        out = out + record_found(f, cache)
+    kept = {k: v for k, v in cache.items() if k in {str(f) for f in files}}
+    if {k: id(v) for k, v in kept.items()} != entries:   # an entry was rewritten, added or dropped
+        tmp = FOUND_CACHE.with_suffix(f".{os.getpid()}.tmp")   # no lock on reads: each writer its own temp file
+        tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, FOUND_CACHE)
     return out
 
 
@@ -497,7 +545,7 @@ def sent_since(st: Raw) -> tuple[list[reconcile.Sent], set[str]]:
     r = st.get("reconciled")
     if not isinstance(r, dict):
         raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
-    sent = reconcile.parse_record(dispatcher_lines(st), datetime.fromisoformat(cast(str, r["since"])))
+    sent = reconcile.sent_since(dispatcher_found(st).sent, datetime.fromisoformat(cast(str, r["since"])))
     return sent, {cast(str, x["id"]) for x in cast(list[Raw], r["items"])}
 
 
@@ -516,7 +564,7 @@ def owner_since(st: Raw) -> tuple[list[reconcile.Said], set[str]]:
     if not isinstance(r, dict):
         raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
     since = cast(Raw, ck)["at"] if isinstance(ck, dict) else cast(Raw, r)["since"]
-    said = reconcile.owner_messages(dispatcher_lines(st), datetime.fromisoformat(cast(str, since)))
+    said = reconcile.said_since(dispatcher_found(st).said, datetime.fromisoformat(cast(str, since)))
     o = st.get("owner_reconciled")
     return said, {cast(str, x["id"]) for x in lst(cast(Raw, o), "items")} if isinstance(o, dict) else set()
 
@@ -752,8 +800,8 @@ def messages(st: Raw) -> tuple[list[reconcile.Sent], list[reconcile.Heard], set[
     """The dispatcher's sent messages and the sessions' messages since the deadlines start, and the marked ids."""
     t = timing_raw(st)
     since = datetime.fromisoformat(cast(str, t["since"]))
-    lines = dispatcher_lines(st)
-    return (reconcile.parse_record(lines, since), reconcile.heard_messages(lines, since),
+    found = dispatcher_found(st)
+    return (reconcile.sent_since(found.sent, since), reconcile.heard_since(found.heard, since),
             {cast(str, x["id"]) for x in lst(t, "marks")})
 
 
@@ -2776,6 +2824,11 @@ def print_setting(key: str) -> int:
     return 0
 
 
+READ_ONLY = frozenset({"check", "digest", "unrecorded", "unanswered", "tick-status", "incoming", "dispatcher-scratch",
+                       "untracked", "asks", "usage", "spend", "handover", "rulings", "slips", "rounds", "questions",
+                       "protocol", "deferred", "chronicle", "tracker", "show"})   # print and return before any write
+
+
 def main(argv: list[str]) -> int:
     a = parser().parse_args(argv)
     if a.cmd == "setting":   # neither reads the state: a watcher asks every few minutes and needs no lock
@@ -2788,10 +2841,13 @@ def main(argv: list[str]) -> int:
         print(week[0])
         return 0
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE.with_suffix(".lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    pre = load() if a.cmd in READ_ONLY or (a.cmd == "board" and not a.read) else None
+    free = pre is not None and pre.get("version") not in (5, 6, 7)   # the file is replaced whole: a reader sees one version
+    with contextlib.nullcontext() if free else open(STATE.with_suffix(".lock"), "w") as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            st = load()
+            st = pre if free and pre is not None else load()
             if a.cmd != "migrate" and st.get("version") in (5, 6, 7):
                 migrate(st)  # under the lock: the version moves with the first command, no window of refusals
             if a.cmd == "migrate":
@@ -2995,6 +3051,7 @@ def main(argv: list[str]) -> int:
         except (ParseError, Refused, json.JSONDecodeError) as e:
             print(f"ОТКАЗ: {e}", file=sys.stderr)
             return 2
+        assert not free, f"{a.cmd}: команда без замка дошла до записи состояния"
         if STATE.exists():  # state.json is not in git (a stash once wiped records): one copy an hour, two days kept
             snap = STATE.parent / "backups" / f"state-{datetime.now():%Y%m%d-%H}.json"
             if not snap.exists():

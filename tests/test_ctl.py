@@ -15,7 +15,11 @@ from state_model import ParseError, empty_state, parse_state  # noqa: E402
 
 
 def run(tmp: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "CONTROL_STATE": str(tmp / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp / "log.jsonl"),
+    return subprocess.run([sys.executable, str(HERE / "ctl.py"), *args], env=ctl_env(tmp), capture_output=True, text=True)
+
+
+def ctl_env(tmp: Path) -> dict[str, str]:
+    return {**os.environ, "CONTROL_STATE": str(tmp / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp / "log.jsonl"),
            "CONTROL_DIGEST": str(tmp / "DECISIONS.md"),
            "CONTROL_TRACKER": str(tmp / "tracker.md"), "CONTROL_CHRONICLE": str(tmp / "CHRONICLE.md"),
            "CONTROL_QUESTIONS": str(tmp / "QUESTIONS.md"), "CONTROL_HAMSTER_DIR": str(tmp / "hamster"),
@@ -23,7 +27,6 @@ def run(tmp: Path, *args: str) -> subprocess.CompletedProcess[str]:
            "CONTROL_VM_TOOL": str(tmp / "vmtool") if (tmp / "vmtool").exists() else "false",
            "CONTROL_PROJECTS": str(tmp / "projects"), "CONTROL_USAGE_LOG": str(tmp / "usage.jsonl"),
            "CONTROL_SEED": "7"}   # the lot is drawn with a fixed seed: a test gets the same questions every run   # never the real code host from a test
-    return subprocess.run([sys.executable, str(HERE / "ctl.py"), *args], env=env, capture_output=True, text=True)
 
 
 def state(tmp: Path) -> dict:
@@ -2355,3 +2358,45 @@ def test_a_dispatcher_window_reopened_under_a_numbered_title_is_still_found(tmp_
     (tmp_path / "reopened.jsonl").write_text(json.dumps({"type": "custom-title", "customTitle": "dispatcher (2)"}) + "\n")
     out = run(tmp_path, "protocol").stdout
     assert "‼ журнал диспетчера устарел" in out and "reopened.jsonl" in out
+
+
+# ---------- speed: the record is read once, readers take no lock ----------
+
+def test_a_reading_command_runs_while_another_holds_the_lock_and_a_writing_one_waits(tmp_path: Path) -> None:
+    import fcntl
+    owner_ready(tmp_path)
+    (tmp_path / "log.jsonl").write_text("")
+    with open(tmp_path / "state.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for cmd in ("slips", "unanswered", "rulings"):
+            r = run_timed(tmp_path, 15, cmd)
+            assert r is not None and r.returncode == 0, cmd
+        assert run_timed(tmp_path, 3, "session", "proj-96", "--where", "ждёт замка") is None       # a writer waits
+
+
+def run_timed(tmp: Path, secs: float, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run([sys.executable, str(HERE / "ctl.py"), *args], env=ctl_env(tmp), capture_output=True,
+                              text=True, timeout=secs)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def test_the_record_is_read_from_where_the_last_call_stopped_and_again_when_replaced(tmp_path: Path) -> None:
+    owner_ready(tmp_path)
+    from datetime import timedelta, timezone
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat().replace("+00:00", "Z")
+    said = lambda u, t: json.dumps({"type": "user", "uuid": u, "timestamp": ts, "origin": {"kind": "human"},  # noqa: E731
+                                    "message": {"role": "user", "content": t}}, ensure_ascii=False) + "\n"
+    log = tmp_path / "log.jsonl"
+    log.write_text(said("u-1", "Первое слово владельца") + '{"type": "user", "origin": {"kind": "hum')   # half-written
+    assert "без отметки: 1" in run(tmp_path, "unanswered").stdout
+    cache = json.loads((tmp_path / "dispatcher-cache.json").read_text())
+    assert cache[str(log)]["offset"] == len(said("u-1", "Первое слово владельца").encode())   # stops before the half line
+    with log.open("a") as h:
+        h.write('an"}}\n' + said("u-2", "Второе слово владельца"))
+    out = run(tmp_path, "unanswered").stdout
+    assert "Первое" in out and "Второе" in out and "без отметки: 2" in out
+    log.write_text(said("u-3", "Совсем другой журнал, длиннее прежнего, другие слова") * 3)        # same file, new bytes
+    out = run(tmp_path, "unanswered").stdout
+    assert "Первое" not in out and "Совсем другой" in out and "без отметки: 1" in out
