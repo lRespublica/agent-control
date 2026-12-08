@@ -450,10 +450,20 @@ class Answer:
 
 
 @dataclass(frozen=True)
+class UserCheck:
+    """The plain-user check's verdict on a gated feature's task, taken before its review or merge record."""
+    verdict: str
+    at: datetime
+    review_at: datetime
+
+
+@dataclass(frozen=True)
 class Accepted:
     at: datetime
     answers: tuple[Answer, ...]
     stale: str | None = None   # closed without acceptance: its session is gone and nothing is left to accept; why
+    feature: str | None = None          # None: off the features, or accepted before the rule
+    user_check: UserCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -1277,8 +1287,19 @@ def _answers(v: object, w: str) -> tuple[Answer, ...]:
 
 
 def _accepted(v: object, w: str) -> Accepted:
-    a = _obj(v, w, {"at", "answers"}, {"stale"})
-    return Accepted(_time(a["at"], f"{w}.at"), _answers(a["answers"], f"{w}.answers"), _opt_str(a, "stale", w))
+    a = _obj(v, w, {"at", "answers"}, {"stale", "feature", "user_check"})
+    uc = None
+    if "user_check" in a:
+        u = _obj(a["user_check"], f"{w}.user_check", {"verdict", "at", "review_at"})
+        uc = UserCheck(_lit(u["verdict"], f"{w}.user_check.verdict", VERDICTS), _time(u["at"], f"{w}.user_check.at"),
+                       _time(u["review_at"], f"{w}.user_check.review_at"))
+        if uc.at >= uc.review_at:
+            raise ParseError(f"{w}.user_check: проверка глазами пользователя после ревью или слияния")
+    feature = _opt_str(a, "feature", w)
+    if feature in GATED and uc is None:
+        raise ParseError(f"{w}: задача на {feature} принята без проверки глазами пользователя")
+    return Accepted(_time(a["at"], f"{w}.at"), _answers(a["answers"], f"{w}.answers"), _opt_str(a, "stale", w),
+                    feature, uc)
 
 
 def _slow(v: object, w: str) -> SlowNamed | SlowNotAsked:

@@ -799,7 +799,7 @@ def timing_holes(st: Raw) -> list[str]:
     holes += [f"{t.id} ({t.session}): оценка истекла в {timing.deadline(t):%H:%M}, а факта нет — ctl.py task-done "
               f"{t.id} или task-more {t.id} --minutes N --why …" for t in timing.overrun(tm.tasks, now)]
     holes += [f"{t.id} ({t.session}): закончена в {t.phase.ended.astimezone():%H:%M}, приёмки нет — ctl.py task-accept "
-              f"{t.id} --answer Q-N «…» | --na Q-N «не применимо: …»" for t in tm.tasks
+              f"{t.id} --feature Ф | --no-feature --answer Q-N «…» | --na Q-N «не применимо: …»" for t in tm.tasks
               if isinstance(t.phase, timing.Finished) and t.answers is not None and t.accepted is None
               and now - t.phase.ended > reconcile.GRACE]
     holes += [f"{t.id} ({t.session}): шаг {k} отмечен, а сверки по ходу после него нет — ctl.py checkin {t.id} --step {k} "
@@ -1319,9 +1319,26 @@ def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
             raise Refused("--stale: нужно --why «почему принимать уже нечего»")
         x["accepted"] = {"at": when(a.at), "answers": [], "stale": a.stale_why}
         return
+    if a.feature is None and not a.no_feature:
+        raise Refused("скажи, к какой функции задача: --feature ФУНКЦИЯ или --no-feature")
     given = answers_from(a)
     need(st, "accept", given, f"приёмка {a.id}")
-    x["accepted"] = {"at": when(a.at), "answers": given}
+    item: Raw = {"at": when(a.at), "answers": given}
+    check = (a.user_check, a.user_check_at, a.review_at)
+    if a.feature in GATED:
+        if None in check:
+            raise Refused(f"задача на {a.feature}: нужна проверка глазами пользователя — --user-check ВЕРДИКТ "
+                          "--user-check-at ВРЕМЯ, и --review-at ВРЕМЯ записи о ревью или слиянии")
+        at, review = when(a.user_check_at), when(a.review_at)
+        if datetime.fromisoformat(at) >= datetime.fromisoformat(review):
+            raise Refused(f"проверка глазами пользователя в {at} — после слияния (ревью или слияние в {review}): "
+                          "её делают до ревью")
+        item["user_check"] = {"verdict": a.user_check, "at": at, "review_at": review}
+    elif check != (None, None, None):
+        raise Refused(f"проверка глазами пользователя нужна только задачам на {', '.join(sorted(GATED))}")
+    if a.feature is not None:
+        item["feature"] = a.feature
+    x["accepted"] = item
     if a.msg:
         mark(st, pick(untracked(st), a.msg), a.id)
 
@@ -2665,6 +2682,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
     s.add_argument("--stale", action="store_true", help="сессии уже нет и принимать нечего: закрыть с причиной --why")
     s.add_argument("--why", dest="stale_why")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--feature", choices=tuple(FEATURES), help="функция задачи; на " + ", ".join(sorted(GATED))
+                   + " — только с проверкой глазами пользователя")
+    g.add_argument("--no-feature", action="store_true", help="задача не к функции продукта")
+    s.add_argument("--user-check", choices=("ok", "not_ok", "not_applicable"), help="вердикт проверки глазами пользователя")
+    s.add_argument("--user-check-at", help="когда вердикт получен, ЧЧ:ММ или ISO")
+    s.add_argument("--review-at", help="время записи о ревью или слиянии, ЧЧ:ММ или ISO")
     s = cmd("report", "отчёт сессии по функции для владельца; печатает P-N")
     s.add_argument("session")
     s.add_argument("--feature", required=True, choices=tuple(FEATURES), help="; ".join(f"{k} — {v}" for k, v in FEATURES.items()))

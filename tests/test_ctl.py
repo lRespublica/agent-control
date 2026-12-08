@@ -927,9 +927,42 @@ def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> No
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
     assert "приёмки нет" in refused(tmp_path, "checked")
-    assert "Q-4" in refused(tmp_path, "task-accept", "T-1", "--answer", "Q-1", "на настоящих данных")
-    ok(tmp_path, "task-accept", "T-1", "--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
+    assert "Q-4" in refused(tmp_path, "task-accept", "T-1", "--no-feature", "--answer", "Q-1", "на настоящих данных")
+    ok(tmp_path, "task-accept", "T-1", "--no-feature", "--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
     ok(tmp_path, "checked")
+
+
+def test_a_task_on_a_gated_feature_is_accepted_only_after_the_user_check_before_merge(tmp_path: Path) -> None:
+    """The plain-user verdict (word and time) is required, and it must come before the review or merge record."""
+    questions_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
+       "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
+    ok(tmp_path, "task-start", "T-1", "--at", ago(75))
+    ok(tmp_path, "task-done", "T-1", "--at", ago(45))
+    ans = ("--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
+    refused(tmp_path, "task-accept", "T-1", *ans)                                     # feature or none must be said
+    assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans)
+    assert "глазами пользователя" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
+                                              "--user-check", "ok", "--review-at", ago(10))
+    assert "после слияния" in refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans,
+                                       "--user-check", "ok", "--user-check-at", ago(5), "--review-at", ago(10))
+    refused(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "fine",
+            "--user-check-at", ago(20), "--review-at", ago(10))
+    ok(tmp_path, "task-accept", "T-1", "--feature", "search", *ans, "--user-check", "ok",
+       "--user-check-at", ago(20), "--review-at", ago(10))
+    acc = state(tmp_path)["timing"]["tasks"][0]["accepted"]
+    assert acc["feature"] == "search" and acc["user_check"]["verdict"] == "ok"
+
+
+def test_a_task_off_the_gated_features_needs_no_user_check(tmp_path: Path) -> None:
+    questions_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--slow-spots-none", "тест", "--answer", "Q-2", "x",
+       "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
+    ok(tmp_path, "task-start", "T-1", "--at", ago(75))
+    ok(tmp_path, "task-done", "T-1", "--at", ago(45))
+    ans = ("--answer", "Q-1", "x", "--na", "Q-4", "не применимо: видел сам")
+    refused(tmp_path, "task-accept", "T-1", "--no-feature", *ans, "--user-check", "ok")   # a check where none is due: a mix-up
+    ok(tmp_path, "task-accept", "T-1", "--no-feature", *ans)
 
 
 def test_a_report_needs_acceptance_answers_and_a_real_answer_to_what_was_tested(tmp_path: Path) -> None:
@@ -1029,7 +1062,7 @@ def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) 
        "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(70))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
-    assert "не принимается" in refused(tmp_path, "task-accept", "T-1", "--answer", "Q-1", "x", "--na", "Q-4", "не видел",
+    assert "не принимается" in refused(tmp_path, "task-accept", "T-1", "--no-feature", "--answer", "Q-1", "x", "--na", "Q-4", "не видел",
                                         "--answer", "Q-5", "нет")
     assert "не принимается" in refused(tmp_path, "report-read", "P-1", "--returned", "ок", "--answer", "Q-1", "x",
                                         "--na", "Q-4", "не применимо")
