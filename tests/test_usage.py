@@ -76,7 +76,8 @@ def test_a_finished_task_gets_a_row_measured_from_its_sessions_log(tmp_path: Pat
     logs(tmp_path)
     good(tmp_path, "session", "alpha", "--about", "a", "--where", "b")
     good(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
-    good(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
+    good(tmp_path, "ruling", "Делай", "--area", "agents", "--about", "о прогоне: какая сессия гоняет")
+    good(tmp_path, "task", "alpha", "--ruling", "R-1", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
     good(tmp_path, "task-start", "T-1", "--by", "alpha", CLAUDE_CODE_SESSION_ID=SID)
     st = json.loads((tmp_path / "state.json").read_text())
     assert st["timing"]["tasks"][0]["sids"] == [SID]
@@ -96,7 +97,8 @@ def test_a_task_marked_by_the_dispatcher_is_bound_by_name_and_says_so(tmp_path: 
     logs(tmp_path)
     good(tmp_path, "session", "alpha", "--about", "a", "--where", "b")
     good(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
-    good(tmp_path, "task", "alpha", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
+    good(tmp_path, "ruling", "Делай", "--area", "agents", "--about", "о прогоне: какая сессия гоняет")
+    good(tmp_path, "task", "alpha", "--ruling", "R-1", "--what", "Прогон", "--minutes", "40", "--basis", "x", "--slow-spots-none", "тест")
     good(tmp_path, "task-start", "T-1")
     good(tmp_path, "task-done", "T-1")
     row = log_rows(tmp_path, "task")[0]

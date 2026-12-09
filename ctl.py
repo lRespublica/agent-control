@@ -334,6 +334,9 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
             raise Refused("решение о слиянии: --pr N — какая работа вливается")
         merge_gate(st, a.pr)
         item["pr"] = a.pr
+    stand_deferral_gate(st, a)
+    if a.pr is not None:
+        item["pr"] = a.pr
     if a.undo_how:
         item["undo_how"] = a.undo_how
     if a.by:
@@ -395,6 +398,77 @@ def merge_gate(st: Raw, pr: int) -> None:
     if runs[-1].sha != d["headRefOid"]:
         raise Refused(f"полный набор работы {pr} прошёл на {runs[-1].sha[:9]}, а голова теперь "
                       f"{cast(str, d['headRefOid'])[:9]}: нужен прогон на нынешней голове")
+
+
+STAND_WORD = re.compile(r"стенд", re.IGNORECASE)
+DEFER_WORD = re.compile(r"отлож|отклад|сня|снят|сним|не выда|перенос|позже|подожд", re.IGNORECASE)
+CHECKS_WORD = re.compile(r"провер|тест|\bCI\b|красн", re.IGNORECASE)
+STAND_WAIT_MAX = timedelta(hours=1)
+
+
+def stand_deferral_gate(st: Raw, a: argparse.Namespace) -> None:
+    """A stand window is not put off over red checks unless the session said the server fails on that path."""
+    text = f"{a.what} {a.why}"
+    if not (STAND_WORD.search(text) and DEFER_WORD.search(text) and CHECKS_WORD.search(a.why)):
+        return
+    if a.pr is None:
+        raise Refused("окно стенда откладывается из-за проверок: --pr N — на какой работе красное")
+    rc = [r for r in parse_state(st).red_causes if r.pr == a.pr]
+    if not rc:
+        raise Refused(f"по работе {a.pr} нет ответа сессии «падает сервер на этом пути или только тесты»: спроси её, "
+                      f"затем ctl.py red-cause {a.pr} --msg ЧЧ:ММ --server | --tests-only")
+    if rc[-1].verdict == "tests":
+        raise Refused(f"на работе {a.pr} красное только в тестах ({rc[-1].who}, {rc[-1].at.astimezone():%H:%M}): "
+                      "проход на настоящем продукте из-за этого не откладывается")
+
+
+def c_red_cause(st: Raw, a: argparse.Namespace) -> None:
+    if a.server == a.tests_only:
+        raise Refused("одно из двух: --server (падает сервер на этом пути) или --tests-only (падают только тесты)")
+    heard = messages(st)[1]
+    hit = [h for h in heard if a.msg in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]
+    if len(hit) != 1:
+        raise Refused(f"--msg {a.msg}: сообщений сессий в это время {len(hit)}, нужно ровно одно (ЧЧ:ММ:СС из ctl.py untracked)")
+    h = hit[0]
+    cast(list[Raw], st.setdefault("red_causes", [])).append(
+        {"pr": a.pr, "verdict": "server" if a.server else "tests", "msg": h.id, "who": h.who, "at": now_iso()})
+
+
+STAND_WHY_FLAGS: Mapping[str, state_model.StandWhy] = {"memory": "memory", "server": "server", "owner-word": "owner_word"}
+
+
+def stand_holes(st: Raw) -> list[str]:
+    """A session's stand task running over an hour with no window and no recorded reason within the hour."""
+    s = parse_state(st)
+    if s.timing is None:
+        return []
+    now = datetime.now().astimezone()
+    out = []
+    for t in s.timing.tasks:
+        if not isinstance(t.phase, timing.Running) or t.phase.started is None or not STAND_WORD.search(t.what):
+            continue
+        if any(w.session == t.session and w.at >= t.phase.started for w in s.stand_windows):
+            continue
+        last = max([t.phase.started, *(w.at for w in s.stand_waits if w.task == t.id)])
+        if now - last > STAND_WAIT_MAX:
+            out.append(f"{t.id} ({t.session}) ждёт окна стенда {timing.minutes(now - t.phase.started)} мин: выдай окно "
+                       f"или ctl.py stand-wait {t.id} --why {' | '.join(STAND_WHY_FLAGS)}")
+    return out
+
+
+def c_stand_wait(st: Raw, a: argparse.Namespace) -> None:
+    x = task_raw(st, a.task)
+    why = STAND_WHY_FLAGS[a.why]
+    if (why == "owner_word") != (a.ruling is not None):
+        raise Refused("--ruling R-N — только и обязательно при --why owner-word")
+    if why == "owner_word":
+        live_ruling(st, cast(str, a.ruling))
+    if why == "server" and not any(r.who == x["session"] and r.verdict == "server" for r in parse_state(st).red_causes):
+        raise Refused(f"«сервер»: от {x['session']} нет записанного ответа, что падает сервер — ctl.py red-cause N --msg … --server")
+    item: Raw = {"task": a.task, "why": why, "at": now_iso()}
+    if a.ruling:
+        item["ruling"] = a.ruling
+    cast(list[Raw], st.setdefault("stand_waits", [])).append(item)
 
 
 def c_forget(st: Raw, a: argparse.Namespace) -> None:
@@ -934,7 +1008,7 @@ def other_holes(st: Raw) -> list[str]:
     now = datetime.now().astimezone()
     holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
     holes += stale_cards(st) + behind.holes(parse_state(st), now) + redchecks.holes(parse_state(st), now)
-    holes += told_holes(st)
+    holes += told_holes(st) + stand_holes(st)
     rs = parse_state(st).rounds
     if rs is not None and rounds.due(rs):
         holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
@@ -2157,6 +2231,8 @@ def entered(st: Raw) -> None:
     no_unanswered(st)
     no_timing_holes(st)
     no_stale_cards(st)
+    if sh := stand_holes(st):
+        raise Refused(f"окно стенда не выдано больше часа: {len(sh)}; первое — {sh[0]}")
     if th := told_holes(st):
         raise Refused(f"сообщений владельцу без вида: {len(th)}; первое — {th[0]}")
     bh = behind.holes(parse_state(st), datetime.now().astimezone())
@@ -2537,7 +2613,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "owner-told": c_owner_told, "owner-untold": c_owner_untold, "full-run": c_full_run,
+    "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "owner-untold": c_owner_untold, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -2639,6 +2715,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--kind", choices=tuple(TOLD_FLAGS))
     s.add_argument("--ask", help="A-N: запрос, который сообщение открывает (только с --kind new-ask)")
     cmd("owner-untold", "сообщения владельцу без вида, по порядку")
+    s = cmd("red-cause", "ответ сессии по красному на работе: падает сервер на этом пути или только тесты")
+    s.add_argument("pr", type=int)
+    s.add_argument("--msg", required=True, help="ЧЧ:ММ или ЧЧ:ММ:СС сообщения сессии с этим ответом")
+    s.add_argument("--server", action="store_true", help="падает сервер на этом пути")
+    s.add_argument("--tests-only", action="store_true", help="падают только тесты")
+    s = cmd("stand-wait", "почему задача на стенд ждёт окна больше часа")
+    s.add_argument("task")
+    s.add_argument("--why", required=True, choices=tuple(STAND_WHY_FLAGS))
+    s.add_argument("--ruling", help="R-N: слово владельца (с --why owner-word)")
     s = cmd("full-run", "полный набор проверок работы прошёл на её нынешней голове: читается с хоста кода")
     s.add_argument("pr", type=int)
     s = cmd("close", "закрыть пункт для владельца", at=True)

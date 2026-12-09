@@ -2499,3 +2499,31 @@ def test_a_merge_waits_for_the_full_set_on_the_head(tmp_path: Path) -> None:
     fake_gh(tmp_path, ["app/main.py"], "ccc333", [], [])
     ok(tmp_path, *merge[:6], "Влить работу 8", *merge[7:], "--pr", "8")      # no integration tests changed: no full set
     assert state(tmp_path)["decisions"][0]["pr"] == 8
+
+
+def test_a_stand_window_is_not_put_off_over_red_tests_alone(tmp_path: Path) -> None:
+    """R-407, fourth: red checks put a stand pass off only when the session said the server fails on that path."""
+    timing_ready(tmp_path)
+    heard(tmp_path, ("alpha", "ГОТОВО | красное | падают только тесты, сервер цел", 10),
+          ("alpha", "СТОП | красное | падает сервер на шаге формы", 5))
+    from datetime import datetime, timedelta
+    at = lambda m: (datetime.now().astimezone() - timedelta(minutes=m)).strftime("%H:%M")  # noqa: E731
+    defer = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "Окно стенда для alpha отложено",
+             "--why", "красные проверки на работе", "--undo", "yes")
+    assert "--pr N" in refused(tmp_path, *defer)
+    assert "нет ответа сессии" in refused(tmp_path, *defer, "--pr", "7")
+    assert "ровно одно" in refused(tmp_path, "red-cause", "7", "--msg", "00:00", "--tests-only")
+    ok(tmp_path, "red-cause", "7", "--msg", at(10), "--tests-only")
+    assert "только в тестах" in refused(tmp_path, *defer, "--pr", "7")
+    ok(tmp_path, "red-cause", "7", "--msg", at(5), "--server")
+    ok(tmp_path, *defer, "--pr", "7")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Проход формы на стенде",
+       "--minutes", "200", "--basis", "x", "--at", ago(90))
+    ok(tmp_path, "task-start", "T-1", "--at", ago(80))
+    (tmp_path / "log.jsonl").write_text("")
+    assert "окна стенда" in run(tmp_path, "untracked").stdout
+    assert "окно стенда не выдано больше часа" in refused(tmp_path, "checked")
+    assert "R-N" in refused(tmp_path, "stand-wait", "T-1", "--why", "owner-word")
+    refused(tmp_path, "stand-wait", "T-1", "--why", "pause")
+    ok(tmp_path, "stand-wait", "T-1", "--why", "server")
+    assert "окна стенда" not in run(tmp_path, "untracked").stdout

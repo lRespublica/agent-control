@@ -901,6 +901,33 @@ class State:
     stand_windows: tuple[StandWindow, ...] = ()
     full_runs: tuple[FullRun, ...] = ()
     owner_told: OwnerTold | None = None
+    red_causes: tuple[RedCause, ...] = ()
+    stand_waits: tuple[StandWait, ...] = ()
+
+
+# Red checks on a work: does the server fail on that path, or only the tests (the session's answer, by its message).
+RedVerdict = Literal["server", "tests"]
+RED_VERDICTS: tuple[RedVerdict, ...] = ("server", "tests")
+# Why a session's stand task waits for its window over an hour: a closed set.
+StandWhy = Literal["memory", "server", "owner_word"]
+STAND_WHYS: tuple[StandWhy, ...] = ("memory", "server", "owner_word")
+
+
+@dataclass(frozen=True)
+class RedCause:
+    pr: int
+    verdict: RedVerdict
+    msg: str      # the session's message it was taken from
+    who: str
+    at: datetime
+
+
+@dataclass(frozen=True)
+class StandWait:
+    task: str
+    why: StandWhy
+    at: datetime
+    ruling: str | None   # only with owner_word
 
 
 @dataclass(frozen=True)
@@ -1174,7 +1201,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1219,7 +1246,9 @@ def parse_state(raw: object) -> State:
                _tick(d["tick"]) if "tick" in d else None,
                items("stand_windows", _stand_window) if "stand_windows" in d else (),
                items("full_runs", _full_run) if "full_runs" in d else (),
-               _owner_told(d["owner_told"]) if "owner_told" in d else None)
+               _owner_told(d["owner_told"]) if "owner_told" in d else None,
+               items("red_causes", _red_cause) if "red_causes" in d else (),
+               items("stand_waits", _stand_wait) if "stand_waits" in d else ())
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1665,6 +1694,21 @@ def _full_run(v: object, w: str) -> FullRun:
     d = _obj(v, w, {"pr", "sha", "at", "checks"})
     return FullRun(_int(d["pr"], f"{w}.pr", 1), _str(d["sha"], f"{w}.sha"), _time(d["at"], f"{w}.at"),
                    _int(d["checks"], f"{w}.checks", 1))
+
+
+def _red_cause(v: object, w: str) -> RedCause:
+    d = _obj(v, w, {"pr", "verdict", "msg", "who", "at"})
+    return RedCause(_int(d["pr"], f"{w}.pr", 1), _lit(d["verdict"], f"{w}.verdict", RED_VERDICTS),
+                    _str(d["msg"], f"{w}.msg"), _str(d["who"], f"{w}.who"), _time(d["at"], f"{w}.at"))
+
+
+def _stand_wait(v: object, w: str) -> StandWait:
+    d = _obj(v, w, {"task", "why", "at"}, {"ruling"})
+    why = _lit(d["why"], f"{w}.why", STAND_WHYS)
+    if (why == "owner_word") != ("ruling" in d):
+        raise ParseError(f"{w}: решение владельца R-N бывает только и обязательно при owner_word")
+    return StandWait(_id(d["task"], f"{w}.task", TASK_ID), why, _time(d["at"], f"{w}.at"),
+                     _id(d["ruling"], f"{w}.ruling", RULING_ID) if "ruling" in d else None)
 
 
 def _owner_told(v: object) -> OwnerTold:
