@@ -1123,7 +1123,8 @@ def other_holes(st: Raw) -> list[str]:
 
 
 TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
-                                                  "answer": "answer", "silence": "silence", "slip": "slip", "done": "done"}
+                                                  "answer": "answer", "silence": "silence", "slip": "slip", "done": "done",
+                                                  "round": "round"}
 TOLD_ARGS: Mapping[str, state_model.ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "msg": "stopped",
                                                  "limit": "stopped", "task": "done"}   # each flag belongs to one kind
 SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
@@ -1163,7 +1164,7 @@ def told_view(st: Raw, s: State) -> tuple[list[state_model.Told], list[reconcile
             extra.append(m)
             continue
         left.remove(hit)
-        items.append(state_model.Told(m.id, m.at, hit.kind, hit.ask, hit.slip, hit.pr, hit.stop, hit.task))
+        items.append(state_model.Told(m.id, m.at, hit.kind, hit.ask, hit.slip, hit.pr, hit.stop, hit.task, hit.round))
     return sorted(items, key=lambda x: x.at), extra
 
 
@@ -1189,7 +1190,7 @@ def one_line(text: str, n: int = 80) -> str:
     return t if len(t) <= n else t[:n - 1] + "…"
 
 
-def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int) -> Raw:
+def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str | None = None) -> Raw:
     """The kind of a message to the owner sent (or to be sent) at `at`, checked against the facts; its record."""
     if a.kind is None:
         raise Refused("вид сообщения: --kind " + " | ".join(TOLD_FLAGS))
@@ -1241,7 +1242,24 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int) -> Raw:
             fact["stop"] = told_stop(st, a, at)
         case "done":
             fact["task"] = told_done(st, a, items, at)
+        case "round":
+            fact["round"] = told_round(s, items, text)
     return fact
+
+
+def told_round(s: State, items: Sequence[state_model.Told], text: str | None) -> int:
+    """Round results go to the owner once per lot, after its round is recorded, with its questions word for word."""
+    if text is None:
+        raise Refused("итоги круга проверяются до отправки: ctl.py owner-say --kind round --file …")
+    r = s.rounds
+    if r is None or not r.draws or not any(x.draw == len(r.draws) - 1 for x in r.items):
+        raise Refused("круг последнего жребия не записан: сначала ctl.py round …")
+    n = len(r.draws) - 1
+    if any(x.round == n for x in [*items, *(s.owner_told.allowed if s.owner_told else ())]):
+        raise Refused("итоги этого круга владельцу уже писали: следующие — после нового жребия и круга")
+    if bad := rounds.reworded(r.draws[n].texts, text):
+        raise Refused(f"в тексте нет вопросов круга дословно ({len(bad)} из {len(r.draws[n].texts)}): «{bad[0][0]}»")
+    return n
 
 
 def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
@@ -1280,7 +1298,7 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     if not text:
         raise Refused("пустое сообщение")
     now = datetime.now().astimezone()
-    fact = told_fact(st, a, now, len(text))
+    fact = told_fact(st, a, now, len(text), text)
     cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
     print(text)
 

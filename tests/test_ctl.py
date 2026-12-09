@@ -2690,3 +2690,31 @@ def test_messages_are_not_reconciled_in_a_batch(tmp_path: Path) -> None:
     ok(tmp_path, "reconcile", "1", "--none")
     ok(tmp_path, "reconcile", "1", "--none")
     assert "подряд" in refused(tmp_path, "reconcile", "1", "--none")
+
+
+def test_round_results_go_to_the_owner_once_per_recorded_round(tmp_path: Path) -> None:
+    """«Какие итоги круга? Пиши их всегда»: once per recorded round of the last lot, with its three questions word for word."""
+    questions_ready(tmp_path)
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест",
+       "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--answer", "Q-2", "x")
+    ok(tmp_path, "task-start", "T-1")
+    qs = run(tmp_path, "round-draw").stdout.splitlines()[0].split()
+    texts = state(tmp_path)["rounds"]["draws"][-1]["texts"]
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    full, short = tmp_path / "r.txt", tmp_path / "s.txt"
+    full.write_text("Итоги круга.\n" + "\n".join(f"{t} — ответ" for t in texts))
+    short.write_text("Итоги круга.\n" + "\n".join(texts[:2]))
+    say = ("owner-say", "--kind", "round", "--file")
+    assert "не записан" in refused(tmp_path, *say, str(full))
+    told_log(tmp_path, ("spoke", "Итоги круга задним числом", 90))
+    assert "до отправки" in refused(tmp_path, "owner-told", "1", "--kind", "round")   # its words are checked only before
+    tell(tmp_path, "alpha", "\n".join(texts))
+    ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, "--findings", "0", "--actions", "0", "--empty", "3",
+       "--cost", "одно сообщение")
+    assert "дословно" in refused(tmp_path, *say, str(short))
+    ok(tmp_path, *say, str(full))
+    assert "уже" in refused(tmp_path, *say, str(full))
+    ok(tmp_path, "round-draw")
+    assert "не записан" in refused(tmp_path, *say, str(full))                    # a new lot: its round first
