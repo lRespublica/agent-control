@@ -45,7 +45,7 @@ _TEXTS: dict[str, tuple[str, str]] = {
     "pr_watch": ("CONTROL_PR_WATCH", "tooling/scripts/pr_watch.py"),
     "junit_prefix": ("CONTROL_JUNIT_PREFIX", "test-results-"),
 }
-_OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL"}
+_OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL", "key_budget_cmd": "CONTROL_KEY_BUDGET_CMD"}
 _LISTS = {"stand_vms", "gated"}
 _INTS: dict[str, str] = {"limit_cap": "CONTROL_LIMIT_CAP"}   # optional whole percents, 1..100
 _TABLES = {"features", "model_factors"}
@@ -73,6 +73,7 @@ class Settings:
     pr_watch: str
     junit_prefix: str             # CI artifacts holding JUnit results start with this
     publish_url: str | None       # where the hourly round publishes the page copy; None: it only exports
+    key_budget_cmd: str | None    # shell command printing the model provider's key reply (JSON); the key stays out of this tool
     stand_vms: frozenset[str]     # the shared test machines: what «stand_free» waits for
     features: Mapping[str, str]   # product features reports are written on: key → name the owner reads; «other» always
     gated: frozenset[str]         # features whose work is marked merged only after the owner approved a report on it
@@ -135,7 +136,8 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
                     product_repo=paths["product_repo"], memory_index=paths["memory_index"], vm_tool=paths["vm_tool"],
                     dispatcher_name=word("dispatcher_name"), session_prefix=word("session_prefix"), gh=word("gh"),
                     pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"),
-                    publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
+                    publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]),
+                    key_budget_cmd=text("key_budget_cmd", _OPTIONAL_TEXTS["key_budget_cmd"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
                     gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}),
                     limit_cap=percent("limit_cap"))
 

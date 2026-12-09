@@ -907,7 +907,8 @@ class State:
     stand_waits: tuple[StandWait, ...] = ()
     priority: Priority | None = None
     runs: tuple[Run, ...] = ()
-    nones: tuple[datetime, ...] = ()   # times of «nothing to record» marks in a row; a mark with a record empties it
+    nones: tuple[datetime, ...] = ()
+    key_budget: KeyBudget | None = None   # times of «nothing to record» marks in a row; a mark with a record empties it
 
 
 @dataclass(frozen=True)
@@ -946,6 +947,31 @@ class RedCause:
     msg: str      # the session's message it was taken from
     who: str
     at: datetime
+
+
+@dataclass(frozen=True)
+class KeyBudget:
+    """The model key's budget as the provider last gave it; only these numbers are kept, never the key or its labels."""
+    at: datetime
+    limit: float | None       # dollars; None: no limit on the key
+    remaining: float | None
+    usage_daily: float
+    reset: str | None         # how often the limit resets
+    resets: tuple[str, ...]   # when each budget resets next
+
+
+def _money(v: object, w: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ParseError(f"{w}: число, получено {v!r}")
+    return float(v)
+
+
+def key_budget(v: object, w: str = "key_budget") -> KeyBudget:
+    d = _obj(v, w, {"at", "limit", "remaining", "usage_daily", "reset", "resets"})
+    return KeyBudget(_time(d["at"], f"{w}.at"), None if d["limit"] is None else _money(d["limit"], f"{w}.limit"),
+                     None if d["remaining"] is None else _money(d["remaining"], f"{w}.remaining"),
+                     _money(d["usage_daily"], f"{w}.usage_daily"), None if d["reset"] is None else _str(d["reset"], f"{w}.reset"),
+                     tuple(_str(x, f"{w}.resets") for x in _list(d["resets"], f"{w}.resets")))
 
 
 @dataclass(frozen=True)
@@ -1266,7 +1292,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs", "nones"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs", "nones", "key_budget"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1317,7 +1343,8 @@ def parse_state(raw: object) -> State:
                Priority(_id(p["ruling"], "priority.ruling", RULING_ID), _time(p["at"], "priority.at"))
                if "priority" in d and (p := _obj(d["priority"], "priority", {"ruling", "at"})) else None,
                items("runs", _run) if "runs" in d else (),
-               tuple(_time(x, "nones") for x in _list(d["nones"], "nones")) if "nones" in d else ())
+               tuple(_time(x, "nones") for x in _list(d["nones"], "nones")) if "nones" in d else (),
+               key_budget(d["key_budget"]) if "key_budget" in d else None)
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")

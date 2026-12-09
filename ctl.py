@@ -497,12 +497,55 @@ def heard_at(st: Raw, hm: str, since: datetime) -> list[reconcile.Heard]:
     return [h for h in reconcile.heard_since(dispatcher_found(st).heard, since) if f"{h.at.astimezone():%H:%M}" == hm]
 
 
+KEY_FRESH = timedelta(minutes=15)
+KEY_FLOOR = 1.0   # dollars: below this a live-model run does not start
+
+
+def c_key_budget(st: Raw, a: argparse.Namespace) -> None:
+    """Ask the provider for the key's budget and keep only the numbers."""
+    if SETTINGS.key_budget_cmd is None:
+        raise Refused("команда остатка ключа не задана: key_budget_cmd в настройках")
+    try:
+        r = subprocess.run(SETTINGS.key_budget_cmd, shell=True, capture_output=True, text=True, timeout=30)
+        d = cast(Raw, cast(Raw, json.loads(r.stdout))["data"])
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        raise Refused(f"поставщик не ответил остатком: {type(e).__name__}") from e
+    raw: Raw = {"at": now_iso(), "limit": d.get("limit"), "remaining": d.get("limit_remaining"),
+                "usage_daily": d.get("usage_daily"), "reset": d.get("limit_reset"),
+                "resets": [cast(Raw, b).get("resets_at") for b in cast(list[object], d.get("budgets") or [])
+                           if isinstance(b, dict) and cast(Raw, b).get("resets_at")]}
+    try:
+        kb = state_model.key_budget(raw)
+    except state_model.ParseError as e:
+        raise Refused(f"ответ поставщика не разобран: {e}") from e
+    st["key_budget"] = raw
+    print(key_line(kb))
+
+
+def key_line(kb: state_model.KeyBudget) -> str:
+    left = "без предела" if kb.remaining is None else f"{kb.remaining:.2f} из {kb.limit:g}" if kb.limit is not None \
+        else f"{kb.remaining:.2f}"
+    return (f"остаток ключа: {left} $, за сутки потрачено {kb.usage_daily:.2f} $, сброс {kb.reset or '—'}"
+            + (f" ({', '.join(kb.resets)})" if kb.resets else "") + f"; спрошено {kb.at.astimezone():%H:%M}")
+
+
+def live_model_gate(s: State) -> None:
+    kb = s.key_budget
+    if kb is None or datetime.now().astimezone() - kb.at > KEY_FRESH:
+        raise Refused("прогон с живой моделью — по остатку ключа моложе 15 минут: сначала ctl.py key-budget")
+    if kb.remaining is not None and kb.remaining < KEY_FLOOR:
+        raise Refused(f"остаток ключа {kb.remaining:.2f} $ — меньше доллара; сброс {kb.reset or '—'}"
+                      + (f": {', '.join(kb.resets)}" if kb.resets else ""))
+
+
 def c_run_start(st: Raw, a: argparse.Namespace) -> None:
     x = task_raw(st, a.task)
     if x["session"] != a.session:
         raise Refused(f"{a.task} — задача сессии {x['session']}, не {a.session}")
     if any(r["task"] == a.task and "end" not in r for r in cast(list[Raw], st.get("runs") or [])):
         raise Refused(f"прогон {a.task} уже идёт: сначала run-end")
+    if a.live_model:
+        live_model_gate(parse_state(st))
     item: Raw = {"task": a.task, "session": a.session, "what": a.what, "commit": a.commit, "at": when(a.at),
                  "until": when(a.until), "checks": []}
     if a.condition:
@@ -2931,7 +2974,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "owner-told": c_owner_told, "owner-say": c_owner_say, "full-run": c_full_run,
+    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "key-budget": c_key_budget, "owner-told": c_owner_told, "owner-say": c_owner_say, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -3065,6 +3108,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--commit", required=True, help="SHA кода, на котором идёт")
     s.add_argument("--until", required=True, help="ЧЧ:ММ: когда должен кончиться")
     s.add_argument("--condition", help="условие, поставленное прогону: при run-end отмечается, выполнено ли")
+    s.add_argument("--live-model", action="store_true", help="прогон зовёт живую модель: нужен свежий остаток ключа")
+    cmd("key-budget", "спросить поставщика модели остаток ключа и запомнить числа (ни ключа, ни меток)")
     s = cmd("run-check", "решение о находке во время прогона: прогон верен или остановлен")
     s.add_argument("task")
     s.add_argument("--msg", required=True, help="ЧЧ:ММ сообщения-находки")
@@ -3527,6 +3572,8 @@ def main(argv: list[str]) -> int:
                     print(f"прочего не внесено: {len(other)}; исходящих несверено: {len(out_)}; "
                           f"сообщений владельца без отметки: {len(owner)}"
                           + ("" if other or out_ or owner else " — ctl.py tick-accept"))
+                    if (kb := parse_state(st).key_budget) is not None:
+                        print(key_line(kb))
                     return 0
                 if a.cmd == "incoming":
                     if a.kind is not None and a.kind not in KIND_WORDS:

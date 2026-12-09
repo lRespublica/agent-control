@@ -2718,3 +2718,33 @@ def test_round_results_go_to_the_owner_once_per_recorded_round(tmp_path: Path) -
     assert "уже" in refused(tmp_path, *say, str(full))
     ok(tmp_path, "round-draw")
     assert "не записан" in refused(tmp_path, *say, str(full))                    # a new lot: its round first
+
+
+def key_reply(remaining: float) -> str:
+    d = {"data": {"label": "секретная метка", "limit": 5, "limit_remaining": remaining, "usage_daily": 5 - remaining,
+                  "limit_reset": "daily", "usage": 99, "budgets": [{"resets_at": "2000-01-02T00:00:00.000Z", "budget_id": "b"}]}}
+    return "echo '" + json.dumps(d, ensure_ascii=False) + "'"
+
+
+def test_a_live_model_run_waits_for_a_fresh_key_budget(tmp_path: Path, monkeypatch) -> None:
+    """A run with a live model starts only on a key budget read within 15 minutes, with at least a dollar left."""
+    timing_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест",
+       "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x")
+    ok(tmp_path, "task-start", "T-1")
+    start = ("run-start", "alpha", "--task", "T-1", "--what", "доля", "--commit", "abc1234", "--until", at_hm(-60), "--live-model")
+    assert "key-budget" in refused(tmp_path, *start)
+    monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", key_reply(0.4))
+    ok(tmp_path, "key-budget")
+    assert "label" not in (tmp_path / "state.json").read_text() and "секретная" not in run(tmp_path, "key-budget").stdout
+    err = refused(tmp_path, *start)
+    assert "меньше доллара" in err and "2000-01-02" in err
+    assert "остаток ключа: 0.40 из 5" in run(tmp_path, "tick-status").stdout
+    monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", key_reply(3.0))
+    ok(tmp_path, "key-budget")
+    ok(tmp_path, *start)
+    st = state(tmp_path)
+    st["key_budget"]["at"] = "2000-01-01T00:00:00+00:00"
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    ok(tmp_path, "run-end", "T-1")
+    assert "моложе 15 минут" in refused(tmp_path, *start)
