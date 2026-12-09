@@ -329,6 +329,11 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         item["can_stop_work"] = "no"
         if qs:
             item["answers"] = given
+    if a.area == "acceptance" and MERGE_WORD.search(a.what):
+        if a.pr is None:
+            raise Refused("решение о слиянии: --pr N — какая работа вливается")
+        merge_gate(st, a.pr)
+        item["pr"] = a.pr
     if a.undo_how:
         item["undo_how"] = a.undo_how
     if a.by:
@@ -341,6 +346,55 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"решение {a.id} уже есть: новое — другой id, отмена старого — ctl.py supersede")
     with_detail(until(item, a), a)
     lst(st, "decisions").insert(0, item)
+
+
+MERGE_WORD = re.compile(r"слия|слить|сольё|влив|влит|влить|merge", re.IGNORECASE)
+INTEGRATION = re.compile(r"(^|/)tests/integration/")
+FULL_LABEL = "ci:full"
+
+
+def gh_read(*args: str) -> object:
+    """A code-host reply as JSON; a failure to reach it refuses (nothing is decided on a guess)."""
+    try:
+        r = subprocess.run([GH, *args], cwd=REPO, capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        raise Refused(f"хост кода не ответил на «{' '.join(args[:3])}»: {e}") from e
+
+
+def pr_head(pr: int, fields: str) -> Raw:
+    d = gh_read("pr", "view", str(pr), "--json", fields)
+    if not isinstance(d, dict) or not isinstance(d.get("headRefOid"), str):
+        raise Refused(f"работа {pr}: хост кода не назвал её голову")
+    return cast(Raw, d)
+
+
+def c_full_run(st: Raw, a: argparse.Namespace) -> None:
+    d = pr_head(a.pr, "headRefOid,labels")
+    if FULL_LABEL not in [cast(Raw, x).get("name") for x in cast(list[object], d.get("labels") or [])]:
+        raise Refused(f"на работе {a.pr} нет метки {FULL_LABEL}: полный набор на ней не запускался")
+    checks = gh_read("pr", "checks", str(a.pr), "--json", "name,bucket")   # exits non-zero while any is red or running
+    if not isinstance(checks, list) or not checks:
+        raise Refused(f"работа {a.pr}: проверок на голове нет")
+    bad = [f"{c.get('name')}: {c.get('bucket')}" for c in cast(list[Raw], checks) if c.get("bucket") not in ("pass", "skipping")]
+    if bad:
+        raise Refused(f"работа {a.pr}: не прошло {len(bad)} — " + "; ".join(bad[:5]))
+    cast(list[Raw], st.setdefault("full_runs", [])).append({"pr": a.pr, "sha": d["headRefOid"], "at": now_iso(), "checks": len(checks)})
+
+
+def merge_gate(st: Raw, pr: int) -> None:
+    """A merge of work that changes integration tests waits for the full set green on its present head."""
+    d = pr_head(pr, "headRefOid,files")
+    files = [cast(str, cast(Raw, f).get("path", "")) for f in cast(list[object], d.get("files") or [])]
+    if not any(INTEGRATION.search(f) for f in files):
+        return
+    runs = [r for r in parse_state(st).full_runs if r.pr == pr]
+    if not runs:
+        raise Refused(f"работа {pr} меняет интеграционные тесты, а итога полного набора нет: метка {FULL_LABEL}, "
+                      f"зелёный прогон, затем ctl.py full-run {pr}")
+    if runs[-1].sha != d["headRefOid"]:
+        raise Refused(f"полный набор работы {pr} прошёл на {runs[-1].sha[:9]}, а голова теперь "
+                      f"{cast(str, d['headRefOid'])[:9]}: нужен прогон на нынешней голове")
 
 
 def c_forget(st: Raw, a: argparse.Namespace) -> None:
@@ -456,6 +510,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
+FOUND_V = 2   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -470,7 +525,7 @@ def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
         with f.open("rb") as h:
             c = cache.get(str(f))
             off, old = 0, reconcile.Found()
-            if isinstance(c, dict) and c.get("ino") == stt.st_ino and isinstance(c.get("offset"), int) \
+            if isinstance(c, dict) and c.get("v") == FOUND_V and c.get("ino") == stt.st_ino and isinstance(c.get("offset"), int) \
                     and 0 < cast(int, c["offset"]) <= stt.st_size:
                 o = cast(int, c["offset"])
                 h.seek(max(0, o - TAIL))
@@ -489,7 +544,7 @@ def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
     with f.open("rb") as h:
         h.seek(max(0, off - TAIL))
         tail = hashlib.sha1(h.read(off - max(0, off - TAIL))).hexdigest()
-    cache[str(f)] = {"ino": stt.st_ino, "offset": off, "tail": tail, "found": reconcile.found_to_json(got)}
+    cache[str(f)] = {"v": FOUND_V, "ino": stt.st_ino, "offset": off, "tail": tail, "found": reconcile.found_to_json(got)}
     _found[key] = got
     return got
 
@@ -879,12 +934,99 @@ def other_holes(st: Raw) -> list[str]:
     now = datetime.now().astimezone()
     holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
     holes += stale_cards(st) + behind.holes(parse_state(st), now) + redchecks.holes(parse_state(st), now)
+    holes += told_holes(st)
     rs = parse_state(st).rounds
     if rs is not None and rounds.due(rs):
         holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
     if rs is not None and (dh := rounds.draw_hole(rs, now)):
         holes.append(dh)
     return holes
+
+
+TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
+                                                  "answer": "answer", "silence": "silence"}
+SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
+
+
+def owner_told_raw(st: Raw) -> Raw:
+    t = st.get("owner_told")
+    if not isinstance(t, dict):
+        raise Refused("отметка сообщений владельцу не начата: ctl.py owner-told --start ЧЧ:ММ")
+    return cast(Raw, t)
+
+
+def untold(st: Raw) -> list[reconcile.Spoke]:
+    """The dispatcher's messages to the owner since the start that have no kind yet, oldest first."""
+    t = parse_state(st).owner_told
+    if t is None:
+        return []
+    done = {x.id for x in t.items}
+    return [x for x in reconcile.spoke_since(dispatcher_found(st).spoke, t.since) if x.id not in done]
+
+
+def told_holes(st: Raw) -> list[str]:
+    now = datetime.now().astimezone()
+    return [f"сообщение владельцу без вида: {x.at.astimezone():%H:%M} «{one_line(x.text)}» — ctl.py owner-told 1 --kind …"
+            for x in untold(st) if now - x.at > reconcile.GRACE]
+
+
+def one_line(text: str, n: int = 80) -> str:
+    t = " ".join(text.split())
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
+    """Each message to the owner is one of five kinds; a request repeated in his chat is refused (R-407)."""
+    if a.start:
+        if st.get("owner_told") is not None:
+            raise Refused("отметка уже начата")
+        st["owner_told"] = {"since": when(a.start), "items": []}
+        return
+    raw = owner_told_raw(st)
+    todo = untold(st)
+    if not todo:
+        raise Refused("сообщений владельцу без вида нет")
+    if a.ref not in ("1", f"{todo[0].at.astimezone():%H:%M}", f"{todo[0].at.astimezone():%H:%M:%S}"):
+        raise Refused(f"отмечаются по порядку: первое без вида — {todo[0].at.astimezone():%H:%M:%S} «{one_line(todo[0].text)}»")
+    m = todo[0]
+    if a.kind is None:
+        raise Refused("вид сообщения: --kind " + " | ".join(TOLD_FLAGS))
+    kind = TOLD_FLAGS[a.kind]
+    t = parse_state(st).owner_told
+    assert t is not None
+    earlier = sorted((x for x in t.items if x.at <= m.at), key=lambda x: x.at)
+    if (kind == "new_ask") != (a.ask is not None):
+        raise Refused("--ask A-N — только и обязательно у нового запроса")
+    match kind:
+        case "new_ask":
+            ask = find(lst(st, "owner_asks"), "id", cast(str, a.ask), "пункт для владельца")
+            if ask["state"] != "open":
+                raise Refused(f"{a.ask} закрыт: новым запросом сообщение о нём быть не может")
+            if datetime.fromisoformat(cast(str, ask["since"])) > m.at + timedelta(minutes=1):
+                raise Refused(f"{a.ask} открыт позже сообщения: сначала ctl.py ask, потом сообщение")
+            if prev := [x for x in t.items if x.kind == "new_ask" and x.ask == a.ask]:
+                raise Refused(f"о {a.ask} владельцу уже писали в {prev[0].at.astimezone():%H:%M}: повтор запроса в чате "
+                              "не принимается — он открыт на странице; новое о нём — только ответ на его вопрос")
+        case "answer":
+            since = earlier[-1].at if earlier else t.since
+            if not [x for x in dispatcher_found(st).said if since < x.at <= m.at]:
+                raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
+        case "silence":
+            if len(m.text) > SILENCE_MAX:
+                raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {len(m.text)}")
+            if earlier and earlier[-1].kind == "silence":
+                raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
+        case "merged" | "stopped":
+            pass
+    item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "kind": kind}
+    if a.ask:
+        item["ask"] = a.ask
+    lst(raw, "items").append(item)
+
+
+def c_owner_untold(st: Raw, a: argparse.Namespace) -> None:
+    for n, x in enumerate(untold(st), 1):
+        print(f"{n}. {x.at.astimezone():%H:%M:%S} «{one_line(x.text, 160)}»")
 
 
 def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
@@ -2015,6 +2157,8 @@ def entered(st: Raw) -> None:
     no_unanswered(st)
     no_timing_holes(st)
     no_stale_cards(st)
+    if th := told_holes(st):
+        raise Refused(f"сообщений владельцу без вида: {len(th)}; первое — {th[0]}")
     bh = behind.holes(parse_state(st), datetime.now().astimezone())
     if bh:
         raise Refused(f"отставание от основной версии: {len(bh)}; первое — {bh[0]}")
@@ -2051,12 +2195,14 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
     if (a.slow_spots is None) == (a.slow_spots_none is None):
         raise Refused("спроси у сессии медленные и неудобные места, которые можно ускорить без потери качества: "
                       "--slow-spots «что назвала» или --slow-spots-none «почему не спрашивал»")
+    order = task_order(st, a)
     given = answers_from(a)
     need(st, "set", given, "постановка задачи")
     tid = next_id(lst(t, "tasks"), "T")
     item: Raw = {"id": tid, "session": a.session, "what": a.what, "asked": when(a.at), "more": [],
                  "estimate": {"minutes": a.minutes, "basis": a.basis} if a.minutes is not None else {"none": a.not_asked},
-                 "slow": {"named": a.slow_spots} if a.slow_spots is not None else {"none": a.slow_spots_none}}
+                 "slow": {"named": a.slow_spots} if a.slow_spots is not None else {"none": a.slow_spots_none},
+                 "order": order}
     if questions_raw(st):
         item["answers"] = given
     if steps:
@@ -2065,6 +2211,35 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
     if a.msg:
         mark(st, pick(untracked(st), a.msg), tid)
     print(tid)
+
+
+def live_ruling(st: Raw, rid: str) -> None:
+    r = next((x for x in parse_state(st).rulings if x.id == rid), None)
+    if r is None:
+        raise Refused(f"решения владельца {rid} нет")
+    if r.superseded_by or r.withdrawn:
+        raise Refused(f"{rid} уже не действует (заменено или снято)")
+
+
+def task_order(st: Raw, a: argparse.Namespace) -> Raw:
+    """A task rests on the owner's ruling or is a step of a running task of the same session on the same subject."""
+    if (a.ruling is None) == (a.step_of is None):
+        raise Refused("на чём задача: --ruling R-N (решение владельца) или --step-of T-N (шаг идущей задачи "
+                      "той же сессии с тем же предметом); новая работа без его слова не ставится")
+    if a.ruling:
+        live_ruling(st, a.ruling)
+        return {"ruling": a.ruling}
+    tm = parse_state(st).timing
+    t = next((x for x in tm.tasks if x.id == a.step_of), None) if tm else None
+    if t is None:
+        raise Refused(f"задачи {a.step_of} нет")
+    if t.session != a.session:
+        raise Refused(f"{a.step_of} — задача сессии {t.session}, не {a.session}")
+    if isinstance(t.phase, (timing.Finished, timing.Cut)):
+        raise Refused(f"{a.step_of} уже закончена: продолжение после конца — новая работа, нужно --ruling R-N")
+    if not similar.similar(a.what, [(t.id, t.what)]):
+        raise Refused(f"предмет не тот же: {t.id} «{t.what}», а здесь «{a.what}» — нужно --ruling R-N")
+    return {"step_of": a.step_of}
 
 
 def own_task(st: Raw, a: argparse.Namespace) -> Raw:
@@ -2127,7 +2302,13 @@ def c_task_more(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"{a.id}: продлить можно только идущую задачу")
     if "none" in cast(Raw, x["estimate"]):
         raise Refused(f"{a.id}: у задачи нет оценки — продлевать нечего")
-    lst(x, "more").append({"at": when(a.at), "minutes": a.minutes, "why": a.why})
+    if (a.ruling is None) == (a.time_only is None):
+        raise Refused("продление: --ruling R-N (новый объём по решению владельца) или --time-only «почему это только "
+                      "время, без новой работы»")
+    if a.ruling:
+        live_ruling(st, a.ruling)
+    order = {"ruling": a.ruling} if a.ruling else {"time_only": a.time_only}
+    lst(x, "more").append({"at": when(a.at), "minutes": a.minutes, "why": a.why, "order": order})
     if a.msg:
         mark(st, pick(untracked(st), a.msg), a.id)
 
@@ -2356,6 +2537,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
+    "owner-told": c_owner_told, "owner-untold": c_owner_untold, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -2451,6 +2633,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
     s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
     s.add_argument("--seen", nargs="+", help="решения владельца R-N, похожие на запрос: прочитаны, и вопрос не тот же")
+    s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, строка о молчании")
+    s.add_argument("ref", nargs="?", help="1 или ЧЧ:ММ первого из ctl.py owner-untold: отмечаются по порядку")
+    s.add_argument("--start", help="ЧЧ:ММ или ISO: с какого сообщения отмечать (один раз)")
+    s.add_argument("--kind", choices=tuple(TOLD_FLAGS))
+    s.add_argument("--ask", help="A-N: запрос, который сообщение открывает (только с --kind new-ask)")
+    cmd("owner-untold", "сообщения владельцу без вида, по порядку")
+    s = cmd("full-run", "полный набор проверок работы прошёл на её нынешней голове: читается с хоста кода")
+    s.add_argument("pr", type=int)
     s = cmd("close", "закрыть пункт для владельца", at=True)
     s.add_argument("id")
     s.add_argument("--answer", help="что владелец ответил, одной фразой")
@@ -2467,6 +2657,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--area", choices=tuple(AREAS), required=True, help=AREA_HELP)
     s.add_argument("--by", help="имя сессии, если решила она сама, а не диспетчер")
     s.add_argument("--can-stop-work", choices=("yes", "no"), help="может ли решение остановить работу всех сессий")
+    s.add_argument("--pr", type=int, help="решение о слиянии: номер работы")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ себе на вопрос из списка")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"))
     s = cmd("supersede", "решение отменено или заменено другим: помечается, не исчезает")
@@ -2532,6 +2723,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--step-minutes", type=int, action="append")
     s.add_argument("--slow-spots", help="медленные и неудобные места, которые сессия назвала к этой задаче")
     s.add_argument("--slow-spots-none", help="не спрашивал: почему")
+    s.add_argument("--ruling", help="R-N: решение владельца, по которому задача поставлена")
+    s.add_argument("--step-of", help="T-N: шаг идущей задачи той же сессии с тем же предметом")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
     s = cmd("task-start", "задача начата (по часам хоста)", at=True)
@@ -2553,6 +2746,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--minutes", type=int, required=True)
     s.add_argument("--why", required=True)
+    s.add_argument("--ruling", help="R-N: новый объём по решению владельца")
+    s.add_argument("--time-only", help="только время, без новой работы: почему")
     s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
     s = cmd("task-cause", "причина расхождения оценки и факта")
     s.add_argument("id")
@@ -2824,7 +3019,7 @@ def print_setting(key: str) -> int:
     return 0
 
 
-READ_ONLY = frozenset({"check", "digest", "unrecorded", "unanswered", "tick-status", "incoming", "dispatcher-scratch",
+READ_ONLY = frozenset({"owner-untold", "check", "digest", "unrecorded", "unanswered", "tick-status", "incoming", "dispatcher-scratch",
                        "untracked", "asks", "usage", "spend", "handover", "rulings", "slips", "rounds", "questions",
                        "protocol", "deferred", "chronicle", "tracker", "show"})   # print and return before any write
 

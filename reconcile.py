@@ -186,6 +186,37 @@ def heard_messages(lines: Iterable[str], since: datetime) -> list[Heard]:
     return heard_since(scan(lines).heard, since)
 
 
+# ---------- what the dispatcher told the owner ----------
+
+@dataclass(frozen=True)
+class Spoke:
+    """A message the owner sees: the text that ends a dispatcher turn in his chat, or a push to his phone."""
+    id: str
+    at: datetime
+    text: str
+
+
+def _spoke(r: dict[str, Any]) -> list[Spoke]:
+    if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
+        return []
+    m = r.get("message") or {}
+    blocks = [b for b in m.get("content") or [] if isinstance(b, dict)]
+    out = [Spoke(str(b.get("id")), _at(r), str((b.get("input") or {}).get("message") or "")) for b in blocks
+           if b.get("type") == "tool_use" and b.get("name") == "PushNotification"]
+    text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
+    if m.get("stop_reason") == "end_turn" and text:
+        out.append(Spoke(str(r.get("uuid")), _at(r), text))
+    return out
+
+
+def spoke_since(found: Sequence[Spoke], since: datetime) -> list[Spoke]:
+    seen: dict[str, Spoke] = {}
+    for x in found:
+        if x.at >= since:
+            seen.setdefault(x.id, x)
+    return sorted(seen.values(), key=lambda s: s.at)
+
+
 # ---------- one pass over the record, kept between calls ----------
 
 @dataclass(frozen=True)
@@ -194,9 +225,10 @@ class Found:
     sent: tuple[Sent, ...] = ()
     said: tuple[Said, ...] = ()
     heard: tuple[Heard, ...] = ()
+    spoke: tuple[Spoke, ...] = ()
 
     def __add__(self, o: Found) -> Found:
-        return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard)
+        return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard, self.spoke + o.spoke)
 
 
 def _at(r: dict[str, Any]) -> datetime:
@@ -208,10 +240,12 @@ def scan(lines: Iterable[str]) -> Found:
     sent: list[Sent] = []
     said: list[Said] = []
     heard: list[Heard] = []
+    spoke: list[Spoke] = []
     for line in lines:
         s_, o_, h_ = '"SendMessage"' in line, '"human"' in line or '"enqueue"' in line, \
             '"peer"' in line or "queued_command" in line
-        if not (s_ or o_ or h_):
+        p_ = '"end_turn"' in line or '"PushNotification"' in line
+        if not (s_ or o_ or h_ or p_):
             continue
         try:
             r = json.loads(line)
@@ -226,18 +260,22 @@ def scan(lines: Iterable[str]) -> Found:
             said.append(x)
         if h_ and (y := _heard(rd)):
             heard.append(y)
-    return Found(tuple(sent), tuple(said), tuple(heard))
+        if p_:
+            spoke += _spoke(rd)
+    return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke))
 
 
 def found_to_json(f: Found) -> dict[str, list[list[object]]]:
-    def row(x: Sent | Said | Heard) -> list[object]:
+    def row(x: Sent | Said | Heard | Spoke) -> list[object]:
         return [x.at.isoformat() if isinstance(v, datetime) else list(v) if isinstance(v, tuple) else v
                 for v in (getattr(x, k.name) for k in fields(x))]
-    return {"sent": [row(x) for x in f.sent], "said": [row(x) for x in f.said], "heard": [row(x) for x in f.heard]}
+    return {"sent": [row(x) for x in f.sent], "said": [row(x) for x in f.said], "heard": [row(x) for x in f.heard],
+            "spoke": [row(x) for x in f.spoke]}
 
 
 def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
     t = datetime.fromisoformat
     return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
                  tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
-                 tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]))
+                 tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]),
+                 tuple(Spoke(a, t(b), c) for a, b, c in d["spoke"]))

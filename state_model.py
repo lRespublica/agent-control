@@ -288,6 +288,7 @@ class Decision:
     detail: str | None = None         # the dispatcher's own history: never on the owner's page
     withdrawn: str | None = None      # taken back with no replacement: why (never together with superseded_by)
     until: datetime | None = None     # a temporary one: holds until then, shown as expired after
+    pr: int | None = None             # a merge decision: the work it lets in
 
 
 @dataclass(frozen=True)
@@ -406,6 +407,25 @@ class More:
     at: datetime
     minutes: int
     why: str
+    order: Ordered | TimeOnly | None = None   # None only on extensions made before the rule
+
+
+@dataclass(frozen=True)
+class Ordered:
+    """Work the owner ordered: his ruling R-N."""
+    ruling: str
+
+
+@dataclass(frozen=True)
+class StepOf:
+    """A step of a task already set, still running, on the same subject."""
+    task: str
+
+
+@dataclass(frozen=True)
+class TimeOnly:
+    """An extension of time with no new work: why."""
+    why: str
 
 
 # ---------- plain questions at every task and acceptance ----------
@@ -522,7 +542,8 @@ class Task:
     accepted: Accepted | None = None
     checkins: tuple[Checkin, ...] = ()
     steps: tuple[Step, ...] = ()
-    sids: tuple[str, ...] = ()   # log ids of the sessions that marked its start or end themselves; empty = bound by name         # the dispatcher's own history: never on the owner's page
+    sids: tuple[str, ...] = ()   # log ids of the sessions that marked its start or end themselves; empty = bound by name
+    order: Ordered | StepOf | None = None   # what it rests on; None only on tasks set before the rule         # the dispatcher's own history: never on the owner's page
 
 
 @dataclass(frozen=True)
@@ -878,6 +899,36 @@ class State:
     dispatcher_logs: tuple[str, ...] = ()   # the dispatcher session's record files; a resumed session writes a new one
     tick: Tick | None = None                # the last hourly notice and whether the dispatcher took it
     stand_windows: tuple[StandWindow, ...] = ()
+    full_runs: tuple[FullRun, ...] = ()
+    owner_told: OwnerTold | None = None
+
+
+@dataclass(frozen=True)
+class FullRun:
+    """Every check of a work passed on this head, with the full-suite label on: read from the code host."""
+    pr: int
+    sha: str
+    at: datetime
+    checks: int
+
+
+# What a message to the owner may be; anything else in his chat is refused (R-407).
+ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence"]
+TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence")
+
+
+@dataclass(frozen=True)
+class Told:
+    id: str
+    at: datetime
+    kind: ToldKind
+    ask: str | None   # the request it opens; only with new_ask
+
+
+@dataclass(frozen=True)
+class OwnerTold:
+    since: datetime
+    items: tuple[Told, ...]
 
 
 @dataclass(frozen=True)
@@ -1056,7 +1107,7 @@ def _urgency(d: Mapping[str, object], w: str) -> Urgency:
 
 
 def _decision(v: object, w: str) -> Decision:
-    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail"})
+    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr"})
     if "can_stop_work" in d and d["can_stop_work"] != "no":   # one that can is the owner's to take: recorded as a request
         raise ParseError(f"{w}: решение, которое может остановить работу, диспетчер сам не принимает")
     if _lit(d["undo"], f"{w}.undo", ("yes", "no")) == "yes":
@@ -1069,7 +1120,7 @@ def _decision(v: object, w: str) -> Decision:
                     _time(d["at"], f"{w}.at"), u, _opt_str(d, "session", w), _area(d, w),
                     _opt_str(d, "by", w), _opt_str(d, "superseded_by", w),
                     _answers(d["answers"], f"{w}.answers") if "answers" in d else None, None,
-                    *_ending(d, w))
+                    *_ending(d, w), pr=_int(d["pr"], f"{w}.pr", 1) if "pr" in d else None)
 
 
 def _ending(d: Mapping[str, object], w: str) -> tuple[str | None, datetime | None]:
@@ -1123,7 +1174,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1166,7 +1217,9 @@ def parse_state(raw: object) -> State:
                tuple(_str(x, f"dispatcher_logs[{n}]") for n, x in enumerate(_list(d["dispatcher_logs"], "dispatcher_logs")))
                if "dispatcher_logs" in d else (),
                _tick(d["tick"]) if "tick" in d else None,
-               items("stand_windows", _stand_window) if "stand_windows" in d else ())
+               items("stand_windows", _stand_window) if "stand_windows" in d else (),
+               items("full_runs", _full_run) if "full_runs" in d else (),
+               _owner_told(d["owner_told"]) if "owner_told" in d else None)
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1260,7 +1313,7 @@ def _phase(d: Mapping[str, object], w: str) -> Waiting | Running | Finished | Cu
 
 
 def _task(v: object, w: str) -> Task:
-    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids"})
+    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order"})
     e = d["estimate"]
     if isinstance(e, dict) and "none" in e:
         est: Estimated | NotAsked = NotAsked(_str(_obj(e, f"{w}.estimate", {"none"})["none"], f"{w}.estimate.none"))
@@ -1269,8 +1322,9 @@ def _task(v: object, w: str) -> Task:
         est = Estimated(_int(o["minutes"], f"{w}.estimate.minutes", 1), _str(o["basis"], f"{w}.estimate.basis"))
 
     def more(x: object, mw: str) -> More:
-        m = _obj(x, mw, {"at", "minutes", "why"})
-        return More(_time(m["at"], f"{mw}.at"), _int(m["minutes"], f"{mw}.minutes", 1), _str(m["why"], f"{mw}.why"))
+        m = _obj(x, mw, {"at", "minutes", "why"}, {"order"})
+        return More(_time(m["at"], f"{mw}.at"), _int(m["minutes"], f"{mw}.minutes", 1), _str(m["why"], f"{mw}.why"),
+                    _more_order(m["order"], f"{mw}.order") if "order" in m else None)
     phase = _phase(d, w)
     mores = tuple(more(x, f"{w}.more[{i}]") for i, x in enumerate(_list(d["more"], f"{w}.more")))
     if mores and isinstance(est, NotAsked):
@@ -1284,7 +1338,26 @@ def _task(v: object, w: str) -> Task:
                 if "checkins" in d else (),
                 steps=tuple(_step(x, f"{w}.steps[{k}]") for k, x in enumerate(_list(d["steps"], f"{w}.steps")))
                 if "steps" in d else (),
-                sids=tuple(_str(x, f"{w}.sids") for x in _list(d["sids"], f"{w}.sids")) if "sids" in d else ())
+                sids=tuple(_str(x, f"{w}.sids") for x in _list(d["sids"], f"{w}.sids")) if "sids" in d else (),
+                order=_task_order(d["order"], f"{w}.order") if "order" in d else None)
+
+
+def _one_of(v: object, w: str, a: str, b: str) -> tuple[str, str]:
+    o = _obj(v, w, set(), {a, b})
+    if len(o) != 1:
+        raise ParseError(f"{w}: нужно ровно одно из {a}, {b}")
+    (k, x), = o.items()
+    return k, _str(x, f"{w}.{k}")
+
+
+def _task_order(v: object, w: str) -> Ordered | StepOf:
+    k, x = _one_of(v, w, "ruling", "step_of")
+    return Ordered(_id(x, f"{w}.ruling", RULING_ID)) if k == "ruling" else StepOf(_id(x, f"{w}.step_of", TASK_ID))
+
+
+def _more_order(v: object, w: str) -> Ordered | TimeOnly:
+    k, x = _one_of(v, w, "ruling", "time_only")
+    return Ordered(_id(x, f"{w}.ruling", RULING_ID)) if k == "ruling" else TimeOnly(x)
 
 
 def _checkin(v: object, w: str) -> Checkin:
@@ -1586,6 +1659,27 @@ def _obj_any(v: object, w: str) -> Mapping[str, object]:
     if not isinstance(v, dict):
         raise ParseError(f"{w}: ожидался объект")
     return cast(dict[str, object], v)
+
+
+def _full_run(v: object, w: str) -> FullRun:
+    d = _obj(v, w, {"pr", "sha", "at", "checks"})
+    return FullRun(_int(d["pr"], f"{w}.pr", 1), _str(d["sha"], f"{w}.sha"), _time(d["at"], f"{w}.at"),
+                   _int(d["checks"], f"{w}.checks", 1))
+
+
+def _owner_told(v: object) -> OwnerTold:
+    d = _obj(v, "owner_told", {"since", "items"})
+
+    def one(x: object, w: str) -> Told:
+        i = _obj(x, w, {"id", "at", "kind"}, {"ask"})
+        kind = _lit(i["kind"], f"{w}.kind", TOLD_KINDS)
+        if (kind == "new_ask") != ("ask" in i):
+            raise ParseError(f"{w}: номер запроса бывает только у нового запроса, и у него обязателен")
+        return Told(_str(i["id"], f"{w}.id"), _time(i["at"], f"{w}.at"), kind,
+                    _str(i["ask"], f"{w}.ask") if "ask" in i else None)
+    items = tuple(one(x, f"owner_told.items[{n}]") for n, x in enumerate(_list(d["items"], "owner_told.items")))
+    _unique([x.id for x in items], "owner_told.items.id")
+    return OwnerTold(_time(d["since"], "owner_told.since"), items)
 
 
 def _stand_window(v: object, w: str) -> StandWindow:
