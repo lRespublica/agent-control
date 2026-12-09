@@ -437,9 +437,8 @@ def c_red_cause(st: Raw, a: argparse.Namespace) -> None:
 STAND_WHY_FLAGS: Mapping[str, state_model.StandWhy] = {"memory": "memory", "server": "server", "owner-word": "owner_word"}
 
 
-def stand_holes(st: Raw) -> list[str]:
+def stand_holes(s: State) -> list[str]:
     """A session's stand task running over an hour with no window and no recorded reason within the hour."""
-    s = parse_state(st)
     if s.timing is None:
         return []
     now = datetime.now().astimezone()
@@ -584,7 +583,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
-FOUND_V = 2   # what an entry holds; an entry of another version is read again from the start
+FOUND_V = 3   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -1007,9 +1006,10 @@ def other_holes(st: Raw) -> list[str]:
     """What untracked lists besides the sessions' messages: «прочего не внесено»."""
     now = datetime.now().astimezone()
     holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
-    holes += stale_cards(st) + behind.holes(parse_state(st), now) + redchecks.holes(parse_state(st), now)
-    holes += told_holes(st) + stand_holes(st)
-    rs = parse_state(st).rounds
+    s = parse_state(st)   # parsed once: each parse of the whole state costs a few hundredths of a second
+    holes += stale_cards(st) + behind.holes(s, now) + redchecks.holes(s, now)
+    holes += told_holes(st, s) + stand_holes(s)
+    rs = s.rounds
     if rs is not None and rounds.due(rs):
         holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
     if rs is not None and (dh := rounds.draw_hole(rs, now)):
@@ -1029,19 +1029,19 @@ def owner_told_raw(st: Raw) -> Raw:
     return cast(Raw, t)
 
 
-def untold(st: Raw) -> list[reconcile.Spoke]:
+def untold(st: Raw, s: State | None = None) -> list[reconcile.Spoke]:
     """The dispatcher's messages to the owner since the start that have no kind yet, oldest first."""
-    t = parse_state(st).owner_told
+    t = (s or parse_state(st)).owner_told
     if t is None:
         return []
     done = {x.id for x in t.items}
     return [x for x in reconcile.spoke_since(dispatcher_found(st).spoke, t.since) if x.id not in done]
 
 
-def told_holes(st: Raw) -> list[str]:
+def told_holes(st: Raw, s: State) -> list[str]:
     now = datetime.now().astimezone()
-    return [f"сообщение владельцу без вида: {x.at.astimezone():%H:%M} «{one_line(x.text)}» — ctl.py owner-told 1 --kind …"
-            for x in untold(st) if now - x.at > reconcile.GRACE]
+    return [f"сообщение владельцу без вида: {x.at.astimezone():%H:%M} «{one_line(x.head)}» — ctl.py owner-told 1 --kind …"
+            for x in untold(st, s) if now - x.at > reconcile.GRACE]
 
 
 def one_line(text: str, n: int = 80) -> str:
@@ -1061,7 +1061,7 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
     if not todo:
         raise Refused("сообщений владельцу без вида нет")
     if a.ref not in ("1", f"{todo[0].at.astimezone():%H:%M}", f"{todo[0].at.astimezone():%H:%M:%S}"):
-        raise Refused(f"отмечаются по порядку: первое без вида — {todo[0].at.astimezone():%H:%M:%S} «{one_line(todo[0].text)}»")
+        raise Refused(f"отмечаются по порядку: первое без вида — {todo[0].at.astimezone():%H:%M:%S} «{one_line(todo[0].head)}»")
     m = todo[0]
     if a.kind is None:
         raise Refused("вид сообщения: --kind " + " | ".join(TOLD_FLAGS))
@@ -1086,8 +1086,8 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
             if not [x for x in dispatcher_found(st).said if since < x.at <= m.at]:
                 raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
         case "silence":
-            if len(m.text) > SILENCE_MAX:
-                raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {len(m.text)}")
+            if m.size > SILENCE_MAX:
+                raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {m.size}")
             if earlier and earlier[-1].kind == "silence":
                 raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
         case "merged" | "stopped":
@@ -1100,7 +1100,7 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
 
 def c_owner_untold(st: Raw, a: argparse.Namespace) -> None:
     for n, x in enumerate(untold(st), 1):
-        print(f"{n}. {x.at.astimezone():%H:%M:%S} «{one_line(x.text, 160)}»")
+        print(f"{n}. {x.at.astimezone():%H:%M:%S} «{x.head}»")
 
 
 def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
@@ -2231,9 +2231,9 @@ def entered(st: Raw) -> None:
     no_unanswered(st)
     no_timing_holes(st)
     no_stale_cards(st)
-    if sh := stand_holes(st):
+    if sh := stand_holes(parse_state(st)):
         raise Refused(f"окно стенда не выдано больше часа: {len(sh)}; первое — {sh[0]}")
-    if th := told_holes(st):
+    if th := told_holes(st, parse_state(st)):
         raise Refused(f"сообщений владельцу без вида: {len(th)}; первое — {th[0]}")
     bh = behind.holes(parse_state(st), datetime.now().astimezone())
     if bh:

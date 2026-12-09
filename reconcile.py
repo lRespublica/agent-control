@@ -193,7 +193,11 @@ class Spoke:
     """A message the owner sees: the text that ends a dispatcher turn in his chat, or a push to his phone."""
     id: str
     at: datetime
-    text: str
+    head: str    # the first SPOKE_HEAD characters on one line: enough to tell which message it is
+    size: int    # the whole text's length in characters
+
+
+SPOKE_HEAD = 160
 
 
 def _spoke(r: dict[str, Any]) -> list[Spoke]:
@@ -201,11 +205,13 @@ def _spoke(r: dict[str, Any]) -> list[Spoke]:
         return []
     m = r.get("message") or {}
     blocks = [b for b in m.get("content") or [] if isinstance(b, dict)]
-    out = [Spoke(str(b.get("id")), _at(r), str((b.get("input") or {}).get("message") or "")) for b in blocks
+    def one(i: str, text: str) -> Spoke:
+        return Spoke(i, _at(r), " ".join(text.split())[:SPOKE_HEAD], len(text))
+    out = [one(str(b.get("id")), str((b.get("input") or {}).get("message") or "")) for b in blocks
            if b.get("type") == "tool_use" and b.get("name") == "PushNotification"]
     text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
     if m.get("stop_reason") == "end_turn" and text:
-        out.append(Spoke(str(r.get("uuid")), _at(r), text))
+        out.append(one(str(r.get("uuid")), text))
     return out
 
 
@@ -278,4 +284,4 @@ def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
     return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
                  tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
                  tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]),
-                 tuple(Spoke(a, t(b), c) for a, b, c in d["spoke"]))
+                 tuple(Spoke(a, t(b), c, e) for a, b, c, e in d["spoke"]))
