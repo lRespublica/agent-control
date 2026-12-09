@@ -1018,7 +1018,7 @@ def other_holes(st: Raw) -> list[str]:
 
 
 TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
-                                                  "answer": "answer", "silence": "silence"}
+                                                  "answer": "answer", "silence": "silence", "slip": "slip"}
 SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
 
 
@@ -1071,6 +1071,8 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
     earlier = sorted((x for x in t.items if x.at <= m.at), key=lambda x: x.at)
     if (kind == "new_ask") != (a.ask is not None):
         raise Refused("--ask A-N — только и обязательно у нового запроса")
+    if (kind == "slip") != (a.slip is not None):
+        raise Refused("--slip S-N — только и обязательно у лишнего сообщения: сначала ctl.py slip …, потом его номер")
     match kind:
         case "new_ask":
             ask = find(lst(st, "owner_asks"), "id", cast(str, a.ask), "пункт для владельца")
@@ -1090,12 +1092,21 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
                 raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {m.size}")
             if earlier and earlier[-1].kind == "silence":
                 raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
+        case "slip":
+            find(cast(list[Raw], st.get("slips") or []), "id", cast(str, a.slip), "промах")
         case "merged" | "stopped":
             pass
     item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "kind": kind}
     if a.ask:
         item["ask"] = a.ask
+    if a.slip:
+        item["slip"] = a.slip
     lst(raw, "items").append(item)
+
+
+def told_slips(s: State, now: datetime) -> list[state_model.Told]:
+    """Messages to the owner marked as slips in the last day: counted at every look, never hidden."""
+    return [x for x in (s.owner_told.items if s.owner_told else ()) if x.kind == "slip" and now - x.at <= timedelta(days=1)]
 
 
 def c_owner_untold(st: Raw, a: argparse.Namespace) -> None:
@@ -2227,6 +2238,9 @@ def usage_report(st: State, hours: int) -> str:
 
 def entered(st: Raw) -> None:
     """What blocks both «проверено» and a publish: anything the dispatcher should have put on the page."""
+    sl = told_slips(parse_state(st), datetime.now().astimezone())
+    print(f"лишних сообщений владельцу за сутки: {len(sl)}"
+          + (f" ({', '.join(sorted({cast(str, x.slip) for x in sl}))})" if sl else ""))
     no_overdue(st)
     no_unanswered(st)
     no_timing_holes(st)
@@ -2757,11 +2771,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
     s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
     s.add_argument("--seen", nargs="+", help="решения владельца R-N, похожие на запрос: прочитаны, и вопрос не тот же")
-    s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, строка о молчании")
+    s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, строка о молчании, лишнее (промах)")
     s.add_argument("ref", nargs="?", help="1 или ЧЧ:ММ первого из ctl.py owner-untold: отмечаются по порядку")
     s.add_argument("--start", help="ЧЧ:ММ или ISO: с какого сообщения отмечать (один раз)")
     s.add_argument("--kind", choices=tuple(TOLD_FLAGS))
     s.add_argument("--ask", help="A-N: запрос, который сообщение открывает (только с --kind new-ask)")
+    s.add_argument("--slip", help="S-N: лишнее сообщение, записанное промахом (только с --kind slip)")
     cmd("owner-untold", "сообщения владельцу без вида, по порядку")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")

@@ -963,8 +963,8 @@ class FullRun:
 
 
 # What a message to the owner may be; anything else in his chat is refused (R-407).
-ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence"]
-TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence")
+ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence", "slip"]
+TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence", "slip")
 
 
 @dataclass(frozen=True)
@@ -973,6 +973,7 @@ class Told:
     at: datetime
     kind: ToldKind
     ask: str | None   # the request it opens; only with new_ask
+    slip: str | None = None   # a message that should not have been sent, written down as this slip; only with slip
 
 
 @dataclass(frozen=True)
@@ -1747,12 +1748,15 @@ def _owner_told(v: object) -> OwnerTold:
     d = _obj(v, "owner_told", {"since", "items"})
 
     def one(x: object, w: str) -> Told:
-        i = _obj(x, w, {"id", "at", "kind"}, {"ask"})
+        i = _obj(x, w, {"id", "at", "kind"}, {"ask", "slip"})
         kind = _lit(i["kind"], f"{w}.kind", TOLD_KINDS)
         if (kind == "new_ask") != ("ask" in i):
             raise ParseError(f"{w}: номер запроса бывает только у нового запроса, и у него обязателен")
+        if (kind == "slip") != ("slip" in i):
+            raise ParseError(f"{w}: номер промаха бывает только у лишнего сообщения, и у него обязателен")
         return Told(_str(i["id"], f"{w}.id"), _time(i["at"], f"{w}.at"), kind,
-                    _str(i["ask"], f"{w}.ask") if "ask" in i else None)
+                    _str(i["ask"], f"{w}.ask") if "ask" in i else None,
+                    _id(i["slip"], f"{w}.slip", SLIP_ID) if "slip" in i else None)
     items = tuple(one(x, f"owner_told.items[{n}]") for n, x in enumerate(_list(d["items"], "owner_told.items")))
     _unique([x.id for x in items], "owner_told.items.id")
     return OwnerTold(_time(d["since"], "owner_told.since"), items)

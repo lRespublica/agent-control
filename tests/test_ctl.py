@@ -2470,6 +2470,15 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
              ("spoke", "x" * 201, 40), ("spoke", "Тихо уже час", 39), ("said", "а что именно?", 38),
              ("spoke", "Всё ещё тихо", 37))
     ok(tmp_path, "owner-told", "1", "--kind", "answer")      # he wrote between: an answer to him is fine
+    told_log(tmp_path, ("spoke", "Можно? Ответь да или нет", 50), ("spoke", "Напоминаю: можно?", 45),
+             ("spoke", "x" * 201, 40), ("spoke", "Тихо уже час", 39), ("said", "а что именно?", 38),
+             ("spoke", "Всё ещё тихо", 37), ("spoke", "Лишнее: пересказ отчёта", 36))
+    assert "--slip S-N" in refused(tmp_path, "owner-told", "1", "--kind", "slip")
+    assert "S-1" in refused(tmp_path, "owner-told", "1", "--kind", "slip", "--slip", "S-1")
+    ok(tmp_path, "slip", "--who", "диспетчер", "--what", "пересказал отчёт владельцу", "--cost", "его время",
+       "--fix", "отметка вида", "--said", "x", "--fix-kind", "guard")
+    ok(tmp_path, "owner-told", "1", "--kind", "slip", "--slip", "S-1")
+    assert "лишних сообщений владельцу за сутки: 1 (S-1)" in run(tmp_path, "checked").stdout
     r = run(tmp_path, "owner-untold")
     assert r.returncode == 0 and r.stdout == "", r.stderr
 
