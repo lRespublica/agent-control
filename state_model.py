@@ -543,7 +543,8 @@ class Task:
     checkins: tuple[Checkin, ...] = ()
     steps: tuple[Step, ...] = ()
     sids: tuple[str, ...] = ()   # log ids of the sessions that marked its start or end themselves; empty = bound by name
-    order: Ordered | StepOf | None = None   # what it rests on; None only on tasks set before the rule         # the dispatcher's own history: never on the owner's page
+    order: Ordered | StepOf | None = None   # what it rests on; None only on tasks set before the rule
+    premise: Premise | None = None          # None only on tasks set before the rule         # the dispatcher's own history: never on the owner's page
 
 
 @dataclass(frozen=True)
@@ -903,6 +904,28 @@ class State:
     owner_told: OwnerTold | None = None
     red_causes: tuple[RedCause, ...] = ()
     stand_waits: tuple[StandWait, ...] = ()
+    priority: Priority | None = None
+
+
+@dataclass(frozen=True)
+class Priority:
+    """The owner's present priority: one ruling of his, shown at every task setting."""
+    ruling: str
+    at: datetime
+
+
+@dataclass(frozen=True)
+class Premise:
+    """What a task stands on: a measurement or a reproduction, and where it can be seen."""
+    text: str
+    source: str     # «msg:ЧЧ:ММ», «path:/…» or «run:…», checked when the task was set
+    advances: str   # how it brings the owner's priority closer
+    tool: ToolKind | None = None
+    unblocks: str | None = None   # a tool task beside running priority work: what of the priority it unblocks today
+
+
+ToolKind = Literal["replay", "stand", "ledger"]
+TOOL_KINDS: tuple[ToolKind, ...] = ("replay", "stand", "ledger")
 
 
 # Red checks on a work: does the server fail on that path, or only the tests (the session's answer, by its message).
@@ -1201,7 +1224,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1248,7 +1271,9 @@ def parse_state(raw: object) -> State:
                items("full_runs", _full_run) if "full_runs" in d else (),
                _owner_told(d["owner_told"]) if "owner_told" in d else None,
                items("red_causes", _red_cause) if "red_causes" in d else (),
-               items("stand_waits", _stand_wait) if "stand_waits" in d else ())
+               items("stand_waits", _stand_wait) if "stand_waits" in d else (),
+               Priority(_id(p["ruling"], "priority.ruling", RULING_ID), _time(p["at"], "priority.at"))
+               if "priority" in d and (p := _obj(d["priority"], "priority", {"ruling", "at"})) else None)
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1342,7 +1367,7 @@ def _phase(d: Mapping[str, object], w: str) -> Waiting | Running | Finished | Cu
 
 
 def _task(v: object, w: str) -> Task:
-    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order"})
+    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order", "premise"})
     e = d["estimate"]
     if isinstance(e, dict) and "none" in e:
         est: Estimated | NotAsked = NotAsked(_str(_obj(e, f"{w}.estimate", {"none"})["none"], f"{w}.estimate.none"))
@@ -1368,7 +1393,14 @@ def _task(v: object, w: str) -> Task:
                 steps=tuple(_step(x, f"{w}.steps[{k}]") for k, x in enumerate(_list(d["steps"], f"{w}.steps")))
                 if "steps" in d else (),
                 sids=tuple(_str(x, f"{w}.sids") for x in _list(d["sids"], f"{w}.sids")) if "sids" in d else (),
-                order=_task_order(d["order"], f"{w}.order") if "order" in d else None)
+                order=_task_order(d["order"], f"{w}.order") if "order" in d else None,
+                premise=_premise(d["premise"], f"{w}.premise") if "premise" in d else None)
+
+
+def _premise(v: object, w: str) -> Premise:
+    d = _obj(v, w, {"text", "source", "advances"}, {"tool", "unblocks"})
+    return Premise(_str(d["text"], f"{w}.text"), _str(d["source"], f"{w}.source"), _str(d["advances"], f"{w}.advances"),
+                   _lit(d["tool"], f"{w}.tool", TOOL_KINDS) if "tool" in d else None, _opt_str(d, "unblocks", w))
 
 
 def _one_of(v: object, w: str, a: str, b: str) -> tuple[str, str]:

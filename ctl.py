@@ -2272,13 +2272,14 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
         raise Refused("спроси у сессии медленные и неудобные места, которые можно ускорить без потери качества: "
                       "--slow-spots «что назвала» или --slow-spots-none «почему не спрашивал»")
     order = task_order(st, a)
+    premise = task_premise(st, a)
     given = answers_from(a)
     need(st, "set", given, "постановка задачи")
     tid = next_id(lst(t, "tasks"), "T")
     item: Raw = {"id": tid, "session": a.session, "what": a.what, "asked": when(a.at), "more": [],
                  "estimate": {"minutes": a.minutes, "basis": a.basis} if a.minutes is not None else {"none": a.not_asked},
                  "slow": {"named": a.slow_spots} if a.slow_spots is not None else {"none": a.slow_spots_none},
-                 "order": order}
+                 "order": order, "premise": premise}
     if questions_raw(st):
         item["answers"] = given
     if steps:
@@ -2287,6 +2288,9 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
     if a.msg:
         mark(st, pick(untracked(st), a.msg), tid)
     print(tid)
+    pr = parse_state(st).priority
+    assert pr is not None   # task_premise refused otherwise
+    print(f"приоритет владельца: {pr.ruling} «{next(r.text for r in parse_state(st).rulings if r.id == pr.ruling)}»")
 
 
 def live_ruling(st: Raw, rid: str) -> None:
@@ -2316,6 +2320,50 @@ def task_order(st: Raw, a: argparse.Namespace) -> Raw:
     if not similar.similar(a.what, [(t.id, t.what)]):
         raise Refused(f"предмет не тот же: {t.id} «{t.what}», а здесь «{a.what}» — нужно --ruling R-N")
     return {"step_of": a.step_of}
+
+
+GUESS_WORD = re.compile(r"предполож|вероятн|похоже|наверн|кажется|видимо|возможно", re.IGNORECASE)
+SOURCE = re.compile(r"(msg|path|run):(.+)")
+
+
+def task_premise(st: Raw, a: argparse.Namespace) -> Raw:
+    """A task stands on a measurement or a reproduction one can open, and says how it serves the owner's priority."""
+    pr = parse_state(st).priority
+    if pr is None:
+        raise Refused("приоритет владельца не записан: ctl.py priority R-N (его слово)")
+    if not a.premise or not a.source or not a.advances:
+        raise Refused("задаче нужны --premise «замер или воспроизведение», --source msg:ЧЧ:ММ | path:/… | run:… "
+                      "и --advances «как приближает приоритет владельца»")
+    if g := GUESS_WORD.search(f"{a.premise} {a.source}"):
+        raise Refused(f"посылка — догадка («{g.group(0)}…»): сначала замер или воспроизведение, потом задача")
+    m = SOURCE.fullmatch(a.source.strip())
+    if m is None or not m.group(2).strip():
+        raise Refused("--source: msg:ЧЧ:ММ (сообщение сессии), path:/путь (файл или папка) или run:номер (прогон)")
+    kind, ref = m.group(1), m.group(2).strip()
+    if kind == "msg" and len([h for h in messages(st)[1] if ref in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]) != 1:
+        raise Refused(f"--source msg:{ref}: нужно ровно одно сообщение сессии в это время (ctl.py untracked)")
+    if kind == "path" and not Path(ref).exists():
+        raise Refused(f"--source path:{ref}: такого пути нет")
+    item: Raw = {"text": a.premise, "source": a.source.strip(), "advances": a.advances}
+    if a.tool:
+        item["tool"] = a.tool
+        tm = parse_state(st).timing
+        on_priority = [t for t in (tm.tasks if tm else ()) if isinstance(t.phase, timing.Running)
+                       and isinstance(t.order, state_model.Ordered) and t.order.ruling == pr.ruling]
+        ordered = a.ruling and similar.similar(a.what, [(r.id, f"{r.text} {r.about or ''}") for r in parse_state(st).rulings
+                                                        if r.id == a.ruling])
+        if on_priority and not ordered:
+            if not a.unblocks:
+                raise Refused(f"идёт работа по приоритету ({', '.join(t.id for t in on_priority)}), а это работа на "
+                              "инструмент: --unblocks «что из приоритета она разблокирует сегодня», или запиши её на "
+                              "потом: ctl.py defer")
+            item["unblocks"] = a.unblocks
+    return item
+
+
+def c_priority(st: Raw, a: argparse.Namespace) -> None:
+    live_ruling(st, a.ruling)
+    st["priority"] = {"ruling": a.ruling, "at": now_iso()}
 
 
 def own_task(st: Raw, a: argparse.Namespace) -> Raw:
@@ -2613,7 +2661,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "full-run": c_full_run,
+    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -2715,6 +2763,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--kind", choices=tuple(TOLD_FLAGS))
     s.add_argument("--ask", help="A-N: запрос, который сообщение открывает (только с --kind new-ask)")
     cmd("owner-untold", "сообщения владельцу без вида, по порядку")
+    s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
+    s.add_argument("ruling", help="R-N")
     s = cmd("red-cause", "ответ сессии по красному на работе: падает сервер на этом пути или только тесты")
     s.add_argument("pr", type=int)
     s.add_argument("--msg", required=True, help="ЧЧ:ММ или ЧЧ:ММ:СС сообщения сессии с этим ответом")
@@ -2810,6 +2860,11 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--slow-spots-none", help="не спрашивал: почему")
     s.add_argument("--ruling", help="R-N: решение владельца, по которому задача поставлена")
     s.add_argument("--step-of", help="T-N: шаг идущей задачи той же сессии с тем же предметом")
+    s.add_argument("--premise", help="на чём задача стоит: замер или воспроизведение, не догадка")
+    s.add_argument("--source", help="где это видно: msg:ЧЧ:ММ (сообщение сессии), path:/путь или run:номер прогона")
+    s.add_argument("--advances", help="как задача приближает приоритет владельца")
+    s.add_argument("--tool", choices=state_model.TOOL_KINDS, help="работа на инструмент: повтор, стенд или учёт")
+    s.add_argument("--unblocks", help="работа на инструмент при идущей по приоритету: что из приоритета она разблокирует сегодня")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
     s = cmd("task-start", "задача начата (по часам хоста)", at=True)

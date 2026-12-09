@@ -528,6 +528,7 @@ def timing_ready(tmp: Path) -> None:
     ok(tmp, "timing", "--start", "2000-01-01T00:00+00:00")
     ok(tmp, "timing", "--split-minutes", "999")         # the split rule has its own test
     ok(tmp, "ruling", "Делай", "--area", "agents", "--about", ABOUT)   # R-1: the owner's word every test task rests on
+    ok(tmp, "priority", "R-1")
     (tmp / "log.jsonl").write_text("")
 
 
@@ -546,8 +547,8 @@ def test_a_task_message_without_an_estimate_blocks_checked(tmp_path: Path) -> No
     err = refused(tmp_path, "checked")
     assert "сроки" in err and "Сделай прогон" in err
     assert "сообщений без отметки: 1" in run(tmp_path, "untracked").stdout
-    refused(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45")          # an estimate needs its basis
-    r = run(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45", "--basis", "прошлый 40", "--msg", "1",
+    refused(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45")          # an estimate needs its basis
+    r = run(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "45", "--basis", "прошлый 40", "--msg", "1",
             "--at", ago(44))
     assert r.returncode == 0 and r.stdout.startswith("T-1")
     assert state(tmp_path)["timing"]["marks"][0]["task"] == "T-1"
@@ -559,7 +560,7 @@ def test_a_task_message_without_an_estimate_blocks_checked(tmp_path: Path) -> No
 def test_an_expired_estimate_without_a_fact_blocks_checked(tmp_path: Path) -> None:
     """Guard b: the estimate ran out and there is neither an end nor a new estimate."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(60))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(60))
     ok(tmp_path, "task-start", "T-1", "--at", ago(50))
     assert "оценка истекла" in refused(tmp_path, "checked")
     ok(tmp_path, "task-more", "T-1", "--time-only", "тест", "--minutes", "90", "--why", "модель думает дольше")
@@ -569,9 +570,9 @@ def test_an_expired_estimate_without_a_fact_blocks_checked(tmp_path: Path) -> No
 
 def test_a_task_never_started_blocks_checked(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     assert "начало не отмечено" in refused(tmp_path, "checked")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Другое", "--minutes", "40", "--basis", "x", "--at", ago(39))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Другое", "--minutes", "40", "--basis", "x", "--at", ago(39))
     ok(tmp_path, "task-start", "T-2", "--at", ago(38))
     ok(tmp_path, "checked")                                                   # queued behind a running one: fine
     ok(tmp_path, "task-done", "T-2", "--at", ago(1))
@@ -584,14 +585,14 @@ def test_a_task_never_started_blocks_checked(tmp_path: Path) -> None:
 def test_a_miss_past_the_threshold_without_a_cause_blocks_checked(tmp_path: Path) -> None:
     """Guard c: closed with actual and estimate apart by more than the threshold, and no cause written."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "как человек", "--at", ago(30))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "как человек", "--at", ago(30))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     ok(tmp_path, "task-done", "T-1", "--at", ago(11))                          # 9 min against 60
     assert "причина не записана" in refused(tmp_path, "checked")
     r = run(tmp_path, "task-cause", "T-1", "--text", "оценивала как человек", "--new-cause", "Текст оценивает как человек")
     assert r.returncode == 0 and "C-1" in r.stdout
     ok(tmp_path, "checked")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Ещё правки", "--minutes", "50", "--basis", "x", "--at", ago(9))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Ещё правки", "--minutes", "50", "--basis", "x", "--at", ago(9))
     ok(tmp_path, "task-start", "T-2", "--at", ago(8))
     ok(tmp_path, "task-done", "T-2", "--at", ago(1))
     ok(tmp_path, "task-cause", "T-2", "--text", "снова", "--repeat", "C-1")
@@ -603,7 +604,7 @@ def test_a_miss_past_the_threshold_without_a_cause_blocks_checked(tmp_path: Path
 def test_within_the_threshold_needs_no_cause(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "timing", "--threshold", "0.5")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "20", "--basis", "x", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "20", "--basis", "x", "--at", ago(40))
     ok(tmp_path, "task-start", "T-1", "--at", ago(31))
     ok(tmp_path, "task-done", "T-1", "--at", ago(1))                           # 30 against 20: +50 %, not past 0.5
     ok(tmp_path, "checked")
@@ -625,7 +626,7 @@ def heard(tmp: Path, *msgs: tuple[str, str, int]) -> None:
 def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp_path: Path) -> None:
     """Guard d: every message a session sends needs a mark; closing the task with --msg gives it one."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
     heard(tmp_path, ("alpha", "до начала?", 95), ("alpha", "закончила прогон?", 40), ("other", "не про задачу?", 40))
@@ -642,7 +643,7 @@ def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp
 def test_a_task_touch_without_msg_leaves_the_message_listed(tmp_path: Path) -> None:
     """A case: the task was extended, the message was about the order of work, and slipped by."""
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
        "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     heard(tmp_path, ("alpha", "1. Стендовый прогон: порядок действий?", 40))
@@ -654,7 +655,7 @@ def test_a_task_touch_without_msg_leaves_the_message_listed(tmp_path: Path) -> N
 
 def test_a_session_message_marked_not_a_finish(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
     heard(tmp_path, ("alpha", "вопрос по стенду?", 40))
     refused(tmp_path, "checked")
@@ -678,7 +679,7 @@ def test_timing_parser_refuses_impossible_tasks() -> None:
 
 def test_export_refuses_on_a_deadline_hole(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl")}
     r = subprocess.run([sys.executable, str(HERE / "export_artifact.py"), "--out", str(tmp_path / "a")], env=env,
                        capture_output=True, text=True)
@@ -688,7 +689,7 @@ def test_export_refuses_on_a_deadline_hole(tmp_path: Path) -> None:
 def test_a_session_marks_its_own_start_and_end_by_the_host_clock(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "session", "other", "--about", "a", "--where", "b")
-    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
     refused(tmp_path, "task-start", "T-1", "--by", "other")                     # not its task
     refused(tmp_path, "task-start", "T-1", "--by", "proj-96", "--at", "00:00")   # no own clock
     ok(tmp_path, "task-start", "T-1", "--by", "proj-96")
@@ -712,7 +713,7 @@ def test_the_dispatchers_own_log_is_never_bound_to_a_task_and_is_labelled_as_the
             "input_tokens": 10, "output_tokens": 10}}}) + "\n")
     timing_ready(tmp_path)
     ok(tmp_path, "dispatcher-log", str(disp))
-    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "d1")
     ok(tmp_path, "task-start", "T-1", "--by", "proj-96")
     assert "sids" not in state(tmp_path)["timing"]["tasks"][0] or state(tmp_path)["timing"]["tasks"][0]["sids"] == []
@@ -735,7 +736,7 @@ def test_detail_is_kept_shown_in_the_full_timeline_and_never_on_the_page(tmp_pat
        "--detail", marker + "2", "--at", ago(9))
     ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить", "--detail", marker + "3", "--at", ago(8))
     ok(tmp_path, "milestone", "proj-96", "Сделан первый шаг", "--detail", marker + "4", "--at", ago(7))
-    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x", "--detail", marker + "5", "--at", ago(6))
+    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x", "--detail", marker + "5", "--at", ago(6))
     ok(tmp_path, "detail", "decision", "D-1", "--text", "дописано позже")
     ok(tmp_path, "close", "A-1", "--read", "--answer", "да", "--at", ago(5))
     st = load(tmp_path)
@@ -790,15 +791,15 @@ def test_a_message_that_arrived_mid_turn_is_heard_too(tmp_path: Path) -> None:
 def test_a_task_needs_the_slow_spots_question(tmp_path: Path) -> None:
     """At every task the session names what is slow or awkward and could be faster."""
     timing_ready(tmp_path)
-    assert "медленные" in refused(tmp_path, "task", "alpha", "--ruling", "R-1", "--what", "Прогон", "--minutes", "30", "--basis", "x")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--what", "Прогон", "--minutes", "30", "--basis", "x",
+    assert "медленные" in refused(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x",
        "--slow-spots", "ожидание сборки; ручной вход на чистой машине")
     assert state(tmp_path)["timing"]["tasks"][0]["slow"] == {"named": "ожидание сборки; ручной вход на чистой машине"}
 
 
 def test_a_missed_task_without_a_later_review_of_the_order_blocks_checked(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Правки", "--minutes", "60", "--basis", "x",
        "--at", ago(30 * 60))
     ok(tmp_path, "task-start", "T-1", "--at", ago(25 * 60 + 5))
     ok(tmp_path, "task-done", "T-1", "--at", ago(25 * 60))                       # missed, 25 hours ago
@@ -928,7 +929,7 @@ def questions_ready(tmp: Path) -> None:
 
 def test_a_task_is_not_set_without_the_setting_questions(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    base = ("task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    base = ("task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
     err = refused(tmp_path, *base)
     assert "Q-2 «Чтобы что?»" in err and "Q-3" not in err                          # the estimate covers Q-3
     refused(tmp_path, *base, "--answer", "Q-9", "x")                                # no such question
@@ -939,7 +940,7 @@ def test_a_task_is_not_set_without_the_setting_questions(tmp_path: Path) -> None
 
 def test_a_rounds_only_question_is_not_required_when_a_task_is_set_and_can_be_moved_back(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    base = ("task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    base = ("task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
     ok(tmp_path, "question-set", "Q-2", "--rounds-only")
     ok(tmp_path, *base)                                                             # Q-2 is asked in rounds only
     assert "Q-2. Чтобы что? — только в кругах" in (tmp_path / "QUESTIONS.md").read_text()
@@ -951,7 +952,7 @@ def test_a_rounds_only_question_is_not_required_when_a_task_is_set_and_can_be_mo
 
 def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -964,7 +965,7 @@ def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> No
 def test_a_task_on_a_gated_feature_is_accepted_with_no_user_check(tmp_path: Path) -> None:
     """The owner dropped the plain-user check: no acceptance asks for its verdict, and the flags are gone."""
     questions_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -978,7 +979,7 @@ def test_a_task_on_a_gated_feature_is_accepted_with_no_user_check(tmp_path: Path
 
 def test_a_task_off_the_gated_features_needs_no_user_check(tmp_path: Path) -> None:
     questions_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x",
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -1087,7 +1088,7 @@ def test_not_applicable_needs_a_reason_and_never_for_the_three_features(tmp_path
 
 def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "П", "--minutes", "30",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "П", "--minutes", "30",
        "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(70))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
@@ -1100,7 +1101,7 @@ def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) 
 def test_a_big_task_is_set_in_steps(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "timing", "--split-minutes", "45")
-    base = ("task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "мерка")
+    base = ("task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "мерка")
     assert "разбей на подзадачи" in refused(tmp_path, *base, "--minutes", "90")
     refused(tmp_path, *base, "--minutes", "90", "--step", "a", "--step-minutes", "30", "--step", "b", "--step-minutes", "30")
     ok(tmp_path, *base, "--step", "подготовка", "--step-minutes", "15", "--step", "прогон", "--step-minutes", "40",
@@ -1113,7 +1114,7 @@ def test_a_step_that_wants_a_checkin_blocks_until_one_is_held(tmp_path: Path) ->
     hamster_ready(tmp_path)                    # Q-4 «what you saw» takes no «n/a»
     ok(tmp_path, "question-set", "Q-1", "--during")
     ok(tmp_path, "question-set", "Q-5", "--during")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(95))
@@ -1258,7 +1259,7 @@ def main_changes(mainline: Path, name: str, text: str) -> None:
 def behind_ready(tmp: Path) -> tuple[Path, Path]:
     timing_ready(tmp)
     mainline, work = repo_pair(tmp)
-    ok(tmp, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Работа", "--minutes", "30", "--basis", "x")
+    ok(tmp, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Работа", "--minutes", "30", "--basis", "x")
     ok(tmp, "task-start", "T-1")
     return mainline, work
 
@@ -1312,7 +1313,7 @@ def test_the_same_file_changed_on_both_sides_blocks_until_told(tmp_path: Path) -
     assert "сводится без расхождений" in out and "изменила её файлы (1): a.txt" in out
     err = refused(tmp_path, "checked")
     assert "та изменила 1 файл из тех, что меняет работа" in err and "main" not in err.split("ctl.py")[0]
-    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Ещё", "--minutes", "20", "--basis", "x")
+    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Ещё", "--minutes", "20", "--basis", "x")
     assert "сначала свести" in refused(tmp_path, "task-start", "T-2")
     data = owner_data.build(load(tmp_path), datetime.now().astimezone(), datetime.now().astimezone())
     assert "изменила 1 файл" in data["agents"][0]["behind"] and "От вас ничего не нужно" in data["agents"][0]["behind"]
@@ -1400,7 +1401,7 @@ def test_told_takes_an_already_marked_message_newer_than_mains_last_move(tmp_pat
 def test_a_checkin_takes_the_sessions_already_marked_message_by_time(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "question-set", "Q-1", "--during")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20")
     ok(tmp_path, "task-start", "T-1")
     ok(tmp_path, "task-step", "T-1", "1"); ok(tmp_path, "task-step", "T-1", "2")
@@ -1418,7 +1419,7 @@ def test_a_session_behind_main_cannot_check_in(tmp_path: Path) -> None:
     mainline, work = behind_ready(tmp_path)                                       # T-1 runs, no steps
     ok(tmp_path, "session", "proj-96", "--worktree", str(work))
     ok(tmp_path, "red")
-    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Шаги", "--basis", "x",
+    ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Шаги", "--basis", "x",
        "--step", "a", "--step-minutes", "10", "--step", "b", "--step-minutes", "10")
     ok(tmp_path, "task-start", "T-2"); ok(tmp_path, "task-step", "T-2", "1")
     (work / "a.txt").write_text("mine\n"); sh(work, "commit", "-qam", "work")
@@ -1634,7 +1635,7 @@ def test_a_condition_the_tool_sees_itself_blocks_at_once(tmp_path: Path) -> None
     ok(tmp_path, "defer", "--what", "Проверить стенд", "--who", "alpha", "--when", "stand_free", "--at", ago(30))
     ok(tmp_path, "checked")                                                    # nothing is seen yet
     ok(tmp_path, "pause", "on", "--said", "стоп всем", "--at", ago(25))
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     ok(tmp_path, "checked")                                                    # a recorded pause is on: a started task proves nothing
     ok(tmp_path, "pause", "off", "--said", "продолжаем", "--at", ago(10))
@@ -1649,7 +1650,7 @@ def test_a_condition_the_tool_sees_itself_blocks_at_once(tmp_path: Path) -> None
 def test_work_going_means_the_pause_is_over_when_no_pause_was_recorded(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "defer", "--what", "Повторить прогон", "--who", "alpha", "--when", "pause_lifted", "--at", ago(30))
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(20))
     ok(tmp_path, "task-start", "T-1", "--at", ago(20))
     assert "W-1" in refused(tmp_path, "checked")
     assert "уже наступило: 1" in run(tmp_path, "handover").stdout
@@ -1657,7 +1658,7 @@ def test_work_going_means_the_pause_is_over_when_no_pause_was_recorded(tmp_path:
 
 def test_unaccepted_tasks_are_listed_and_a_gone_sessions_task_closes_with_a_reason(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     ok(tmp_path, "task-start", "T-1", "--at", ago(40)); ok(tmp_path, "task-done", "T-1", "--at", ago(10))
     out = run(tmp_path, "tracker", "--unaccepted").stdout
     assert "T-1  alpha" in out and "Прогон" in out and "не принято: 1" in out
@@ -1684,13 +1685,13 @@ def test_the_draw_names_every_session_with_an_open_task_or_one_that_moved_this_h
     for n in ("alpha", "beta", "gamma", "delta", "eps", "zeta"):
         ok(tmp_path, "session", n, "--about", "x", "--where", "y", "--no-code", "тест")
     task = ("--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--answer", "Q-2", "x")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", *task); ok(tmp_path, "task-start", "T-1")
-    ok(tmp_path, "task", "beta", "--ruling", "R-1", *task)                                            # set, not started yet
-    ok(tmp_path, "task", "gamma", "--ruling", "R-1", *task, "--at", ago(90)); ok(tmp_path, "task-start", "T-3", "--at", ago(80))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", *task); ok(tmp_path, "task-start", "T-1")
+    ok(tmp_path, "task", "beta", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", *task)                                            # set, not started yet
+    ok(tmp_path, "task", "gamma", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", *task, "--at", ago(90)); ok(tmp_path, "task-start", "T-3", "--at", ago(80))
     ok(tmp_path, "task-done", "T-3", "--at", ago(30))                             # ended within the hour
-    ok(tmp_path, "task", "delta", "--ruling", "R-1", *task, "--at", ago(300)); ok(tmp_path, "task-start", "T-4", "--at", ago(290))
+    ok(tmp_path, "task", "delta", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", *task, "--at", ago(300)); ok(tmp_path, "task-start", "T-4", "--at", ago(290))
     ok(tmp_path, "task-done", "T-4", "--at", ago(200))                            # ended long ago
-    ok(tmp_path, "task", "zeta", "--ruling", "R-1", *task); ok(tmp_path, "task-start", "T-5")
+    ok(tmp_path, "task", "zeta", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", *task); ok(tmp_path, "task-start", "T-5")
     out = run(tmp_path, "round-draw").stdout
     assert "спросить: alpha, beta, gamma, zeta" in out
     assert state(tmp_path)["rounds"]["draws"][-1]["sessions"] == ["alpha", "beta", "gamma", "zeta"]
@@ -1702,7 +1703,7 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
     assert "round-draw" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", "Q-1", *tail)   # no lot, no round
     refused(tmp_path, "round-draw")                                                # nobody works: nobody to ask
     ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка",
        "--answer", "Q-2", "чтобы проверить жребий")
     ok(tmp_path, "task-start", "T-1")
     out = run(tmp_path, "round-draw", "--at", ago(50)).stdout
@@ -1868,7 +1869,7 @@ def test_measure_day_says_no_data_and_keeps_the_variant(tmp_path: Path) -> None:
 
 def board_task(tmp: Path) -> None:
     timing_ready(tmp)
-    ok(tmp, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    ok(tmp, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
 
 
 def test_say_takes_only_non_blocking_kinds(tmp_path: Path) -> None:
@@ -2045,7 +2046,7 @@ def test_incoming_lists_a_sessions_own_messages_with_time_and_kind(tmp_path: Pat
 def test_a_checkin_takes_the_sessions_last_round_answer_after_the_step(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
     ok(tmp_path, "question-set", "Q-1", "--during")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "x", "--what", "Прогон", "--basis", "x",
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(95))
@@ -2064,7 +2065,7 @@ def test_a_checkin_takes_the_sessions_last_round_answer_after_the_step(tmp_path:
 
 def test_tasks_closed_without_acceptance_are_one_slip(tmp_path: Path) -> None:
     board_task(tmp_path)
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Второй", "--minutes", "30", "--basis", "x")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Второй", "--minutes", "30", "--basis", "x")
     ok(tmp_path, "task-start", "T-1"); ok(tmp_path, "task-done", "T-1")
     refused(tmp_path, "task-unaccepted", "T-1", "T-2", "--why", "зонтичные")        # T-2 not ended: nothing written
     refused(tmp_path, "task-unaccepted", "T-1")                                       # a reason is required
@@ -2406,7 +2407,8 @@ def test_the_record_is_read_from_where_the_last_call_stopped_and_again_when_repl
 def test_a_task_rests_on_the_owners_ruling_or_a_running_task(tmp_path: Path) -> None:
     """R-407: new work for a session needs the owner's ruling, or is a step of a running task on the same subject."""
     timing_ready(tmp_path)
-    base = ("task", "alpha", "--slow-spots-none", "тест", "--minutes", "30", "--basis", "x")
+    base = ("task", "alpha", "--slow-spots-none", "тест", "--minutes", "30", "--basis", "x",
+            "--premise", "замер", "--source", "path:/", "--advances", "тест")
     assert "--ruling R-N" in refused(tmp_path, *base, "--what", "Прогон формы на стенде")
     assert "нет" in refused(tmp_path, *base, "--what", "Прогон формы на стенде", "--ruling", "R-9")
     ok(tmp_path, *base, "--what", "Прогон формы на стенде", "--ruling", "R-1")
@@ -2518,7 +2520,7 @@ def test_a_stand_window_is_not_put_off_over_red_tests_alone(tmp_path: Path) -> N
     assert "только в тестах" in refused(tmp_path, *defer, "--pr", "7")
     ok(tmp_path, "red-cause", "7", "--msg", at(5), "--server")
     ok(tmp_path, *defer, "--pr", "7")
-    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--slow-spots-none", "тест", "--what", "Проход формы на стенде",
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Проход формы на стенде",
        "--minutes", "200", "--basis", "x", "--at", ago(90))
     ok(tmp_path, "task-start", "T-1", "--at", ago(80))
     (tmp_path / "log.jsonl").write_text("")
@@ -2528,3 +2530,30 @@ def test_a_stand_window_is_not_put_off_over_red_tests_alone(tmp_path: Path) -> N
     refused(tmp_path, "stand-wait", "T-1", "--why", "pause")
     ok(tmp_path, "stand-wait", "T-1", "--why", "server")
     assert "окна стенда" not in run(tmp_path, "untracked").stdout
+
+
+def test_a_task_stands_on_a_measurement_and_serves_the_priority(tmp_path: Path) -> None:
+    """R-407, fifth: no task on a guess; tool work beside running priority work says what of the priority it unblocks."""
+    timing_ready(tmp_path)
+    heard(tmp_path, ("alpha", "НАХОДКА | форма | замер: поле телефона пустое на шаге 3", 5))
+    from datetime import datetime, timedelta
+    at5 = (datetime.now().astimezone() - timedelta(minutes=5)).strftime("%H:%M")
+    base = ("task", "alpha", "--slow-spots-none", "тест", "--minutes", "30", "--basis", "x", "--ruling", "R-1")
+    assert "--premise" in refused(tmp_path, *base, "--what", "Починить поле телефона")
+    good = ("--premise", "поле пустое на шаге 3", "--source", f"msg:{at5}", "--advances", "форма доходит до отправки")
+    assert "догадка" in refused(tmp_path, *base, "--what", "Починить поле телефона", "--premise", "вероятно, поле пустое",
+                                *good[2:])
+    assert "--source:" in refused(tmp_path, *base, "--what", "Починить поле", *good[:2], "--source", "msg:", *good[4:])
+    assert "ровно одно" in refused(tmp_path, *base, "--what", "Починить поле", *good[:2], "--source", "msg:00:00", *good[4:])
+    assert "такого пути нет" in refused(tmp_path, *base, "--what", "Починить поле", *good[:2], "--source", "path:/нет/такого",
+                                        *good[4:])
+    r = run(tmp_path, *base, "--what", "Починить поле телефона", *good)
+    assert r.returncode == 0 and "приоритет владельца: R-1 «Делай»" in r.stdout, r.stderr
+    ok(tmp_path, "task-start", "T-1")
+    tool = ("task", "beta", "--slow-spots-none", "тест", "--minutes", "30", "--basis", "x", "--ruling", "R-1",
+            "--what", "Охрана учёта сообщений в инструменте", *good, "--tool", "ledger")
+    err = refused(tmp_path, *tool)
+    assert "--unblocks" in err and "ctl.py defer" in err
+    ok(tmp_path, *tool, "--unblocks", "диспетчер быстрее видит находки формы")
+    ok(tmp_path, "ruling", "Сделай охрану учёта сообщений", "--area", "agents", "--about", "охрана учёта сообщений: ставить ли её сессии")
+    ok(tmp_path, *tool[:9], "R-2", *tool[10:])            # the owner ordered this very tool work: no --unblocks needed
