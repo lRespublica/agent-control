@@ -1914,7 +1914,8 @@ def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: 
     assert all(w in left for w in ("нужен выбор", "упёрлась", "T-77"))
     assert not any(w in left for w in ("прогон слит", "освободил", "три ответа", "приняла"))
     assert "без отметки" in refused(tmp_path, "checked")
-    for _ in range(3):
+    ok(tmp_path, "track", "1", "--task", "T-1", "--kind", "decision")   # a request for a decision is never «nothing to record»
+    for _ in range(2):
         ok(tmp_path, "track", "1", "--none", "--kind", "finding")
     ok(tmp_path, "checked")
     marks = {m["summary"][:6]: m for m in state(tmp_path)["timing"]["marks"]}
@@ -2487,8 +2488,8 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
        "--fix", "отметка вида", "--said", "x", "--fix-kind", "guard")
     ok(tmp_path, "owner-told", "1", "--kind", "slip", "--slip", "S-1")
     assert "лишних сообщений владельцу за сутки: 1 (S-1)" in run(tmp_path, "checked").stdout
-    r = run(tmp_path, "owner-untold")
-    assert r.returncode == 0 and r.stdout == "", r.stderr
+    r = run(tmp_path, "owner-untold")   # nothing untold; the fresh surplus opens every call
+    assert r.returncode == 0 and r.stdout == "лишних сообщений владельцу за сутки: 1 (S-1)\n", r.stderr
 
 
 def fake_gh(tmp: Path, files: list[str], head: str, buckets: list[str], labels: list[str]) -> None:
@@ -2651,3 +2652,41 @@ def test_a_long_run_stops_or_is_vouched_for_when_a_finding_comes(tmp_path: Path)
     assert "во время прогона нет" in refused(tmp_path, "run-end", "T-1", "--unmet", "--msg", at_hm(3))   # not alpha's
     ok(tmp_path, "run-end", "T-1", "--unmet", "--msg", at_hm(5))
     parse_state(state(tmp_path))
+
+
+def test_a_message_to_the_owner_is_checked_before_it_is_sent(tmp_path: Path) -> None:
+    """S-58: a kind is checked before sending; a message sent with no allowed print counts as surplus by itself."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    (tmp_path / "gh").write_text("#!/bin/sh\necho '{\"state\": \"MERGED\"}'\n")
+    (tmp_path / "gh").chmod(0o755)
+    told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "m.txt").write_text("Влито: работа 7.\n")
+    (tmp_path / "a.txt").write_text("Отвечаю: всё идёт.")
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    assert "ничего не писал" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    assert "--pr N" in refused(tmp_path, "owner-say", "--kind", "merged", "--file", str(tmp_path / "m.txt"))
+    assert "Влито: работа 7." in run(tmp_path, "owner-say", "--kind", "merged", "--pr", "7", "--file", str(tmp_path / "m.txt")).stdout
+    told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
+             ("spoke", "Влито: работа 7.", 0), ("spoke", "Пересказ хода работ", 0))
+    r = run(tmp_path, "owner-untold")
+    assert r.stdout.splitlines()[0] == "лишних сообщений владельцу за сутки: 1", r.stdout
+    assert "До правила" in r.stdout and "Влито" not in r.stdout and "Пересказ" not in r.stdout
+    assert run(tmp_path, "rulings").stdout.startswith("лишних сообщений владельцу за сутки: 1")   # any call
+    told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
+             ("spoke", "Влито: работа 7.", 0), ("spoke", "Влито: работа 7.", 0))
+    assert run(tmp_path, "owner-untold").stdout.startswith("лишних сообщений владельцу за сутки: 1")  # a print serves once
+
+
+def test_messages_are_not_reconciled_in_a_batch(tmp_path: Path) -> None:
+    """S-58: --none is refused on a message with words of a decision, and after three in a row within a minute."""
+    owner_ready(tmp_path)
+    sent(tmp_path, *[(t, 5 - i) for i, t in enumerate(["Принимаю: делай так", "вопрос 1", "вопрос 2", "вопрос 3", "вопрос 4"])])
+    assert "decide" in refused(tmp_path, "track", "1", "--none")
+    assert "decide" in refused(tmp_path, "reconcile", "1", "--none")
+    ok(tmp_path, "reconcile", "1", "--decision", "D-1")
+    ok(tmp_path, "reconcile", "1", "--none")
+    ok(tmp_path, "reconcile", "1", "--none")
+    ok(tmp_path, "reconcile", "1", "--none")
+    assert "подряд" in refused(tmp_path, "reconcile", "1", "--none")

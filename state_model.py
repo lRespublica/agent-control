@@ -574,6 +574,7 @@ class Mark:
     summary: str
     task: str | None
     proto: Proto | None = None   # an incoming message's kind under the protocol; None on marks made before it
+    decision: str | None = None  # D-N it was recorded as, for a message with no task that carries words of a decision
 
 
 # The message protocol (docs/protocol.md): six kinds a session sends, or off.
@@ -906,6 +907,7 @@ class State:
     stand_waits: tuple[StandWait, ...] = ()
     priority: Priority | None = None
     runs: tuple[Run, ...] = ()
+    nones: tuple[datetime, ...] = ()   # times of «nothing to record» marks in a row; a mark with a record empties it
 
 
 @dataclass(frozen=True)
@@ -1015,6 +1017,8 @@ class Told:
 class OwnerTold:
     since: datetime
     items: tuple[Told, ...]
+    say_since: datetime | None = None   # from here a message counts only if checked before sending; else it is surplus
+    allowed: tuple[Told, ...] = ()      # checked before sending; id is the message's print (size|opening words)
 
 
 @dataclass(frozen=True)
@@ -1260,7 +1264,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs", "nones"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1310,7 +1314,8 @@ def parse_state(raw: object) -> State:
                items("stand_waits", _stand_wait) if "stand_waits" in d else (),
                Priority(_id(p["ruling"], "priority.ruling", RULING_ID), _time(p["at"], "priority.at"))
                if "priority" in d and (p := _obj(d["priority"], "priority", {"ruling", "at"})) else None,
-               items("runs", _run) if "runs" in d else ())
+               items("runs", _run) if "runs" in d else (),
+               tuple(_time(x, "nones") for x in _list(d["nones"], "nones")) if "nones" in d else ())
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1519,11 +1524,14 @@ def _timing(v: object) -> Timing:
                        _str(m["measure"], f"{w}.measure"))
 
     def mark(x: object, w: str) -> Mark:
-        m = _obj(x, w, {"id", "at", "kind", "who", "summary"}, {"task", "proto"})
+        m = _obj(x, w, {"id", "at", "kind", "who", "summary"}, {"task", "proto", "decision"})
+        if "decision" in m and "task" in m:
+            raise ParseError(f"{w}: решение — только у сообщения без задачи")
         return Mark(_str(m["id"], f"{w}.id"), _time(m["at"], f"{w}.at"), _lit(m["kind"], f"{w}.kind", ("sent", "heard")),
                     _str(m["who"], f"{w}.who"), m["summary"] if isinstance(m["summary"], str) else "",
                     _id(m["task"], f"{w}.task", TASK_ID) if "task" in m else None,
-                    _lit(m["proto"], f"{w}.proto", PROTO_KEYS) if "proto" in m else None)
+                    _lit(m["proto"], f"{w}.proto", PROTO_KEYS) if "proto" in m else None,
+                    _id(m["decision"], f"{w}.decision", DECISION_ID) if "decision" in m else None)
     def review(x: object, w: str) -> Review:
         r = _obj(x, w, {"at", "session", "found", "taken"}, {"decision", "detail"})
         return Review(_time(r["at"], f"{w}.at"), _str(r["session"], f"{w}.session"), _str(r["found"], f"{w}.found"),
@@ -1800,7 +1808,7 @@ def _stand_wait(v: object, w: str) -> StandWait:
 
 
 def _owner_told(v: object) -> OwnerTold:
-    d = _obj(v, "owner_told", {"since", "items"})
+    d = _obj(v, "owner_told", {"since", "items"}, {"say_since", "allowed"})
 
     def one(x: object, w: str) -> Told:
         i = _obj(x, w, {"id", "at", "kind"}, set(TOLD_FACT))
@@ -1817,7 +1825,9 @@ def _owner_told(v: object) -> OwnerTold:
                     _id(i["task"], f"{w}.task", TASK_ID) if "task" in i else None)
     items = tuple(one(x, f"owner_told.items[{n}]") for n, x in enumerate(_list(d["items"], "owner_told.items")))
     _unique([x.id for x in items], "owner_told.items.id")
-    return OwnerTold(_time(d["since"], "owner_told.since"), items)
+    allowed = tuple(one(x, f"owner_told.allowed[{n}]") for n, x in enumerate(_list(d.get("allowed", []), "owner_told.allowed")))
+    return OwnerTold(_time(d["since"], "owner_told.since"), items,
+                     _time(d["say_since"], "owner_told.say_since") if "say_since" in d else None, allowed)
 
 
 def _stand_window(v: object, w: str) -> StandWindow:

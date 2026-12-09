@@ -923,6 +923,26 @@ def c_watcher(st: Raw, a: argparse.Namespace) -> None:
     print("ok")
 
 
+DECISION_WORDS = re.compile(r"\b(решение|решаю|принимаю|согласен|убери|делай)\b", re.I)
+NONE_ROW, NONE_WINDOW = 3, timedelta(minutes=1)   # more «nothing to record» in a row within a minute is a batch
+
+
+def none_gate(st: Raw, text: str, decision: str | None) -> None:
+    """A mark with no record: refused on words of a decision, and as the fourth in a row within a minute."""
+    if decision is not None:
+        find(lst(st, "decisions"), "id", decision, "решение")
+        st["nones"] = []
+        return
+    if w := DECISION_WORDS.search(text):
+        raise Refused(f"в сообщении слово решения «{w.group(0)}»: запиши ctl.py decide …, затем отметь с --decision D-N")
+    now = datetime.now().astimezone()
+    recent = [t for t in parse_state(st).nones if now - t <= NONE_WINDOW]
+    if len(recent) >= NONE_ROW:
+        raise Refused(f"«записывать нечего» {NONE_ROW + 1}-й раз подряд за минуту: сверка пачкой не принимается — "
+                      "прочти сообщение; решение — ctl.py decide …, затем --decision D-N")
+    st["nones"] = [t.isoformat(timespec="seconds") for t in recent] + [now.isoformat(timespec="seconds")]
+
+
 def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
     if a.start:
         st.setdefault("reconciled", {"since": when(a.start), "items": []})
@@ -952,9 +972,8 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         hit = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
-    if a.decision:
-        find(lst(st, "decisions"), "id", a.decision, "решение")
     s = hit[0]
+    none_gate(st, f"{s.summary} {s.text}", a.decision)
     item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "to": s.to, "summary": s.summary}
     if a.decision:
         item["decision"] = a.decision
@@ -1117,13 +1136,46 @@ def owner_told_raw(st: Raw) -> Raw:
     return cast(Raw, t)
 
 
+def spoke_print(head: str, size: int) -> str:
+    """A message's print: its size and opening words, as the record keeps them."""
+    return f"{size}|{head}"
+
+
+def text_print(text: str) -> str:
+    t = text.strip()
+    return spoke_print(" ".join(t.split())[:reconcile.SPOKE_HEAD], len(t))
+
+
+def told_view(st: Raw, s: State) -> tuple[list[state_model.Told], list[reconcile.Spoke]]:
+    """Kinds of messages to the owner: marked by hand, or checked before sending (each print once); and the surplus."""
+    t = s.owner_told
+    if t is None:
+        return [], []
+    items = list(t.items)
+    if t.say_since is None:
+        return items, []
+    marked, left, extra = {x.id for x in items}, sorted(t.allowed, key=lambda x: x.at), []
+    for m in reconcile.spoke_since(dispatcher_found(st).spoke, t.say_since):
+        if m.id in marked:
+            continue
+        hit = next((x for x in left if x.id == spoke_print(m.head, m.size) and x.at <= m.at), None)
+        if hit is None:
+            extra.append(m)
+            continue
+        left.remove(hit)
+        items.append(state_model.Told(m.id, m.at, hit.kind, hit.ask, hit.slip, hit.pr, hit.stop, hit.task))
+    return sorted(items, key=lambda x: x.at), extra
+
+
 def untold(st: Raw, s: State | None = None) -> list[reconcile.Spoke]:
     """The dispatcher's messages to the owner since the start that have no kind yet, oldest first."""
-    t = (s or parse_state(st)).owner_told
+    s = s or parse_state(st)
+    t = s.owner_told
     if t is None:
         return []
     done = {x.id for x in t.items}
-    return [x for x in reconcile.spoke_since(dispatcher_found(st).spoke, t.since) if x.id not in done]
+    return [x for x in reconcile.spoke_since(dispatcher_found(st).spoke, t.since)
+            if x.id not in done and (t.say_since is None or x.at < t.say_since)]
 
 
 def told_holes(st: Raw, s: State) -> list[str]:
@@ -1137,8 +1189,63 @@ def one_line(text: str, n: int = 80) -> str:
     return t if len(t) <= n else t[:n - 1] + "…"
 
 
+def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int) -> Raw:
+    """The kind of a message to the owner sent (or to be sent) at `at`, checked against the facts; its record."""
+    if a.kind is None:
+        raise Refused("вид сообщения: --kind " + " | ".join(TOLD_FLAGS))
+    kind = TOLD_FLAGS[a.kind]
+    s = parse_state(st)
+    t = s.owner_told
+    assert t is not None
+    items, _ = told_view(st, s)
+    earlier = [x for x in items if x.at < at]
+    if stray := [f"--{f}" for f, k in TOLD_ARGS.items() if getattr(a, f, None) not in (None, False) and k != kind]:
+        raise Refused(f"{', '.join(stray)} не бывает у вида {a.kind}")
+    if kind == "new_ask" and a.ask is None:
+        raise Refused("--ask A-N — обязательно у нового запроса")
+    if kind == "slip" and getattr(a, "slip", None) is None:
+        raise Refused("--slip S-N — обязательно у лишнего сообщения: сначала ctl.py slip …, потом его номер")
+    fact: Raw = {"kind": kind}
+    match kind:
+        case "new_ask":
+            ask = find(lst(st, "owner_asks"), "id", cast(str, a.ask), "пункт для владельца")
+            if ask["state"] != "open":
+                raise Refused(f"{a.ask} закрыт: новым запросом сообщение о нём быть не может")
+            if datetime.fromisoformat(cast(str, ask["since"])) > at + timedelta(minutes=1):
+                raise Refused(f"{a.ask} открыт позже сообщения: сначала ctl.py ask, потом сообщение")
+            if prev := [x for x in items if x.kind == "new_ask" and x.ask == a.ask]:
+                raise Refused(f"о {a.ask} владельцу уже писали в {prev[0].at.astimezone():%H:%M}: повтор запроса в чате "
+                              "не принимается — он открыт на странице; новое о нём — только ответ на его вопрос")
+            fact["ask"] = a.ask
+        case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
+            since = max([t.since, *(x.at for x in dispatcher_found(st).spoke if x.at < at),
+                         *(x.at for x in t.allowed if x.at < at)])
+            if not [x for x in dispatcher_found(st).said if since < x.at <= at]:
+                raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
+        case "silence":
+            if size > SILENCE_MAX:
+                raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {size}")
+            if earlier and earlier[-1].kind == "silence":
+                raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
+        case "slip":
+            find(cast(list[Raw], st.get("slips") or []), "id", cast(str, a.slip), "промах")
+            fact["slip"] = a.slip
+        case "merged":
+            if a.pr is None:
+                raise Refused("«влито» — только о слитой работе: --pr N")
+            d = gh_read("pr", "view", str(a.pr), "--json", "state")
+            if not isinstance(d, dict) or cast(Raw, d).get("state") != "MERGED":
+                raise Refused(f"работа {a.pr} не слита: «влито» о ней не пишут")
+            fact["pr"] = a.pr
+        case "stopped":
+            fact["stop"] = told_stop(st, a, at)
+        case "done":
+            fact["task"] = told_done(st, a, items, at)
+    return fact
+
+
 def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
-    """Each message to the owner is one of five kinds; a request repeated in his chat is refused (R-407)."""
+    """Each message to the owner has a kind resting on a fact; a request repeated in his chat is refused (R-407)."""
     if a.start:
         if st.get("owner_told") is not None:
             raise Refused("отметка уже начата")
@@ -1151,57 +1258,31 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
     if a.ref not in ("1", f"{todo[0].at.astimezone():%H:%M}", f"{todo[0].at.astimezone():%H:%M:%S}"):
         raise Refused(f"отмечаются по порядку: первое без вида — {todo[0].at.astimezone():%H:%M:%S} «{one_line(todo[0].head)}»")
     m = todo[0]
-    if a.kind is None:
-        raise Refused("вид сообщения: --kind " + " | ".join(TOLD_FLAGS))
-    kind = TOLD_FLAGS[a.kind]
-    t = parse_state(st).owner_told
-    assert t is not None
-    earlier = sorted((x for x in t.items if x.at <= m.at), key=lambda x: x.at)
-    if stray := [f"--{f}" for f, k in TOLD_ARGS.items() if getattr(a, f) not in (None, False) and k != kind]:
-        raise Refused(f"{', '.join(stray)} не бывает у вида {a.kind}")
-    if kind == "new_ask" and a.ask is None:
-        raise Refused("--ask A-N — обязательно у нового запроса")
-    if kind == "slip" and a.slip is None:
-        raise Refused("--slip S-N — обязательно у лишнего сообщения: сначала ctl.py slip …, потом его номер")
-    fact: Raw = {}
-    match kind:
-        case "new_ask":
-            ask = find(lst(st, "owner_asks"), "id", cast(str, a.ask), "пункт для владельца")
-            if ask["state"] != "open":
-                raise Refused(f"{a.ask} закрыт: новым запросом сообщение о нём быть не может")
-            if datetime.fromisoformat(cast(str, ask["since"])) > m.at + timedelta(minutes=1):
-                raise Refused(f"{a.ask} открыт позже сообщения: сначала ctl.py ask, потом сообщение")
-            if prev := [x for x in t.items if x.kind == "new_ask" and x.ask == a.ask]:
-                raise Refused(f"о {a.ask} владельцу уже писали в {prev[0].at.astimezone():%H:%M}: повтор запроса в чате "
-                              "не принимается — он открыт на странице; новое о нём — только ответ на его вопрос")
-        case "answer":
-            since = earlier[-1].at if earlier else t.since
-            if not [x for x in dispatcher_found(st).said if since < x.at <= m.at]:
-                raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
-        case "silence":
-            if m.size > SILENCE_MAX:
-                raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {m.size}")
-            if earlier and earlier[-1].kind == "silence":
-                raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
-        case "slip":
-            find(cast(list[Raw], st.get("slips") or []), "id", cast(str, a.slip), "промах")
-        case "merged":
-            if a.pr is None:
-                raise Refused("«влито» — только о слитой работе: --pr N")
-            d = gh_read("pr", "view", str(a.pr), "--json", "state")
-            if not isinstance(d, dict) or cast(Raw, d).get("state") != "MERGED":
-                raise Refused(f"работа {a.pr} не слита: «влито» о ней не пишут")
-            fact["pr"] = a.pr
-        case "stopped":
-            fact["stop"] = told_stop(st, a, m.at)
-        case "done":
-            fact["task"] = told_done(st, a, t, m.at)
-    item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "kind": kind, **fact}
-    if a.ask:
-        item["ask"] = a.ask
-    if a.slip:
-        item["slip"] = a.slip
-    lst(raw, "items").append(item)
+    lst(raw, "items").append({"id": m.id, "at": m.at.isoformat(timespec="seconds"), **told_fact(st, a, m.at, m.size)})
+
+
+def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
+    """A message to the owner is checked before it is sent; its print is kept, the text printed to send as is."""
+    raw = owner_told_raw(st)
+    if a.start:
+        if "say_since" in raw:
+            raise Refused("проверка до отправки уже идёт")
+        raw["say_since"] = when(a.start)
+        return
+    if "say_since" not in raw:
+        raise Refused("проверка до отправки не начата: ctl.py owner-say --start ЧЧ:ММ")
+    if a.file is None:
+        raise Refused("текст сообщения: --file ПУТЬ")
+    try:
+        text = Path(a.file).read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise Refused(f"файл не прочитан: {e}") from e
+    if not text:
+        raise Refused("пустое сообщение")
+    now = datetime.now().astimezone()
+    fact = told_fact(st, a, now, len(text))
+    cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
+    print(text)
 
 
 def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
@@ -1221,7 +1302,7 @@ def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
     return stops[-1].id
 
 
-def told_done(st: Raw, a: argparse.Namespace, t: state_model.OwnerTold, at: datetime) -> str:
+def told_done(st: Raw, a: argparse.Namespace, items: Sequence[state_model.Told], at: datetime) -> str:
     """«Done» reports, once, the end of a task the owner ordered (it has his ruling), after task-done."""
     if a.task is None:
         raise Refused("итог — какой задачи: --task T-N")
@@ -1233,14 +1314,22 @@ def told_done(st: Raw, a: argparse.Namespace, t: state_model.OwnerTold, at: date
         raise Refused(f"{a.task} поставлена не по решению владельца: её итог ему не пишут")
     if not isinstance(x.phase, state_model.Finished) or x.phase.ended > at:
         raise Refused(f"{a.task} не закрыта до этого сообщения: сначала ctl.py task-done")
-    if prev := [y for y in t.items if y.task == a.task]:
+    if prev := [y for y in items if y.task == a.task]:
         raise Refused(f"итог {a.task} владельцу уже писали в {prev[0].at.astimezone():%H:%M}")
     return a.task
 
 
-def told_slips(s: State, now: datetime) -> list[state_model.Told]:
-    """Messages to the owner marked as slips in the last day: counted at every look, never hidden."""
-    return [x for x in (s.owner_told.items if s.owner_told else ()) if x.kind == "slip" and now - x.at <= timedelta(days=1)]
+SURPLUS_LOUD = timedelta(hours=6)   # while any surplus is this fresh, every call opens with the count
+
+
+def surplus(st: Raw, s: State, now: datetime) -> tuple[str, bool]:
+    """Surplus messages to the owner in the last day (marked as slips, or sent unchecked) and whether one is recent."""
+    items, extra = told_view(st, s)
+    sl = [x for x in items if x.kind == "slip" and now - x.at <= timedelta(days=1)]
+    ex = [x for x in extra if now - x.at <= timedelta(days=1)]
+    ids = sorted({cast(str, x.slip) for x in sl})
+    line = f"лишних сообщений владельцу за сутки: {len(sl) + len(ex)}" + (f" ({', '.join(ids)})" if ids else "")
+    return line, any(now - x.at <= SURPLUS_LOUD for x in [*sl, *ex])
 
 
 def c_owner_untold(st: Raw, a: argparse.Namespace) -> None:
@@ -2375,9 +2464,9 @@ def usage_report(st: State, hours: int) -> str:
 
 def entered(st: Raw) -> None:
     """What blocks both «проверено» and a publish: anything the dispatcher should have put on the page."""
-    sl = told_slips(parse_state(st), datetime.now().astimezone())
-    print(f"лишних сообщений владельцу за сутки: {len(sl)}"
-          + (f" ({', '.join(sorted({cast(str, x.slip) for x in sl}))})" if sl else ""))
+    line, loud = surplus(st, parse_state(st), datetime.now().astimezone())
+    if not loud:   # a loud count already opened the call
+        print(line)
     no_overdue(st)
     no_unanswered(st)
     no_timing_holes(st)
@@ -2708,10 +2797,18 @@ def auto_track(st: Raw) -> None:
 def c_track(st: Raw, a: argparse.Namespace) -> None:
     if (a.task is None) == (not a.none):
         raise Refused("нужно: track НОМЕР|ЧЧ:ММ --task T-N | --none")
+    if a.decision and not a.none:
+        raise Refused("--decision — только с --none: сообщение без задачи, записанное решением")
     m = pick(untracked(st), a.ref)
     if isinstance(m, reconcile.Heard) != (a.kind is not None):
         raise Refused("входящее от сессии отмечается с --kind (вид по протоколу или off); исходящее — без него")
+    if a.none:
+        none_gate(st, f"{m.summary} {m.text}" if isinstance(m, reconcile.Sent) else m.head, a.decision)
+    else:
+        st["nones"] = []
     mark(st, m, a.task)
+    if a.decision:
+        lst(timing_raw(st), "marks")[-1]["decision"] = a.decision
     if a.kind:
         lst(timing_raw(st), "marks")[-1]["proto"] = a.kind
 
@@ -2816,7 +2913,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "owner-told": c_owner_told, "full-run": c_full_run,
+    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "owner-told": c_owner_told, "owner-say": c_owner_say, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -2923,6 +3020,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", action="store_true", help="остановка по недельному пределу (с --kind stopped)")
     s.add_argument("--task", help="T-N: задача по решению владельца, закрытая task-done (только с --kind done)")
     cmd("owner-untold", "сообщения владельцу без вида, по порядку")
+    s = cmd("owner-say", "проверить сообщение владельцу до отправки: вид по фактам; печатает текст, запоминает отпечаток")
+    s.add_argument("--start", help="ЧЧ:ММ или ISO: с этого времени непроверенное сообщение — лишнее (один раз)")
+    s.add_argument("--kind", choices=tuple(k for k in TOLD_FLAGS if k != "slip"))
+    s.add_argument("--file", help="файл с текстом сообщения, ровно как уйдёт")
+    s.add_argument("--ask", help="A-N (с --kind new-ask)")
+    s.add_argument("--pr", type=int, help="N (с --kind merged)")
+    s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии вида стоп (с --kind stopped)")
+    s.add_argument("--limit", action="store_true", help="остановка по пределу (с --kind stopped)")
+    s.add_argument("--task", help="T-N (с --kind done)")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")
     s = cmd("red-cause", "ответ сессии по красному на работе: падает сервер на этом пути или только тесты")
@@ -3084,6 +3190,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--kind", choices=state_model.PROTO_KEYS, help="вид входящего по протоколу; off — вне протокола")
     s.add_argument("--task")
     s.add_argument("--none", action="store_true")
+    s.add_argument("--decision", help="D-N: сообщение без задачи со словами решения записано этим решением")
     s = cmd("defer", "отложить работу до условия; печатает W-N", at=True)
     s.add_argument("--what", required=True)
     s.add_argument("--who", required=True, help="сессия, «диспетчер» или «владелец»")
@@ -3370,7 +3477,9 @@ def main(argv: list[str]) -> int:
                 print("убрано: " + (", ".join(dropped) or "ничего"))
             else:
                 if a.cmd != "forget":  # forget repairs a file the parser refuses; the parse after the write still runs
-                    parse_state(st)
+                    line, loud = surplus(st, parse_state(st), datetime.now().astimezone())
+                    if loud:
+                        print(line)
                 if a.cmd == "check":
                     print("ok")
                     return 0
