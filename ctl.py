@@ -455,6 +455,92 @@ def stand_holes(s: State) -> list[str]:
     return out
 
 
+RUN_WORD = re.compile(r"прогон", re.I)
+RUN_UNRECORDED = timedelta(minutes=30)
+
+
+def run_findings(st: Raw, s: State) -> list[tuple[state_model.Run, reconcile.Heard]]:
+    """Findings from the run's session, or naming its task, while it ran, with no ruling recorded on them."""
+    now, kinds, heard = datetime.now().astimezone(), heard_kinds(st), dispatcher_found(st).heard
+    out = []
+    for r in s.runs:
+        ruled = {c.msg for c in r.checks}
+        for h in reconcile.heard_since(heard, r.at):
+            if h.at <= (r.end.at if r.end else now) and h.id not in ruled and heard_kind(h, kinds) == "finding" \
+                    and (h.who == r.session or re.search(rf"\b{r.task}\b", h.head)):
+                out.append((r, h))
+    return out
+
+
+def run_holes(st: Raw, s: State) -> list[str]:
+    now = datetime.now().astimezone()
+    out = [f"находка во время прогона {r.task} ({r.session}): {h.at.astimezone():%H:%M} «{one_line(h.head)}» — "
+           f"ctl.py run-check {r.task} --msg {h.at.astimezone():%H:%M} --still-valid «почему» | --stopped"
+           for r, h in run_findings(st, s)]
+    recorded = {r.task for r in s.runs}
+    for t in s.timing.tasks if s.timing else ():
+        if isinstance(t.phase, timing.Running) and t.phase.started and RUN_WORD.search(t.what) \
+                and t.id not in recorded and now - t.phase.started > RUN_UNRECORDED:
+            out.append(f"{t.id} ({t.session}) идёт прогоном {timing.minutes(now - t.phase.started)} мин без записи — "
+                       f"ctl.py run-start {t.session} --task {t.id} --what … --commit SHA --until ЧЧ:ММ")
+    return out
+
+
+def open_run(st: Raw, task: str) -> Raw:
+    r = next((x for x in cast(list[Raw], st.get("runs") or []) if x["task"] == task and "end" not in x), None)
+    if r is None:
+        raise Refused(f"прогон {task} не идёт")
+    return r
+
+
+def heard_at(st: Raw, hm: str, since: datetime) -> list[reconcile.Heard]:
+    return [h for h in reconcile.heard_since(dispatcher_found(st).heard, since) if f"{h.at.astimezone():%H:%M}" == hm]
+
+
+def c_run_start(st: Raw, a: argparse.Namespace) -> None:
+    x = task_raw(st, a.task)
+    if x["session"] != a.session:
+        raise Refused(f"{a.task} — задача сессии {x['session']}, не {a.session}")
+    if any(r["task"] == a.task and "end" not in r for r in cast(list[Raw], st.get("runs") or [])):
+        raise Refused(f"прогон {a.task} уже идёт: сначала run-end")
+    item: Raw = {"task": a.task, "session": a.session, "what": a.what, "commit": a.commit, "at": when(a.at),
+                 "until": when(a.until), "checks": []}
+    if a.condition:
+        item["condition"] = a.condition
+    cast(list[Raw], st.setdefault("runs", [])).append(item)
+
+
+def c_run_check(st: Raw, a: argparse.Namespace) -> None:
+    r = open_run(st, a.task)
+    run = next(x for x in parse_state(st).runs if x.task == a.task and x.end is None)
+    hs = [h for x, h in run_findings(st, parse_state(st)) if x == run and f"{h.at.astimezone():%H:%M}" == a.msg]
+    if not hs:
+        if any(c.msg in {h.id for h in heard_at(st, a.msg, run.at)} for c in run.checks):
+            raise Refused(f"о сообщении в {a.msg} решение уже записано")
+        raise Refused(f"в {a.msg} во время прогона {a.task} не находка от {run.session} и не о {a.task}")
+    check: Raw = {"msg": hs[0].id, "at": now_iso()}
+    if a.still_valid:
+        check["why"] = a.still_valid
+    lst(r, "checks").append(check)
+    if a.stopped:
+        r["end"] = {"at": now_iso(), "msg": hs[0].id}
+
+
+def c_run_end(st: Raw, a: argparse.Namespace) -> None:
+    r = open_run(st, a.task)
+    end: Raw = {"at": when(a.at)}
+    if "condition" in r:
+        if not (a.met or a.unmet):
+            raise Refused(f"у прогона условие «{r['condition']}»: выполнено ли — --met | --unmet, и --msg ЧЧ:ММ сессии")
+        if a.msg is None:
+            raise Refused("отметка условия — по сообщению сессии: --msg ЧЧ:ММ")
+        hs = [h for h in heard_at(st, a.msg, datetime.fromisoformat(cast(str, r["at"]))) if h.who == r["session"]]
+        if not hs:
+            raise Refused(f"сообщения {r['session']} в {a.msg} во время прогона нет")
+        end |= {"met": "met" if a.met else "unmet", "msg": hs[0].id}
+    r["end"] = end
+
+
 def c_stand_wait(st: Raw, a: argparse.Namespace) -> None:
     x = task_raw(st, a.task)
     why = STAND_WHY_FLAGS[a.why]
@@ -1008,7 +1094,7 @@ def other_holes(st: Raw) -> list[str]:
     holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
     s = parse_state(st)   # parsed once: each parse of the whole state costs a few hundredths of a second
     holes += stale_cards(st) + behind.holes(s, now) + redchecks.holes(s, now)
-    holes += told_holes(st, s) + stand_holes(s)
+    holes += told_holes(st, s) + stand_holes(s) + run_holes(st, s)
     rs = s.rounds
     if rs is not None and rounds.due(rs):
         holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
@@ -1209,6 +1295,9 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     t = parse_state(st).tick
     if t is None or t.accept is not None:
         raise Refused("нечего принимать: тик не открыт или уже принят")
+    if rf := run_findings(st, parse_state(st)):   # never taken around: a run on code found wrong is ruled on first
+        raise Refused(f"находок во время прогона без решения: {len(rf)} — ctl.py run-check {rf[0][0].task} --msg … "
+                      "--still-valid «почему» | --stopped")
     if t.limit is not None and t.limit.stopped is None:
         raise Refused(f"недельный лимит {t.limit.pct} % при пределе {t.limit.cap} %: тик не принимается, пока не записано, "
                       "какие сессии остановлены — ctl.py limit-stopped --session ИМЯ …")
@@ -2295,6 +2384,10 @@ def entered(st: Raw) -> None:
     no_stale_cards(st)
     if sh := stand_holes(parse_state(st)):
         raise Refused(f"окно стенда не выдано больше часа: {len(sh)}; первое — {sh[0]}")
+    if rf := run_findings(st, parse_state(st)):
+        r, h = rf[0]
+        raise Refused(f"находок во время прогона без решения: {len(rf)}; первая — {r.task} ({r.session}) {h.at.astimezone():%H:%M}: "
+                      f"ctl.py run-check {r.task} --msg ЧЧ:ММ --still-valid «почему» | --stopped")
     if th := told_holes(st, parse_state(st)):
         raise Refused(f"сообщений владельцу без вида: {len(th)}; первое — {th[0]}")
     bh = behind.holes(parse_state(st), datetime.now().astimezone())
@@ -2723,7 +2816,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "full-run": c_full_run,
+    "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "owner-told": c_owner_told, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -2841,6 +2934,25 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("task")
     s.add_argument("--why", required=True, choices=tuple(STAND_WHY_FLAGS))
     s.add_argument("--ruling", help="R-N: слово владельца (с --why owner-word)")
+    s = cmd("run-start", "долгий прогон сессии: что меряет, на каком коде, до какого времени", at=True)
+    s.add_argument("session")
+    s.add_argument("--task", required=True)
+    s.add_argument("--what", required=True, help="что меряет")
+    s.add_argument("--commit", required=True, help="SHA кода, на котором идёт")
+    s.add_argument("--until", required=True, help="ЧЧ:ММ: когда должен кончиться")
+    s.add_argument("--condition", help="условие, поставленное прогону: при run-end отмечается, выполнено ли")
+    s = cmd("run-check", "решение о находке во время прогона: прогон верен или остановлен")
+    s.add_argument("task")
+    s.add_argument("--msg", required=True, help="ЧЧ:ММ сообщения-находки")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--still-valid", help="почему прогон остаётся верным")
+    g.add_argument("--stopped", action="store_true", help="прогон остановлен")
+    s = cmd("run-end", "прогон кончился", at=True)
+    s.add_argument("task")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--met", action="store_true", help="условие выполнено")
+    g.add_argument("--unmet", action="store_true", help="условие не выполнено")
+    s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии, по которому видно")
     s = cmd("full-run", "полный набор проверок работы прошёл на её нынешней голове: читается с хоста кода")
     s.add_argument("pr", type=int)
     s = cmd("close", "закрыть пункт для владельца", at=True)

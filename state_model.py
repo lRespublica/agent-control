@@ -905,6 +905,7 @@ class State:
     red_causes: tuple[RedCause, ...] = ()
     stand_waits: tuple[StandWait, ...] = ()
     priority: Priority | None = None
+    runs: tuple[Run, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -943,6 +944,35 @@ class RedCause:
     msg: str      # the session's message it was taken from
     who: str
     at: datetime
+
+
+@dataclass(frozen=True)
+class RunCheck:
+    """The dispatcher's ruling on a finding that came during a run: still valid (why) or stopped (why None)."""
+    msg: str
+    at: datetime
+    why: str | None
+
+
+@dataclass(frozen=True)
+class RunEnd:
+    at: datetime
+    met: Literal["met", "unmet"] | None   # whether the run's condition held; None for a run without one or a stopped run
+    msg: str | None                       # the session's message it rests on
+
+
+@dataclass(frozen=True)
+class Run:
+    """A session's long run, recorded so a finding during it is ruled on, never let run on wrong code."""
+    task: str
+    session: str
+    what: str
+    commit: str
+    at: datetime
+    until: datetime
+    condition: str | None
+    checks: tuple[RunCheck, ...]
+    end: RunEnd | None
 
 
 @dataclass(frozen=True)
@@ -1230,7 +1260,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1279,7 +1309,8 @@ def parse_state(raw: object) -> State:
                items("red_causes", _red_cause) if "red_causes" in d else (),
                items("stand_waits", _stand_wait) if "stand_waits" in d else (),
                Priority(_id(p["ruling"], "priority.ruling", RULING_ID), _time(p["at"], "priority.at"))
-               if "priority" in d and (p := _obj(d["priority"], "priority", {"ruling", "at"})) else None)
+               if "priority" in d and (p := _obj(d["priority"], "priority", {"ruling", "at"})) else None,
+               items("runs", _run) if "runs" in d else ())
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
@@ -1738,6 +1769,25 @@ def _red_cause(v: object, w: str) -> RedCause:
     d = _obj(v, w, {"pr", "verdict", "msg", "who", "at"})
     return RedCause(_int(d["pr"], f"{w}.pr", 1), _lit(d["verdict"], f"{w}.verdict", RED_VERDICTS),
                     _str(d["msg"], f"{w}.msg"), _str(d["who"], f"{w}.who"), _time(d["at"], f"{w}.at"))
+
+
+def _run(v: object, w: str) -> Run:
+    d = _obj(v, w, {"task", "session", "what", "commit", "at", "until", "checks"}, {"condition", "end"})
+
+    def check(x: object, cw: str) -> RunCheck:
+        c = _obj(x, cw, {"msg", "at"}, {"why"})
+        return RunCheck(_str(c["msg"], f"{cw}.msg"), _time(c["at"], f"{cw}.at"), _str(c["why"], f"{cw}.why") if "why" in c else None)
+    end = None
+    if "end" in d:
+        e = _obj(d["end"], f"{w}.end", {"at"}, {"met", "msg"})
+        if "met" in e and "msg" not in e:
+            raise ParseError(f"{w}.end: отметка условия — только со ссылкой на сообщение")
+        end = RunEnd(_time(e["at"], f"{w}.end.at"), _lit(e["met"], f"{w}.end.met", ("met", "unmet")) if "met" in e else None,
+                     _str(e["msg"], f"{w}.end.msg") if "msg" in e else None)
+    checks = tuple(check(x, f"{w}.checks[{n}]") for n, x in enumerate(_list(d["checks"], f"{w}.checks")))
+    return Run(_id(d["task"], f"{w}.task", TASK_ID), _str(d["session"], f"{w}.session"), _str(d["what"], f"{w}.what"),
+               _str(d["commit"], f"{w}.commit"), _time(d["at"], f"{w}.at"), _time(d["until"], f"{w}.until"),
+               _str(d["condition"], f"{w}.condition") if "condition" in d else None, checks, end)
 
 
 def _stand_wait(v: object, w: str) -> StandWait:

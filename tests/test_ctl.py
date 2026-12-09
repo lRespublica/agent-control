@@ -2616,3 +2616,38 @@ def test_a_kind_of_message_to_the_owner_rests_on_a_fact(tmp_path: Path) -> None:
 def at_hm(minutes_ago: int) -> str:
     from datetime import datetime, timedelta
     return f"{datetime.now().astimezone() - timedelta(minutes=minutes_ago):%H:%M}"
+
+
+def test_a_long_run_stops_or_is_vouched_for_when_a_finding_comes(tmp_path: Path) -> None:
+    """A long run on code already found wrong: a finding during a recorded run blocks until the dispatcher rules on it."""
+    timing_ready(tmp_path)
+    task = ("--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none",
+            "тест", "--minutes", "90", "--basis", "x", "--at", ago(100))
+    ok(tmp_path, "task", "alpha", "--what", "Прогон на двадцати вакансиях", *task)
+    ok(tmp_path, "task", "beta", "--what", "Прогон формы", *task)
+    ok(tmp_path, "task-start", "T-1", "--at", ago(50))
+    ok(tmp_path, "task-start", "T-2", "--at", ago(50))
+    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | поле не то", 10), ("alpha", "ГОТОВО | T-1 | только на двадцати", 5),
+          ("worker", "НАХОДКА | T-2 | форма не та", 3))
+    assert "T-1 (alpha) идёт прогоном" in run(tmp_path, "untracked").stdout
+    start = ("--what", "доля дошедших", "--commit", "abc1234", "--until", at_hm(-60))
+    assert "задача сессии beta" in refused(tmp_path, "run-start", "alpha", "--task", "T-2", *start)
+    ok(tmp_path, "run-start", "alpha", "--task", "T-1", *start, "--condition", "сначала на восьми", "--at", ago(40))
+    assert "уже идёт" in refused(tmp_path, "run-start", "alpha", "--task", "T-1", *start)
+    ok(tmp_path, "run-start", "beta", "--task", "T-2", *start, "--at", ago(30))
+    out = run(tmp_path, "untracked").stdout
+    assert "идёт прогоном" not in out and "T-1" in out and "T-2" in out and "во время прогона" in out
+    assert "во время прогона" in refused(tmp_path, "checked")
+    run(tmp_path, "tick-open")
+    assert "во время прогона" in refused(tmp_path, "tick-accept", "--why", "в обход")       # not bypassable
+    assert "не находка" in refused(tmp_path, "run-check", "T-1", "--msg", at_hm(5), "--still-valid", "x")
+    ok(tmp_path, "run-check", "T-1", "--msg", at_hm(10), "--still-valid", "находка про другое поле")
+    assert "уже" in refused(tmp_path, "run-check", "T-1", "--msg", at_hm(10), "--stopped")
+    ok(tmp_path, "run-check", "T-2", "--msg", at_hm(3), "--stopped")             # a finding named by task, from another session
+    assert "во время прогона" not in run(tmp_path, "untracked").stdout
+    assert "не идёт" in refused(tmp_path, "run-end", "T-2")
+    assert "условие" in refused(tmp_path, "run-end", "T-1")
+    assert "--msg" in refused(tmp_path, "run-end", "T-1", "--met")
+    assert "во время прогона нет" in refused(tmp_path, "run-end", "T-1", "--unmet", "--msg", at_hm(3))   # not alpha's
+    ok(tmp_path, "run-end", "T-1", "--unmet", "--msg", at_hm(5))
+    parse_state(state(tmp_path))
