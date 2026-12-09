@@ -1018,7 +1018,9 @@ def other_holes(st: Raw) -> list[str]:
 
 
 TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
-                                                  "answer": "answer", "silence": "silence", "slip": "slip"}
+                                                  "answer": "answer", "silence": "silence", "slip": "slip", "done": "done"}
+TOLD_ARGS: Mapping[str, state_model.ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "msg": "stopped",
+                                                 "limit": "stopped", "task": "done"}   # each flag belongs to one kind
 SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
 
 
@@ -1069,10 +1071,13 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
     t = parse_state(st).owner_told
     assert t is not None
     earlier = sorted((x for x in t.items if x.at <= m.at), key=lambda x: x.at)
-    if (kind == "new_ask") != (a.ask is not None):
-        raise Refused("--ask A-N — только и обязательно у нового запроса")
-    if (kind == "slip") != (a.slip is not None):
-        raise Refused("--slip S-N — только и обязательно у лишнего сообщения: сначала ctl.py slip …, потом его номер")
+    if stray := [f"--{f}" for f, k in TOLD_ARGS.items() if getattr(a, f) not in (None, False) and k != kind]:
+        raise Refused(f"{', '.join(stray)} не бывает у вида {a.kind}")
+    if kind == "new_ask" and a.ask is None:
+        raise Refused("--ask A-N — обязательно у нового запроса")
+    if kind == "slip" and a.slip is None:
+        raise Refused("--slip S-N — обязательно у лишнего сообщения: сначала ctl.py slip …, потом его номер")
+    fact: Raw = {}
     match kind:
         case "new_ask":
             ask = find(lst(st, "owner_asks"), "id", cast(str, a.ask), "пункт для владельца")
@@ -1094,14 +1099,57 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
                 raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
         case "slip":
             find(cast(list[Raw], st.get("slips") or []), "id", cast(str, a.slip), "промах")
-        case "merged" | "stopped":
-            pass
-    item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "kind": kind}
+        case "merged":
+            if a.pr is None:
+                raise Refused("«влито» — только о слитой работе: --pr N")
+            d = gh_read("pr", "view", str(a.pr), "--json", "state")
+            if not isinstance(d, dict) or cast(Raw, d).get("state") != "MERGED":
+                raise Refused(f"работа {a.pr} не слита: «влито» о ней не пишут")
+            fact["pr"] = a.pr
+        case "stopped":
+            fact["stop"] = told_stop(st, a, m.at)
+        case "done":
+            fact["task"] = told_done(st, a, t, m.at)
+    item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "kind": kind, **fact}
     if a.ask:
         item["ask"] = a.ask
     if a.slip:
         item["slip"] = a.slip
     lst(raw, "items").append(item)
+
+
+def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
+    """«Stopped» rests on a session's stop message to the dispatcher, or on the stop recorded at the weekly cap."""
+    if a.limit:
+        tk = parse_state(st).tick
+        if tk is None or tk.limit is None or tk.limit.stopped is None:
+            raise Refused("остановки по пределу не записано: ctl.py limit-stopped --session …")
+        return "limit"
+    if a.msg is None:
+        raise Refused("«остановлено» — по сообщению сессии вида стоп (--msg ЧЧ:ММ) или по пределу (--limit)")
+    hs = [h for h in dispatcher_found(st).heard if h.at <= before and f"{h.at.astimezone():%H:%M}" == a.msg]
+    if not hs:
+        raise Refused(f"сообщения сессии в {a.msg} до этого сообщения владельцу нет")
+    if not (stops := [h for h in hs if heard_kind(h, heard_kinds(st)) == "stop"]):
+        raise Refused(f"сообщение в {a.msg} — не стоп: «{one_line(hs[0].head)}»")
+    return stops[-1].id
+
+
+def told_done(st: Raw, a: argparse.Namespace, t: state_model.OwnerTold, at: datetime) -> str:
+    """«Done» reports, once, the end of a task the owner ordered (it has his ruling), after task-done."""
+    if a.task is None:
+        raise Refused("итог — какой задачи: --task T-N")
+    tm = parse_state(st).timing
+    x = next((x for x in (tm.tasks if tm else ()) if x.id == a.task), None)
+    if x is None:
+        raise Refused(f"задачи {a.task} нет")
+    if not isinstance(x.order, state_model.Ordered):
+        raise Refused(f"{a.task} поставлена не по решению владельца: её итог ему не пишут")
+    if not isinstance(x.phase, state_model.Finished) or x.phase.ended > at:
+        raise Refused(f"{a.task} не закрыта до этого сообщения: сначала ctl.py task-done")
+    if prev := [y for y in t.items if y.task == a.task]:
+        raise Refused(f"итог {a.task} владельцу уже писали в {prev[0].at.astimezone():%H:%M}")
+    return a.task
 
 
 def told_slips(s: State, now: datetime) -> list[state_model.Told]:
@@ -2771,12 +2819,16 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
     s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
     s.add_argument("--seen", nargs="+", help="решения владельца R-N, похожие на запрос: прочитаны, и вопрос не тот же")
-    s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, строка о молчании, лишнее (промах)")
+    s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, молчание, итог задачи, лишнее (промах)")
     s.add_argument("ref", nargs="?", help="1 или ЧЧ:ММ первого из ctl.py owner-untold: отмечаются по порядку")
     s.add_argument("--start", help="ЧЧ:ММ или ISO: с какого сообщения отмечать (один раз)")
     s.add_argument("--kind", choices=tuple(TOLD_FLAGS))
     s.add_argument("--ask", help="A-N: запрос, который сообщение открывает (только с --kind new-ask)")
     s.add_argument("--slip", help="S-N: лишнее сообщение, записанное промахом (только с --kind slip)")
+    s.add_argument("--pr", type=int, help="N: слитая работа (только и обязательно с --kind merged)")
+    s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии вида стоп (с --kind stopped)")
+    s.add_argument("--limit", action="store_true", help="остановка по недельному пределу (с --kind stopped)")
+    s.add_argument("--task", help="T-N: задача по решению владельца, закрытая task-done (только с --kind done)")
     cmd("owner-untold", "сообщения владельцу без вида, по порядку")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")

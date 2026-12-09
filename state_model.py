@@ -963,8 +963,10 @@ class FullRun:
 
 
 # What a message to the owner may be; anything else in his chat is refused (R-407).
-ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence", "slip"]
-TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence", "slip")
+ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence", "slip", "done"]
+TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence", "slip", "done")
+# The fact each kind rests on, by field; a field appears only with its kind (None on marks made before S-56).
+TOLD_FACT: Mapping[str, ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "stop": "stopped", "task": "done"}
 
 
 @dataclass(frozen=True)
@@ -974,6 +976,9 @@ class Told:
     kind: ToldKind
     ask: str | None   # the request it opens; only with new_ask
     slip: str | None = None   # a message that should not have been sent, written down as this slip; only with slip
+    pr: int | None = None     # the merged work; only with merged
+    stop: str | None = None   # the session's stop message id, or "limit" for a stop at the weekly cap; only with stopped
+    task: str | None = None   # the ordered task whose end it reports; only with done
 
 
 @dataclass(frozen=True)
@@ -1748,15 +1753,18 @@ def _owner_told(v: object) -> OwnerTold:
     d = _obj(v, "owner_told", {"since", "items"})
 
     def one(x: object, w: str) -> Told:
-        i = _obj(x, w, {"id", "at", "kind"}, {"ask", "slip"})
+        i = _obj(x, w, {"id", "at", "kind"}, set(TOLD_FACT))
         kind = _lit(i["kind"], f"{w}.kind", TOLD_KINDS)
-        if (kind == "new_ask") != ("ask" in i):
-            raise ParseError(f"{w}: номер запроса бывает только у нового запроса, и у него обязателен")
-        if (kind == "slip") != ("slip" in i):
-            raise ParseError(f"{w}: номер промаха бывает только у лишнего сообщения, и у него обязателен")
+        if bad := [f for f, k in TOLD_FACT.items() if f in i and k != kind]:
+            raise ParseError(f"{w}: {', '.join(bad)} не бывает у вида {kind}")
+        if kind in ("new_ask", "slip", "done") and not any(f in i for f, k in TOLD_FACT.items() if k == kind):
+            raise ParseError(f"{w}: у вида {kind} основание обязательно")
         return Told(_str(i["id"], f"{w}.id"), _time(i["at"], f"{w}.at"), kind,
                     _str(i["ask"], f"{w}.ask") if "ask" in i else None,
-                    _id(i["slip"], f"{w}.slip", SLIP_ID) if "slip" in i else None)
+                    _id(i["slip"], f"{w}.slip", SLIP_ID) if "slip" in i else None,
+                    _int(i["pr"], f"{w}.pr") if "pr" in i else None,
+                    _str(i["stop"], f"{w}.stop") if "stop" in i else None,
+                    _id(i["task"], f"{w}.task", TASK_ID) if "task" in i else None)
     items = tuple(one(x, f"owner_told.items[{n}]") for n, x in enumerate(_list(d["items"], "owner_told.items")))
     _unique([x.id for x in items], "owner_told.items.id")
     return OwnerTold(_time(d["since"], "owner_told.since"), items)

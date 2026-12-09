@@ -2431,12 +2431,18 @@ def test_a_task_rests_on_the_owners_ruling_or_a_running_task(tmp_path: Path) -> 
 
 
 def told_log(tmp: Path, *entries: tuple[str, str, int]) -> None:
-    """Fake dispatcher record: ("spoke", text, minutes ago) ends a turn in the owner's chat, ("said", …) is his message."""
+    """Fake dispatcher record: ("spoke", text, minutes ago) ends a turn in the owner's chat, ("said", …) is his message,
+    ("heard", "who|body", …) a session's message to the dispatcher."""
     from datetime import datetime, timedelta, timezone
     lines = []
     for i, (kind, text, ago_) in enumerate(entries):
         ts = (datetime.now(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")
-        if kind == "spoke":
+        if kind == "heard":                                  # a session's message to the dispatcher: "who|body"
+            who, body = text.split("|", 1)
+            lines.append(json.dumps({"type": "user", "uuid": f"p-{i}", "timestamp": ts, "origin": {
+                "kind": "peer", "name": who, "msg_id": f"m-{i}", "body": body},
+                "message": {"role": "user", "content": "<cross-session-message>"}}, ensure_ascii=False))
+        elif kind == "spoke":
             lines.append(json.dumps({"type": "assistant", "uuid": f"a-{i}", "timestamp": ts, "message": {
                 "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}, ensure_ascii=False))
         else:
@@ -2461,9 +2467,11 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
     err = refused(tmp_path, "owner-told", "1", "--kind", "new-ask", "--ask", "A-2")
     assert "уже писали" in err and "не принимается" in err
     assert "ничего не писал" in refused(tmp_path, "owner-told", "1", "--kind", "answer")
-    ok(tmp_path, "owner-told", "1", "--kind", "stopped")
+    (tmp_path / "gh").write_text("#!/bin/sh\necho '{\"state\": \"MERGED\"}'\n")
+    (tmp_path / "gh").chmod(0o755)
+    ok(tmp_path, "owner-told", "1", "--kind", "merged", "--pr", "6")
     assert "до 200 знаков" in refused(tmp_path, "owner-told", "1", "--kind", "silence")
-    ok(tmp_path, "owner-told", "1", "--kind", "merged")
+    ok(tmp_path, "owner-told", "1", "--kind", "merged", "--pr", "7")
     ok(tmp_path, "owner-told", "1", "--kind", "silence")
     assert "подряд" in refused(tmp_path, "owner-told", "1", "--kind", "silence")
     told_log(tmp_path, ("spoke", "Можно? Ответь да или нет", 50), ("spoke", "Напоминаю: можно?", 45),
@@ -2566,3 +2574,45 @@ def test_a_task_stands_on_a_measurement_and_serves_the_priority(tmp_path: Path) 
     ok(tmp_path, *tool, "--unblocks", "диспетчер быстрее видит находки формы")
     ok(tmp_path, "ruling", "Сделай охрану учёта сообщений", "--area", "agents", "--about", "охрана учёта сообщений: ставить ли её сессии")
     ok(tmp_path, *tool[:9], "R-2", *tool[10:])            # the owner ordered this very tool work: no --unblocks needed
+
+
+def test_a_kind_of_message_to_the_owner_rests_on_a_fact(tmp_path: Path) -> None:
+    """S-56: merged needs merged work, stopped a session's stop, done an ordered task's end; one answer per his message."""
+    timing_ready(tmp_path)
+    task = ("--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест",
+            "--minutes", "60", "--basis", "x", "--at", ago(100))
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--what", "Прогон", *task)
+    ok(tmp_path, "task", "alpha", "--step-of", "T-1", "--what", "Шаг прогона", *task)
+    ok(tmp_path, "task", "beta", "--ruling", "R-1", "--what", "Другое", *task)
+    for t in ("T-1", "T-2", "T-3"):
+        ok(tmp_path, "task-start", t, "--at", ago(90))
+    ok(tmp_path, "task-done", "T-1", "--at", ago(60))
+    ok(tmp_path, "task-done", "T-2", "--at", ago(60))
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    (tmp_path / "gh").write_text("#!/bin/sh\n[ \"$3\" = 7 ] && echo '{\"state\": \"MERGED\"}' || echo '{\"state\": \"OPEN\"}'\n")
+    (tmp_path / "gh").chmod(0o755)
+    told_log(tmp_path, ("heard", "alpha|СТОП | прогон | упал", 52), ("heard", "beta|ГОТОВО | другое | всё", 51),
+             ("spoke", "Влито", 50), ("spoke", "Встала", 45), ("said", "что там?", 44), ("spoke", "Вот что", 43),
+             ("spoke", "И ещё вот что", 42), ("spoke", "Тихо", 41))
+    assert "--pr N" in refused(tmp_path, "owner-told", "1", "--kind", "merged")
+    assert "не слита" in refused(tmp_path, "owner-told", "1", "--kind", "merged", "--pr", "8")
+    assert "--pr" in refused(tmp_path, "owner-told", "1", "--kind", "silence", "--pr", "7")
+    ok(tmp_path, "owner-told", "1", "--kind", "merged", "--pr", "7")
+    assert "--msg" in refused(tmp_path, "owner-told", "1", "--kind", "stopped")
+    assert "не стоп" in refused(tmp_path, "owner-told", "1", "--kind", "stopped", "--msg", at_hm(51))
+    assert "предел" in refused(tmp_path, "owner-told", "1", "--kind", "stopped", "--limit")
+    ok(tmp_path, "owner-told", "1", "--kind", "stopped", "--msg", at_hm(52))
+    ok(tmp_path, "owner-told", "1", "--kind", "answer")
+    assert "ничего не писал" in refused(tmp_path, "owner-told", "1", "--kind", "answer")   # a second answer to one message
+    assert "--task" in refused(tmp_path, "owner-told", "1", "--kind", "done")
+    assert "решени" in refused(tmp_path, "owner-told", "1", "--kind", "done", "--task", "T-2")
+    assert "task-done" in refused(tmp_path, "owner-told", "1", "--kind", "done", "--task", "T-3")
+    ok(tmp_path, "owner-told", "1", "--kind", "done", "--task", "T-1")
+    assert "уже" in refused(tmp_path, "owner-told", "1", "--kind", "done", "--task", "T-1")
+    ok(tmp_path, "owner-told", "1", "--kind", "silence")
+    parse_state(state(tmp_path))
+
+
+def at_hm(minutes_ago: int) -> str:
+    from datetime import datetime, timedelta
+    return f"{datetime.now().astimezone() - timedelta(minutes=minutes_ago):%H:%M}"
