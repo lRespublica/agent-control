@@ -2613,7 +2613,7 @@ def migrate(st: Raw) -> list[str]:
 
 WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "session": c_session, "session-end": c_session_end, "rename": c_rename, "wait": c_wait, "unwait": c_unwait,
-    "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "owner-untold": c_owner_untold, "full-run": c_full_run,
+    "red-cause": c_red_cause, "stand-wait": c_stand_wait, "owner-told": c_owner_told, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
@@ -3315,6 +3315,9 @@ def main(argv: list[str]) -> int:
                     if a.out:
                         a.out.write_text(text, encoding="utf-8")
                     print(text)
+                    return 0
+                if a.cmd == "owner-untold":
+                    c_owner_untold(st, a)
                     return 0
                 if a.cmd == "show":
                     print(json.dumps(st[a.section] if a.section else st, ensure_ascii=False, indent=1))

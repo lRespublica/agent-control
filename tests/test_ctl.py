@@ -2468,7 +2468,8 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
              ("spoke", "x" * 201, 40), ("spoke", "Тихо уже час", 39), ("said", "а что именно?", 38),
              ("spoke", "Всё ещё тихо", 37))
     ok(tmp_path, "owner-told", "1", "--kind", "answer")      # he wrote between: an answer to him is fine
-    assert run(tmp_path, "owner-untold").stdout == ""
+    r = run(tmp_path, "owner-untold")
+    assert r.returncode == 0 and r.stdout == "", r.stderr
 
 
 def fake_gh(tmp: Path, files: list[str], head: str, buckets: list[str], labels: list[str]) -> None:
