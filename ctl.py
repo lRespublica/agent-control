@@ -1418,6 +1418,7 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     if not text:
         raise Refused("пустое сообщение")
     now = datetime.now().astimezone()
+    batch_gate(parse_state(st), text, a.batch_run, now)
     fact = told_fact(st, a, now, len(text), text)
     cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
     print(text)
@@ -1433,6 +1434,34 @@ def owner_cleared(st: Raw, text: str, now: datetime) -> None:
     if not text.strip() or not any(x.id == p and now - x.at <= CLEARED_FOR for x in (t.allowed if t else ())):
         raise Refused("текст владельцу не проверено ctl.py owner-say за последние "
                       f"{timing.minutes(CLEARED_FOR)} мин: лишнее, даже одной строкой")
+
+
+BATCH_COUNT = re.compile(r"\b\d+\s+из\s+\d+\b")   # «3 из 5 дошли»: a count from a batch run
+
+
+def batch_gate(s: State, text: str, run: str | None, now: datetime) -> None:
+    """Night of 11 Dec: a count to the owner rests on a run at the last recorded tip, not on one before it moved."""
+    if not BATCH_COUNT.search(text):
+        return
+    m = re.fullmatch(r"\s*([0-9a-f]{7,40})\s*,\s*(\S+)\s*", run or "")
+    if m is None:
+        raise Refused("в тексте счёт («N из M»): --batch-run «вершина, ЧЧ:ММ или ISO прогона», на котором он получен")
+    tip, at = m.group(1), datetime.fromisoformat(when(m.group(2)))
+    if at > now:
+        raise Refused(f"прогон {at.astimezone():%H:%M} позже этого сообщения")
+    if s.tips:
+        last = max(s.tips, key=lambda x: x.at)
+        if at < last.at:
+            raise Refused(f"прогон {at.astimezone():%d.%m %H:%M} старше сдвига вершины {last.at.astimezone():%d.%m %H:%M} "
+                          f"({last.tip}: {last.why}): перепроверь на новой вершине")
+        if not (last.tip.startswith(tip) or tip.startswith(last.tip)):
+            raise Refused(f"вершина прогона {tip} — не последняя записанная {last.tip}: ctl.py tip-moved, если она сдвинулась")
+
+
+def c_tip_moved(st: Raw, a: argparse.Namespace) -> None:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", a.tip):
+        raise Refused(f"вершина — хеш коммита, получено {a.tip!r}")
+    cast(list[Raw], st.setdefault("tips", [])).append({"at": when(a.at), "tip": a.tip, "why": a.why})
 
 
 def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
@@ -3144,7 +3173,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
-    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "tip-moved": c_tip_moved, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
 }
 
 
@@ -3264,6 +3293,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--task", help="T-N (с --kind done)")
     s.add_argument("--observed", choices=state_model.OBSERVED_KEYS, help="у risk: где видели; none — не о поломке")
     s.add_argument("--version", help="у risk о поломке: на какой версии видели; войдёт в текст дословно")
+    s.add_argument("--batch-run", help="при счёте «N из M» в тексте: «вершина, ЧЧ:ММ» прогона, на котором он получен")
     s.add_argument("--report", help="P-N: запрос об отчёте — нужны проверка глазами пользователя и советник, или причина")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")
@@ -3644,6 +3674,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s = cmd("tip-moved", "вершина эталона сдвинулась: счёт пачки с прогонов раньше этого не идёт владельцу", at=True)
+    s.add_argument("--tip", required=True, help="хеш новой вершины")
+    s.add_argument("--why", required=True, help="что изменилось")
     s = cmd("report-advisor", "советник по интерфейсу посмотрел снимки отчёта")
     s.add_argument("id")
     s.add_argument("--said", required=True, help="главное из его ответа, дословно")

@@ -2951,3 +2951,19 @@ def test_a_risk_about_a_breakage_says_where_and_on_which_version_it_was_seen(tmp
     ok(tmp_path, *say, str(tmp_path / "full.txt"), "--observed", "stand", "--version", version)
     (tmp_path / "limit.txt").write_text("Риск: недельный лимит у предела.")
     ok(tmp_path, *say, str(tmp_path / "limit.txt"), "--observed", "none")
+
+
+def test_a_batch_count_to_the_owner_rests_on_a_run_at_the_current_tip(tmp_path: Path) -> None:
+    """Night of 11 Dec: «3 из 5» held on a rule later removed; the recheck gave 0. A count names its run's tip and time,
+    and a run older than the last recorded tip move is refused."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "сколько дошло?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "n.txt").write_text("Отвечаю: 3 из 5 дошли.")
+    say = ("owner-say", "--kind", "answer", "--file", str(tmp_path / "n.txt"))
+    assert "--batch-run" in refused(tmp_path, *say)
+    ok(tmp_path, "tip-moved", "--tip", "abc1234", "--why", "снято правило чтения", "--at", ago(30))
+    assert "старше" in refused(tmp_path, *say, "--batch-run", f"abc1234, {at_hm(40)}")
+    assert "вершина" in refused(tmp_path, *say, "--batch-run", f"0ff1ce5, {at_hm(10)}")
+    ok(tmp_path, *say, "--batch-run", f"abc1234, {at_hm(10)}")
