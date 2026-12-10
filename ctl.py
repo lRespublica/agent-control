@@ -1392,6 +1392,18 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     print(text)
 
 
+CLEARED_FOR = timedelta(minutes=15)   # owner-say prints the text, the reply follows within the same turn
+
+
+def owner_cleared(st: Raw, text: str, now: datetime) -> None:
+    """For the Stop hook: the reply to the owner is a text owner-say cleared just now, however short."""
+    t = parse_state(st).owner_told
+    p = text_print(text)
+    if not text.strip() or not any(x.id == p and now - x.at <= CLEARED_FOR for x in (t.allowed if t else ())):
+        raise Refused("текст владельцу не проверено ctl.py owner-say за последние "
+                      f"{timing.minutes(CLEARED_FOR)} мин: лишнее, даже одной строкой")
+
+
 def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
     """«Stopped» rests on a session's stop message to the dispatcher, or on the stop recorded at the weekly cap."""
     if a.limit:
@@ -3131,6 +3143,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--decision", help="id решения, которым оно записано")
     s.add_argument("--none", action="store_true", help="не решение: вопрос, пересылка, объявление")
     s.add_argument("--start", help="с какого времени спрашивать (ЧЧ:ММ или ISO); первый запуск")
+    s = cmd("owner-cleared", "для Stop-хука: этот текст владельцу проверен owner-say только что; иначе отказ")
+    s.add_argument("--file", required=True, help="путь к тексту; /dev/stdin — со входа")
     cmd("unrecorded", "исходящие сообщения диспетчера, ещё не сверенные со страницей")
     cmd("unanswered", "сообщения владельца с прошлой проверки, ещё не отмеченные на странице")
     s = cmd("owner-reconcile", "отметить сообщение владельца: записано запросом, его решением, решением или ничем")
@@ -3616,7 +3630,8 @@ def print_setting(key: str) -> int:
 
 READ_ONLY = frozenset({"owner-untold", "check", "digest", "unrecorded", "unanswered", "tick-status", "incoming", "dispatcher-scratch",
                        "untracked", "asks", "usage", "spend", "handover", "rulings", "slips", "rounds", "questions",
-                       "protocol", "deferred", "chronicle", "tracker", "show"})   # print and return before any write
+                       "protocol", "deferred", "chronicle", "tracker", "show",
+                       "owner-cleared"})   # print and return before any write
 
 
 def main(argv: list[str]) -> int:
@@ -3649,6 +3664,9 @@ def main(argv: list[str]) -> int:
                     line, loud = surplus(st, parse_state(st), datetime.now().astimezone())
                     if loud:
                         print(line)
+                if a.cmd == "owner-cleared":
+                    owner_cleared(st, Path(a.file).read_text(encoding="utf-8"), datetime.now().astimezone())
+                    return 0
                 if a.cmd == "check":
                     print("ok")
                     return 0

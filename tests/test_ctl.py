@@ -2837,3 +2837,21 @@ def test_rounds_skip_empty_questions_and_findings_on_unchecked_work_lead_to_an_a
     assert "Q-5" in refused(tmp_path, "round-act", "Q-5", "--why", "x")             # no open finding on it
     ok(tmp_path, "round-act", "Q-1", "--ref", "T-1")
     assert "round-act" not in run(tmp_path, "tick-accept").stderr
+
+
+def test_a_reply_not_started_by_the_owner_is_cleared_only_by_a_checked_message(tmp_path: Path) -> None:
+    """«Нового для тебя нет»: even one short line counts unless owner-say cleared that very text in the last minutes."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "a.txt").write_text("Отвечаю: всё идёт.")
+    (tmp_path / "n.txt").write_text("Нового для тебя нет.")
+    assert "не проверено" in refused(tmp_path, "owner-cleared", "--file", str(tmp_path / "a.txt"))
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    ok(tmp_path, "owner-cleared", "--file", str(tmp_path / "a.txt"))
+    assert "не проверено" in refused(tmp_path, "owner-cleared", "--file", str(tmp_path / "n.txt"))     # short, still surplus
+    st = state(tmp_path)
+    st["owner_told"]["allowed"][-1]["at"] = "2000-01-01T00:00:00+00:00"
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    assert "не проверено" in refused(tmp_path, "owner-cleared", "--file", str(tmp_path / "a.txt"))     # cleared long ago
