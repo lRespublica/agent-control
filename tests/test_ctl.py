@@ -2725,7 +2725,7 @@ def test_round_results_go_to_the_owner_once_per_recorded_round(tmp_path: Path) -
     told_log(tmp_path, ("spoke", fixed.read_text(), 0))
     assert "уже" in refused(tmp_path, *say, str(full))                        # sent: the round is told
     (tmp_path / "risk.txt").write_text("Риск: недельный лимит у предела.")
-    ok(tmp_path, "owner-say", "--kind", "risk", "--file", str(tmp_path / "risk.txt"))
+    ok(tmp_path, "owner-say", "--kind", "risk", "--file", str(tmp_path / "risk.txt"), "--observed", "none")
     ok(tmp_path, "round-draw")
     assert "не записан" in refused(tmp_path, *say, str(full))                    # a new lot: its round first
 
@@ -2920,3 +2920,22 @@ def test_every_counted_hole_is_printed(tmp_path: Path) -> None:
     ok(tmp_path, "tick-open")
     out = run(tmp_path, "tick-status").stdout
     assert "карточка alpha" in out, out
+
+
+def test_a_risk_about_a_breakage_says_where_and_on_which_version_it_was_seen(tmp_path: Path) -> None:
+    """Night of 11 Dec: «a person's application will not arrive», seen on the stand with our unmerged fix, corrected half an
+    hour later. A risk names where it was seen and on which version, and that line goes to the owner word for word."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    version = "на стенде с нашей невлитой правкой 4f3e"
+    (tmp_path / "bare.txt").write_text("Риск: отклик не дойдёт.")
+    (tmp_path / "full.txt").write_text(f"Риск: отклик не дойдёт — видно {version}.")
+    say = ("owner-say", "--kind", "risk", "--file")
+    assert "--observed" in refused(tmp_path, *say, str(tmp_path / "full.txt"))
+    assert "--version" in refused(tmp_path, *say, str(tmp_path / "full.txt"), "--observed", "stand")
+    assert "дословно" in refused(tmp_path, *say, str(tmp_path / "bare.txt"), "--observed", "stand", "--version", version)
+    ok(tmp_path, *say, str(tmp_path / "full.txt"), "--observed", "stand", "--version", version)
+    (tmp_path / "limit.txt").write_text("Риск: недельный лимит у предела.")
+    ok(tmp_path, *say, str(tmp_path / "limit.txt"), "--observed", "none")

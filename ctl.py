@@ -1355,6 +1355,16 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
             fact["task"] = told_done(st, a, items, at)
         case "round":
             fact["round"] = told_round(s, items, text)
+        case "risk":   # night of 11 Dec: a breakage seen on the stand with unmerged work was told as the users' own
+            if getattr(a, "observed", None) is None:
+                raise Refused("риск проверяется до отправки, с --observed live|stand|code|none — где это видели (none — не о поломке)")
+            if a.observed != "none":
+                if not a.version:
+                    raise Refused("риск о поломке: --version «на какой версии видели: основная или наша невлитая работа»")
+                if text is None or " ".join(a.version.split()) not in " ".join(text.split()):
+                    raise Refused(f"в тексте нет строки о версии дословно — «{a.version}»")
+            elif a.version:
+                raise Refused("--version — только у риска о поломке")
     return fact
 
 
@@ -3247,6 +3257,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии вида стоп (с --kind stopped)")
     s.add_argument("--limit", action="store_true", help="остановка по пределу (с --kind stopped)")
     s.add_argument("--task", help="T-N (с --kind done)")
+    s.add_argument("--observed", choices=state_model.OBSERVED_KEYS, help="у risk: где видели; none — не о поломке")
+    s.add_argument("--version", help="у risk о поломке: на какой версии видели; войдёт в текст дословно")
     s.add_argument("--report", help="P-N: запрос об отчёте — нужны проверка глазами пользователя и советник, или причина")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")
