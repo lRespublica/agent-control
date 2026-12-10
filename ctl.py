@@ -1330,8 +1330,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 if " ".join(ob.caveat.split()) not in " ".join(text.split()):
                     raise Refused(f"{a.ask} наблюдалось {state_model.OBSERVED[ob.where]}: в тексте нет оговорки дословно — «{ob.caveat}»")
         case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
-            since = max([t.since, *(x.at for x in dispatcher_found(st).spoke if x.at < at),
-                         *(x.at for x in t.allowed if x.at < at)])
+            since = max([t.since, *(x.at for x in dispatcher_found(st).spoke if x.at < at)])   # cleared, unsent: rewritable
             if not [x for x in dispatcher_found(st).said if since < x.at <= at]:
                 raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
         case "silence":

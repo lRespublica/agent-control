@@ -2674,7 +2674,13 @@ def test_a_message_to_the_owner_is_checked_before_it_is_sent(tmp_path: Path) -> 
     (tmp_path / "m.txt").write_text("Влито: работа 7.\n")
     (tmp_path / "a.txt").write_text("Отвечаю: всё идёт.")
     ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    (tmp_path / "a2.txt").write_text("Отвечаю иначе: всё идёт, кроме стенда.")
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a2.txt"))     # rewritten before sending: checked again
+    told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю иначе: всё идёт, кроме стенда.", 0))
     assert "ничего не писал" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю иначе: всё идёт, кроме стенда.", 0),
+             ("said", "а стенд?", 0))
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))      # his new message opens a new answer
     assert "--pr N" in refused(tmp_path, "owner-say", "--kind", "merged", "--file", str(tmp_path / "m.txt"))
     assert "Влито: работа 7." in run(tmp_path, "owner-say", "--kind", "merged", "--pr", "7", "--file", str(tmp_path / "m.txt")).stdout
     told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
