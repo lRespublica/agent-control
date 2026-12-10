@@ -520,6 +520,26 @@ def c_key_budget(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"ответ поставщика не разобран: {e}") from e
     st["key_budget"] = raw
     print(key_line(kb))
+    see_key(st, kb)
+
+
+def see_key(st: Raw, kb: state_model.KeyBudget) -> None:
+    """Money is on the key again: work and pauses waiting for it are marked as come, at the reading, once."""
+    lt = parse_state(st).later
+    if lt is None or kb.remaining is not None and kb.remaining <= 0:
+        return
+    waiting = [d.id for d in lt.items if d.closed is None and d.when == "key" and deferred.met_at(d, lt, kb.at) is None]
+    if waiting:
+        c_happened(st, argparse.Namespace(at=kb.at.isoformat(timespec="minutes"), kind="key", text=key_line(kb)))
+        print(f"у ключа модели снова есть остаток — ждали его: {', '.join(waiting)}")
+
+
+def key_holes(st: Raw) -> list[str]:
+    """The tick asks the key itself; a reading older than the open tick is a hole."""
+    s = parse_state(st)
+    if SETTINGS.key_budget_cmd is None or s.tick is None or s.key_budget is not None and s.key_budget.at >= s.tick.at:
+        return []
+    return ["остаток ключа модели спрошен до тика — ctl.py key-budget"]
 
 
 def key_line(kb: state_model.KeyBudget) -> str:
@@ -1403,7 +1423,7 @@ def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
     sent, done = sent_since(st)
     out = [f"не сверено: {x.at.astimezone():%H:%M} → {x.to}: {x.summary}" for x in reconcile.pending(sent, done)]
     owner = [f"владелец без отметки: {x.at.astimezone():%H:%M}: {x.head}" for x in reconcile.unanswered(*owner_since(st))]
-    return other_holes(st), out, owner
+    return [*other_holes(st), *key_holes(st), *later_holes(st, frozenset({"key"}))], out, owner
 
 
 LIMIT_ORDER = "недельный лимит дошёл до предела владельца: останови все сессии; владельцу один вопрос с уведомлением"
@@ -1432,6 +1452,11 @@ def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
             if datetime.fromisoformat(cast(str, b["at"])) >= week]
     clean = {"clean_at": (t.clean_at or t.at).isoformat()} if t is not None else {}   # none clean yet: since the first
     st["tick"] = {"at": now_iso(), **({"bypasses": kept} if kept else {}), **clean, **({"limit": near} if near else {})}
+    if SETTINGS.key_budget_cmd is not None:
+        try:
+            c_key_budget(st, a)
+        except Refused as e:
+            print(f"остаток ключа не спрошен: {e}")
 
 
 def c_limit_stopped(st: Raw, a: argparse.Namespace) -> None:
@@ -1582,9 +1607,13 @@ def c_defer_move(st: Raw, a: argparse.Namespace) -> None:
 
 def c_pause(st: Raw, a: argparse.Namespace) -> None:
     cast(list[Raw], later_raw(st).setdefault("pause", [])).append({"at": when(a.at), "on": a.state == "on", "said": a.said})
+    if a.waits:
+        if a.state != "on":
+            raise Refused("--waits — только у паузы, которую ставят")
+        c_defer(st, argparse.Namespace(at=a.at, what=f"пауза: {a.said}", who="владелец", when=a.waits, text=None, detail=None))
 
 
-def later_holes(st: Raw) -> list[str]:
+def later_holes(st: Raw, kinds: frozenset[state_model.When] = frozenset(state_model.WHEN_KEYS)) -> list[str]:
     parsed = parse_state(st)
     lt = parsed.later
     if lt is None:
@@ -1598,7 +1627,7 @@ def later_holes(st: Raw) -> list[str]:
     return [f"{d.id}: «{d.what}» ждало условия «{WHENS[d.when]}: {d.text}», оно наступило "
             f"{m.astimezone():%d.%m %H:%M} — ctl.py defer-close {d.id} --done | --drop …, "
             f"defer-move {d.id} --when … --why …, или defer-wait {d.id} --why …"
-            for d, m in deferred.overdue(lt, datetime.now().astimezone(), deferred.task_starts(parsed), heard)]
+            for d, m in deferred.overdue(lt, datetime.now().astimezone(), deferred.task_starts(parsed), heard) if d.when in kinds]
 
 
 def reports(st: Raw) -> list[Raw]:
@@ -3275,6 +3304,7 @@ def parser() -> argparse.ArgumentParser:
     s = cmd("pause", "владелец поставил всю работу на паузу или снял её", at=True)
     s.add_argument("state", choices=("on", "off"))
     s.add_argument("--said", required=True, help="слова владельца")
+    s.add_argument("--waits", choices=("key",), help="пауза ждёт условия: key — остатка ключа модели; печатает W-N")
     s = cmd("happened", "условие наступило: пауза снята, стенд свободен, работа слита…", at=True)
     s.add_argument("kind", choices=tuple(WHENS))
     s.add_argument("--text", help="для merged — какая работа (тем же словом, что в defer --text); для функций "
@@ -3574,6 +3604,8 @@ def main(argv: list[str]) -> int:
                           + ("" if other or out_ or owner else " — ctl.py tick-accept"))
                     if (kb := parse_state(st).key_budget) is not None:
                         print(key_line(kb))
+                    for x in [*key_holes(st), *later_holes(st, frozenset({"key"}))]:
+                        print(f"  — {x}")
                     return 0
                 if a.cmd == "incoming":
                     if a.kind is not None and a.kind not in KIND_WORDS:

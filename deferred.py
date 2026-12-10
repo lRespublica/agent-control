@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from state_model import Deferred, Finished, Later, Running, State, When
 
 # Conditions the tool sees for itself: no day of silence once they come.
-SEEN: frozenset[When] = frozenset({"pause_lifted", "session_up", "merged", "date", "stand_free", "limit"})
+SEEN: frozenset[When] = frozenset({"pause_lifted", "session_up", "merged", "date", "stand_free", "limit", "key"})
 
 
 def task_starts(st: State) -> list[datetime]:

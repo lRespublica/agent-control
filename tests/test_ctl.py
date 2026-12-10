@@ -2748,3 +2748,29 @@ def test_a_live_model_run_waits_for_a_fresh_key_budget(tmp_path: Path, monkeypat
     (tmp_path / "state.json").write_text(json.dumps(st))
     ok(tmp_path, "run-end", "T-1")
     assert "моложе 15 минут" in refused(tmp_path, *start)
+
+
+def test_the_tick_reads_the_key_and_names_work_waiting_for_it(tmp_path: Path, monkeypatch) -> None:
+    """The hourly tick asks the key budget itself; once money is back, work and pauses waiting for it hold the tick."""
+    timing_ready(tmp_path)
+    monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", key_reply(0.0))
+    pause = run(tmp_path, "pause", "on", "--said", "пауза до сброса ключа", "--waits", "key").stdout.split()[0]
+    work = run(tmp_path, "defer", "--what", "прогон доли", "--who", "alpha", "--when", "key").stdout.split()[0]
+    assert "остаток ключа: 0.00 из 5" in run(tmp_path, "tick-open").stdout
+    ok(tmp_path, "tick-accept")                                   # no money yet: nothing came
+    monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", key_reply(2.0))
+    ok(tmp_path, "tick-open")
+    status = run(tmp_path, "tick-status").stdout
+    assert "остаток ключа: 2.00" in status and pause in status and work in status
+    err = refused(tmp_path, "tick-accept")
+    assert pause in err and work in err and "ключа модели снова" in err
+    ok(tmp_path, "defer-close", pause, "--done")
+    ok(tmp_path, "defer-move", work, "--when", "owner_word", "--why", "ждёт слова владельца о доле")
+    ok(tmp_path, "tick-accept")
+    monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", "false")         # the provider does not answer: the reading is old
+    assert "не спрошен" in run(tmp_path, "tick-open").stdout
+    st = state(tmp_path)
+    st["key_budget"]["at"] = "2000-01-01T00:00:00+00:00"
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    assert "спрошен до тика" in run(tmp_path, "tick-status").stdout
+    assert "key-budget" in refused(tmp_path, "tick-accept")

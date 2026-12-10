@@ -600,11 +600,13 @@ class Timing:
 
 # ---------- work put off until a condition ----------
 
-When = Literal["pause_lifted", "stand_free", "merged", "first_users", "owner_word", "date", "session_up", "limit"]
-WHEN_KEYS: tuple[When, ...] = ("pause_lifted", "stand_free", "merged", "first_users", "owner_word", "date", "session_up", "limit")
+When = Literal["pause_lifted", "stand_free", "merged", "first_users", "owner_word", "date", "session_up", "limit", "key"]
+WHEN_KEYS: tuple[When, ...] = ("pause_lifted", "stand_free", "merged", "first_users", "owner_word", "date", "session_up", "limit",
+                               "key")
 WHENS: Mapping[When, str] = {"pause_lifted": "пауза снята", "stand_free": "стенд свободен", "merged": "работа слита",
                              "first_users": "до первых пользователей", "owner_word": "по слову владельца", "date": "дата",
-                             "session_up": "сессия поднята", "limit": "недельный лимит дошёл до порога"}
+                             "session_up": "сессия поднята", "limit": "недельный лимит дошёл до порога",
+                             "key": "у ключа модели снова есть остаток"}
 
 
 @dataclass(frozen=True)
