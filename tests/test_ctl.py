@@ -2967,3 +2967,23 @@ def test_a_batch_count_to_the_owner_rests_on_a_run_at_the_current_tip(tmp_path: 
     assert "старше" in refused(tmp_path, *say, "--batch-run", f"abc1234, {at_hm(40)}")
     assert "вершина" in refused(tmp_path, *say, "--batch-run", f"0ff1ce5, {at_hm(10)}")
     ok(tmp_path, *say, "--batch-run", f"abc1234, {at_hm(10)}")
+
+
+def test_a_silence_line_follows_another_only_with_news_and_after_a_pause(tmp_path: Path) -> None:
+    """The harness wants a visible reply after a tool-only turn: a second silence line in a row is let through only
+    15 minutes after the first and only if a session brought a finding, decision or «done» since."""
+    def setup(d: Path, silent_ago: int, heard: tuple[str, str, int] | None) -> None:
+        d.mkdir()
+        owner_ready(d)
+        ok(d, "owner-told", "--start", "2000-01-01T00:00+00:00")
+        told_log(d, ("said", "как там?", 60), ("spoke", "Тихо, жду сессий.", silent_ago), *([heard] if heard else []))
+        ok(d, "owner-told", "1", "--kind", "silence")
+        ok(d, "owner-say", "--start", ago(silent_ago - 1))
+        (d / "s.txt").write_text("Сессия нашла поломку формы, разбираю.")
+    say = ("owner-say", "--kind", "silence", "--file")
+    setup(a := tmp_path / "a", 40, None)
+    assert "новост" in refused(a, *say, str(a / "s.txt"))                                   # nothing new: still refused
+    setup(b := tmp_path / "b", 10, ("heard", "alpha|НАХОДКА | формы | поле не заполнено", 5))
+    assert "15 мин" in refused(b, *say, str(b / "s.txt"))
+    setup(c := tmp_path / "c", 40, ("heard", "alpha|НАХОДКА | формы | поле не заполнено", 20))
+    ok(c, *say, str(c / "s.txt"))

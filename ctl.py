@@ -1228,7 +1228,9 @@ TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped":
                                                   "round": "round", "risk": "risk"}
 TOLD_ARGS: Mapping[str, state_model.ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "msg": "stopped",
                                                  "limit": "stopped", "task": "done", "report": "new_ask"}   # each flag belongs to one kind
-SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
+SILENCE_MAX = 200
+SILENCE_GAP = timedelta(minutes=15)   # sessions write every 2-5 min: at most four such lines an hour
+NEWS: frozenset[state_model.Proto] = frozenset({"finding", "decision", "done"})   # the owner allowed one short line on a silence reminder
 
 
 def owner_told_raw(st: Raw) -> Raw:
@@ -1336,8 +1338,15 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
         case "silence":
             if size > SILENCE_MAX:
                 raise Refused(f"строка на напоминание о молчании — до {SILENCE_MAX} знаков, здесь {size}")
-            if earlier and earlier[-1].kind == "silence":
-                raise Refused("две строки о молчании подряд: между ними должно быть сообщение другого вида")
+            if earlier and earlier[-1].kind == "silence":   # in a row only with news, at most one per SILENCE_GAP
+                prev = earlier[-1].at
+                if at - prev < SILENCE_GAP:
+                    raise Refused(f"строка о молчании подряд — не раньше {timing.minutes(SILENCE_GAP)} мин после прошлой "
+                                  f"({prev.astimezone():%H:%M})")
+                news = [h for h in dispatcher_found(st).heard if prev < h.at <= at and heard_kind(h, heard_kinds(st)) in NEWS]
+                if not news:
+                    raise Refused("две строки о молчании подряд: вторая — только с новостью, с прошлой строки нет находки, "
+                                  "решения или «готово» от сессий")
         case "slip":
             find(cast(list[Raw], st.get("slips") or []), "id", cast(str, a.slip), "промах")
             fact["slip"] = a.slip
