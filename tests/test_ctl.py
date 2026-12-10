@@ -2592,7 +2592,7 @@ def test_a_kind_of_message_to_the_owner_rests_on_a_fact(tmp_path: Path) -> None:
     ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
     (tmp_path / "gh").write_text("#!/bin/sh\n[ \"$3\" = 7 ] && echo '{\"state\": \"MERGED\"}' || echo '{\"state\": \"OPEN\"}'\n")
     (tmp_path / "gh").chmod(0o755)
-    told_log(tmp_path, ("heard", "alpha|СТОП | прогон | упал", 52), ("heard", "beta|ГОТОВО | другое | всё", 51),
+    told_log(tmp_path, ("heard", "alpha|STOP | прогон | упал", 52), ("heard", "beta|ГОТОВО | другое | всё", 51),
              ("spoke", "Влито", 50), ("spoke", "Встала", 45), ("said", "что там?", 44), ("spoke", "Вот что", 43),
              ("spoke", "И ещё вот что", 42), ("spoke", "Тихо", 41))
     assert "--pr N" in refused(tmp_path, "owner-told", "1", "--kind", "merged")

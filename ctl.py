@@ -2878,7 +2878,8 @@ def c_measure(st: Raw, a: argparse.Namespace) -> None:
 
 # ---------- the board (interaction model, variant Б): non-blocking notes read in a batch ----------
 
-HEAD_KINDS: Mapping[str, state_model.Proto] = {v.upper(): k for k, v in state_model.PROTOS.items() if k != "off"}
+HEAD_KINDS: Mapping[str, state_model.Proto] = {w.upper(): k for k, v in state_model.PROTOS.items() if k != "off"
+                                               for w in (v, k)}   # «СТОП | …» and «STOP | …» alike
 KIND_WORDS: Mapping[str, state_model.Proto] = {**{k: k for k in state_model.PROTO_KEYS},
                                                **{v: k for k, v in state_model.PROTOS.items()}}
 
