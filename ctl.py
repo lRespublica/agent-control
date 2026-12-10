@@ -1208,7 +1208,7 @@ TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped":
                                                   "answer": "answer", "silence": "silence", "slip": "slip", "done": "done",
                                                   "round": "round", "risk": "risk"}
 TOLD_ARGS: Mapping[str, state_model.ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "msg": "stopped",
-                                                 "limit": "stopped", "task": "done"}   # each flag belongs to one kind
+                                                 "limit": "stopped", "task": "done", "report": "new_ask"}   # each flag belongs to one kind
 SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
 
 
@@ -1300,6 +1300,9 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 raise Refused(f"о {a.ask} владельцу уже писали в {prev[0].at.astimezone():%H:%M}: повтор запроса в чате "
                               "не принимается — он открыт на странице; новое о нём — только ответ на его вопрос")
             fact["ask"] = a.ask
+            if getattr(a, "report", None):
+                report(st, a.report)
+                to_owner_gate(st, a.report)
             ob = next(x.observed for x in s.owner_asks if x.id == a.ask)
             if isinstance(ob, state_model.Partial):
                 if text is None:
@@ -1739,9 +1742,31 @@ def c_report_accept(st: Raw, a: argparse.Namespace) -> None:
     r["accepted"] = when(a.at)
 
 
+def to_owner_gate(st: Raw, rid: str) -> None:
+    """A report goes to the owner with the plain-user check and the advisor's look at its shots, or why each is missing."""
+    r = next(x for x in parse_state(st).reports if x.id == rid)
+    miss = [w for k, w, done in (("hamster", "проверки глазами пользователя (ctl.py report-hamster)", r.hamster),
+                                 ("advisor", "просмотра снимков советником по интерфейсу (ctl.py report-advisor)", r.advisor))
+            if not done and k not in r.skipped]
+    if miss:
+        raise Refused(f"{rid} владельцу не идёт: нет {' и '.join(miss)}; или причина — ctl.py report-skip {rid} --check … --why …")
+
+
+def c_report_advisor(st: Raw, a: argparse.Namespace) -> None:
+    x = report(st, a.id)
+    if missing := [f for f in a.shot if not Path(f).is_file()]:
+        raise Refused(f"файла нет: {', '.join(missing)}")
+    x["advisor"] = {"at": now_iso(), "said": a.said, "shots": list(a.shot)}
+
+
+def c_report_skip(st: Raw, a: argparse.Namespace) -> None:
+    cast(Raw, report(st, a.id).setdefault("skipped", {}))[a.check] = a.why
+
+
 def c_report_shown(st: Raw, a: argparse.Namespace) -> None:
     x = report(st, a.id)
     last_round(x)
+    to_owner_gate(st, a.id)
     x["shown"] = when(a.at)
 
 
@@ -3087,7 +3112,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
-    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
 }
 
 
@@ -3203,6 +3228,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии вида стоп (с --kind stopped)")
     s.add_argument("--limit", action="store_true", help="остановка по пределу (с --kind stopped)")
     s.add_argument("--task", help="T-N (с --kind done)")
+    s.add_argument("--report", help="P-N: запрос об отчёте — нужны проверка глазами пользователя и советник, или причина")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
     s.add_argument("ruling", help="R-N")
     s = cmd("red-cause", "ответ сессии по красному на работе: падает сервер на этом пути или только тесты")
@@ -3578,6 +3604,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s = cmd("report-advisor", "советник по интерфейсу посмотрел снимки отчёта")
+    s.add_argument("id")
+    s.add_argument("--said", required=True, help="главное из его ответа, дословно")
+    s.add_argument("--shot", action="append", required=True, help="снимок, который он смотрел; сколько угодно")
+    s = cmd("report-skip", "проверки к отчёту нет: почему")
+    s.add_argument("id")
+    s.add_argument("--check", required=True, choices=state_model.SKIPPABLE)
+    s.add_argument("--why", required=True)
     s = cmd("report-shown", "отчёт показан владельцу", at=True)
     s.add_argument("id")
     s = cmd("report-answer", "ответ владельца на отчёт, дословно", at=True)

@@ -862,6 +862,7 @@ def test_a_report_is_shown_only_after_a_reading_round(tmp_path: Path) -> None:
     ok(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "нормально", "--path", str(tmp_path / "path.md"))
     ok(tmp_path, "report-evidence", "P-1", "--none", "тест")
     ok(tmp_path, "report-accept", "P-1")
+    ok(tmp_path, "report-skip", "P-1", "--check", "advisor", "--why", "тест")
     ok(tmp_path, "report-shown", "P-1")
     ok(tmp_path, "report-answer", "P-1", "--answer", "Сливай", "--approved")
     assert "Владелец об отчёте P-1: «Сливай» — одобрено" in run(tmp_path, "chronicle").stdout
@@ -876,6 +877,7 @@ def test_a_gated_feature_cannot_be_marked_merged_without_approval(tmp_path: Path
     ok(tmp_path, "report", "alpha", "--feature", "search", "--path", "/tmp/r.md")
     assert "без одобренного" in refused(tmp_path, "happened", "merged", "--text", "search")
     ok(tmp_path, "report-read", "P-1", "--returned", "ок")
+    ok(tmp_path, "report-skip", "P-1", "--check", "advisor", "--why", "тест")
     ok(tmp_path, "report-shown", "P-1")
     ok(tmp_path, "report-answer", "P-1", "--answer", "Подумаю")                    # shown, not approved
     refused(tmp_path, "happened", "merged", "--text", "search")
@@ -2862,3 +2864,26 @@ def test_a_reply_not_started_by_the_owner_is_cleared_only_by_a_checked_message(t
     st["owner_told"]["allowed"][-1]["at"] = "2000-01-01T00:00:00+00:00"
     (tmp_path / "state.json").write_text(json.dumps(st))
     assert "не проверено" in refused(tmp_path, "owner-cleared", "--file", str(tmp_path / "a.txt"))     # cleared long ago
+
+
+def test_a_report_reaches_the_owner_only_after_the_plain_user_and_interface_checks(tmp_path: Path) -> None:
+    """T-115: a report goes to the owner with the plain-user check and the interface advisor's look at its shots,
+    or a recorded reason why each is missing."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    ok(tmp_path, "report", "alpha", "--feature", "checkout", "--path", "/tmp/r.md")
+    ok(tmp_path, "report-read", "P-1", "--returned", "1. нет цифр")
+    ok(tmp_path, "report-evidence", "P-1", "--none", "тест")
+    (tmp_path / "m.txt").write_text("Нужно твоё слово: отчёт о формах.")
+    say = ("owner-say", "--kind", "new-ask", "--ask", "A-1", "--report", "P-1", "--file", str(tmp_path / "m.txt"))
+    err = refused(tmp_path, *say)
+    assert "глазами пользователя" in err and "советник" in err
+    assert "советник" in refused(tmp_path, "report-shown", "P-1")
+    ok(tmp_path, "report-skip", "P-1", "--check", "hamster", "--why", "проверка шла на стенде без окна")
+    (tmp_path / "shot.png").write_bytes(b"x")
+    assert "файла нет" in refused(tmp_path, "report-advisor", "P-1", "--said", "читается", "--shot", str(tmp_path / "no.png"))
+    ok(tmp_path, "report-advisor", "P-1", "--said", "читается, кнопка на месте", "--shot", str(tmp_path / "shot.png"))
+    ok(tmp_path, *say)
+    ok(tmp_path, "report-shown", "P-1")

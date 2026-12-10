@@ -735,6 +735,15 @@ class Report:
     detail: str | None = None
     hamster: tuple[Hamster, ...] = ()
     evidence: Recorded | NoRecording | None = None   # None only on reports from before the rule
+    advisor: AdvisorLook | None = None   # the interface advisor's look at the report's shots
+    skipped: Mapping[Literal["hamster", "advisor"], str] = MappingProxyType({})   # why a check is missing
+
+
+@dataclass(frozen=True)
+class AdvisorLook:
+    at: datetime
+    said: str                 # its main line, word for word
+    shots: tuple[str, ...]
 
 
 CorrectionOn = Literal["decision", "ask", "ruling", "milestone", "task", "deferred", "report", "chat"]
@@ -1706,7 +1715,8 @@ def _later(v: object) -> Later:
 
 
 def _report(v: object, w: str) -> Report:
-    d = _obj(v, w, {"id", "session", "feature", "path", "rounds"}, {"shown", "answer", "approved", "detail", "hamster", "evidence"})
+    d = _obj(v, w, {"id", "session", "feature", "path", "rounds"}, {"shown", "answer", "approved", "detail", "hamster", "evidence",
+                                                                      "advisor", "skipped"})
 
     def rnd(x: object, rw: str) -> Round:
         r = _obj(x, rw, {"read", "returned"}, {"fixed", "accepted", "answers", "fixed_at"})
@@ -1740,7 +1750,22 @@ def _report(v: object, w: str) -> Report:
         if "hamster" in d else ()
     return Report(_id(d["id"], f"{w}.id", REPORT_ID), _str(d["session"], f"{w}.session"), feature,
                   _str(d["path"], f"{w}.path"), rounds, shown, _opt_str(d, "answer", w), approved,
-                  _opt_str(d, "detail", w), hams, _evidence(d["evidence"], f"{w}.evidence") if "evidence" in d else None)
+                  _opt_str(d, "detail", w), hams, _evidence(d["evidence"], f"{w}.evidence") if "evidence" in d else None,
+                  _advisor(d["advisor"], f"{w}.advisor") if "advisor" in d else None,
+                  MappingProxyType({_lit(k, f"{w}.skipped", SKIPPABLE): _str(v, f"{w}.skipped.{k}")
+                                    for k, v in _obj(d["skipped"], f"{w}.skipped", set(), set(SKIPPABLE)).items()})
+                  if "skipped" in d else MappingProxyType({}))
+
+
+SKIPPABLE: Sequence[Literal["hamster", "advisor"]] = ("hamster", "advisor")
+
+
+def _advisor(v: object, w: str) -> AdvisorLook:
+    d = _obj(v, w, {"at", "said", "shots"})
+    shots = tuple(_str(x, f"{w}.shots") for x in _list(d["shots"], f"{w}.shots"))
+    if not shots:
+        raise ParseError(f"{w}: советник смотрит снимки — нужен хотя бы один")
+    return AdvisorLook(_time(d["at"], f"{w}.at"), _str(d["said"], f"{w}.said"), shots)
 
 
 def _evidence(v: object, w: str) -> Recorded | NoRecording:
