@@ -309,7 +309,7 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"id решения вида D-число, получено {a.id!r}; лучше не указывать — инструмент выдаст сам")
     if a.id is None:  # the tool hands out the number under the lock: two sessions never pick the same one
         a.id = f"D-{max((int(cast(str, x['id'])[2:]) for x in lst(st, 'decisions') if cast(str, x['id'])[2:].isdigit()), default=0) + 1}"
-        print(a.id)
+        a.handed = True
     item: Raw = {"id": a.id, "what": a.what, "why": a.why, "at": when(a.at), "undo": a.undo, "area": a.area}
     if not a.by:   # the dispatcher's own decision asks itself the plain questions first
         if a.can_stop_work is None:
@@ -349,6 +349,8 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"решение {a.id} уже есть: новое — другой id, отмена старого — ctl.py supersede")
     with_detail(until(item, a), a)
     lst(st, "decisions").insert(0, item)
+    if getattr(a, "handed", False):   # printed only once recorded: a refusal shows no number to mistake for one given
+        print(a.id)
 
 
 MERGE_WORD = re.compile(r"слия|слить|сольё|влив|влит|влить|merge", re.IGNORECASE)
@@ -1006,6 +1008,17 @@ def none_gate(st: Raw, text: str, decision: str | None) -> None:
     st["nones"] = [t.isoformat(timespec="seconds") for t in recent] + [now.isoformat(timespec="seconds")]
 
 
+DECISION_LEAD = timedelta(minutes=10)   # log, 10.12: 84 % of messages within 10 min of their decision, the rest a long tail
+
+
+def decision_before(st: Raw, did: str, sent_at: datetime) -> None:
+    """A message is matched only to a decision recorded just before it (or after): an old number is not a new decision."""
+    at = datetime.fromisoformat(cast(str, find(lst(st, "decisions"), "id", did, "решение")["at"]))
+    if sent_at - at > DECISION_LEAD:
+        raise Refused(f"{did} записано {at.astimezone():%d.%m %H:%M}, сообщение ушло {sent_at.astimezone():%d.%m %H:%M} — "
+                      f"больше {timing.minutes(DECISION_LEAD)} мин раньше: запиши новое решение (ctl.py decide) или --none")
+
+
 def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
     if a.start:
         st.setdefault("reconciled", {"since": when(a.start), "items": []})
@@ -1020,7 +1033,7 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
                                                 f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M:%S}")]
     if not a.ref.isdigit() and len(marked) == 1:  # correcting an earlier mark: kept, with when it changed
         if a.decision:
-            find(lst(st, "decisions"), "id", a.decision, "решение")
+            decision_before(st, a.decision, datetime.fromisoformat(cast(str, marked[0]["at"])))
             marked[0]["decision"] = a.decision
         else:
             marked[0].pop("decision", None)
@@ -1037,6 +1050,8 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
     s = hit[0]
     none_gate(st, f"{s.summary} {s.text}", a.decision)
+    if a.decision:
+        decision_before(st, a.decision, s.at)
     item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "to": s.to, "summary": s.summary}
     if a.decision:
         item["decision"] = a.decision

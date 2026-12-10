@@ -2774,3 +2774,17 @@ def test_the_tick_reads_the_key_and_names_work_waiting_for_it(tmp_path: Path, mo
     (tmp_path / "state.json").write_text(json.dumps(st))
     assert "спрошен до тика" in run(tmp_path, "tick-status").stdout
     assert "key-budget" in refused(tmp_path, "tick-accept")
+
+
+def test_a_message_is_reconciled_only_with_a_decision_recorded_just_before_it(tmp_path: Path) -> None:
+    """A message is matched to a decision recorded at most 10 minutes before it, never to an old one; a refused decide prints no number."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "decide", "--can-stop-work", "no", "--at", ago(60), "--area", "host", "--what", "старое", "--why", "b", "--undo", "no")
+    sent(tmp_path, ("Принимаю: делай так", 1))
+    hm = run(tmp_path, "unrecorded").stdout.split()[1][:5]
+    assert "D-2" in (err := refused(tmp_path, "reconcile", "1", "--decision", "D-2")) and "10 мин" in err
+    assert "D-9" in refused(tmp_path, "reconcile", "1", "--decision", "D-9")
+    ok(tmp_path, "reconcile", "1", "--decision", "D-1")
+    assert "D-2" in refused(tmp_path, "reconcile", hm, "--decision", "D-2")          # nor when the mark is corrected
+    r = run(tmp_path, "decide", "--area", "host", "--what", "x", "--why", "b", "--undo", "no")
+    assert r.returncode != 0 and "D-3" not in r.stdout + r.stderr
