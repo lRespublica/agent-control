@@ -333,6 +333,25 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         item["can_stop_work"] = "no"
         if qs:
             item["answers"] = given
+    if a.area == "product":   # repeat of S-44: what a page means is answered by its owner under AC-9..12, never guessed
+        if a.page_meaning is None:
+            raise Refused("решение о продукте: --page-meaning yes|no — о том ли оно, что значит страница "
+                          "(чтение страницы, сопоставление полей)")
+        if a.page_meaning == "no":
+            item["page_meaning"] = "no"
+        else:
+            if a.owner_of_question is None or not a.owner_why:
+                raise Refused("о смысле страницы: --owner-of-question code|model|route и --owner-why «почему по правилам "
+                              "проекта (AC-9..12, без антенн) на это отвечает он»")
+            raw: Raw = {"owner": a.owner_of_question, "why": a.owner_why,
+                        **({"structural": a.structural_only} if a.structural_only else {})}
+            try:
+                state_model.page_meaning(raw, "решение")
+            except state_model.ParseError as e:
+                raise Refused(str(e)) from e
+            item["page_meaning"] = raw
+    elif a.page_meaning is not None:
+        raise Refused("--page-meaning — только у решений --area product")
     if a.area == "acceptance" and MERGE_WORD.search(a.what):
         if a.pr is None:
             raise Refused("решение о слиянии: --pr N — какая работа вливается")
@@ -3282,6 +3301,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--pr", type=int, help="решение о слиянии: номер работы")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ себе на вопрос из списка")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"))
+    s.add_argument("--page-meaning", choices=("yes", "no"), help="для --area product: решение о том, что значит страница")
+    s.add_argument("--owner-of-question", choices=state_model.PAGE_ANSWERERS, help="кто по правилам отвечает на вопрос о странице")
+    s.add_argument("--owner-why", help="почему по правилам проекта (AC-9..12, без антенн) отвечает он")
+    s.add_argument("--structural-only", help="для code: какие структурные факты, без положения, порядка и порогов")
     s = cmd("supersede", "решение отменено или заменено другим: помечается, не исчезает")
     s.add_argument("id")
     s.add_argument("--by", help="чем заменено: D-… на D-…, R-… на R-…; веху (M-…) — чем угодно из трёх")
@@ -3733,7 +3756,7 @@ def main(argv: list[str]) -> int:
                           + ("" if other or out_ or owner else " — ctl.py tick-accept"))
                     if (kb := parse_state(st).key_budget) is not None:
                         print(key_line(kb))
-                    for x in [*key_holes(st), *later_holes(st, frozenset({"key"}))]:
+                    for x in [*other, *out_, *owner]:   # every counted item is named
                         print(f"  — {x}")
                     return 0
                 if a.cmd == "incoming":

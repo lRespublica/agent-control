@@ -304,6 +304,19 @@ class Decision:
     withdrawn: str | None = None      # taken back with no replacement: why (never together with superseded_by)
     until: datetime | None = None     # a temporary one: holds until then, shown as expired after
     pr: int | None = None             # a merge decision: the work it lets in
+    page: Literal["no"] | PageOwner | None = None   # a product decision: is it about what a page means; None before the rule
+
+
+PageAnswerer = Literal["code", "model", "route"]
+PAGE_ANSWERERS: Sequence[PageAnswerer] = ("code", "model", "route")
+
+
+@dataclass(frozen=True)
+class PageOwner:
+    """Who answers a question about a page by the project's rules (AC-9..12, no antennas), and why."""
+    owner: PageAnswerer
+    why: str
+    structural: str | None   # for code only, and required there: the structural facts it reads
 
 
 @dataclass(frozen=True)
@@ -1295,7 +1308,7 @@ def _urgency(d: Mapping[str, object], w: str) -> Urgency:
 
 
 def _decision(v: object, w: str) -> Decision:
-    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr"})
+    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr", "page_meaning"})
     if "can_stop_work" in d and d["can_stop_work"] != "no":   # one that can is the owner's to take: recorded as a request
         raise ParseError(f"{w}: решение, которое может остановить работу, диспетчер сам не принимает")
     if _lit(d["undo"], f"{w}.undo", ("yes", "no")) == "yes":
@@ -1308,7 +1321,19 @@ def _decision(v: object, w: str) -> Decision:
                     _time(d["at"], f"{w}.at"), u, _opt_str(d, "session", w), _area(d, w),
                     _opt_str(d, "by", w), _opt_str(d, "superseded_by", w),
                     _answers(d["answers"], f"{w}.answers") if "answers" in d else None, None,
-                    *_ending(d, w), pr=_int(d["pr"], f"{w}.pr", 1) if "pr" in d else None)
+                    *_ending(d, w), pr=_int(d["pr"], f"{w}.pr", 1) if "pr" in d else None,
+                    page=page_meaning(d["page_meaning"], f"{w}.page_meaning") if "page_meaning" in d else None)
+
+
+def page_meaning(v: object, w: str) -> Literal["no"] | PageOwner:
+    if v == "no":
+        return "no"
+    d = _obj(v, w, {"owner", "why"}, {"structural"})
+    owner = _lit(d["owner"], f"{w}.owner", PAGE_ANSWERERS)
+    if (owner == "code") != ("structural" in d):
+        raise ParseError(f"{w}: при ответчике code нужны --structural-only «какие структурные факты, без положения, порядка "
+                         "и порогов»; у model и route их нет")
+    return PageOwner(owner, _str(d["why"], f"{w}.why"), _opt_str(d, "structural", w))
 
 
 def _ending(d: Mapping[str, object], w: str) -> tuple[str | None, datetime | None]:

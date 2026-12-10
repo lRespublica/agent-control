@@ -878,6 +878,7 @@ def test_a_gated_feature_cannot_be_marked_merged_without_approval(tmp_path: Path
     assert "без одобренного" in refused(tmp_path, "happened", "merged", "--text", "search")
     ok(tmp_path, "report-read", "P-1", "--returned", "ок")
     ok(tmp_path, "report-skip", "P-1", "--check", "advisor", "--why", "тест")
+    ok(tmp_path, "report-skip", "P-1", "--check", "hamster", "--why", "тест")
     ok(tmp_path, "report-shown", "P-1")
     ok(tmp_path, "report-answer", "P-1", "--answer", "Подумаю")                    # shown, not approved
     refused(tmp_path, "happened", "merged", "--text", "search")
@@ -2887,3 +2888,35 @@ def test_a_report_reaches_the_owner_only_after_the_plain_user_and_interface_chec
     ok(tmp_path, "report-advisor", "P-1", "--said", "читается, кнопка на месте", "--shot", str(tmp_path / "shot.png"))
     ok(tmp_path, *say)
     ok(tmp_path, "report-shown", "P-1")
+
+
+def test_a_product_decision_on_what_a_page_means_names_who_answers_it(tmp_path: Path) -> None:
+    """Repeat of S-44: a product decision says whether it is about what a page means; if so, who answers by the rules,
+    why, and for code only structural facts — no position, order or thresholds."""
+    owner_ready(tmp_path)
+    base = ("decide", "--can-stop-work", "no", "--area", "product", "--what", "правка чтения страницы", "--why", "b",
+            "--undo", "yes")
+    r = run(tmp_path, *base)
+    assert r.returncode != 0 and "--page-meaning" in r.stdout + r.stderr and "D-" not in r.stdout
+    assert "--owner-of-question" in refused(tmp_path, *base, "--page-meaning", "yes")
+    assert "--owner-why" in refused(tmp_path, *base, "--page-meaning", "yes", "--owner-of-question", "model")
+    code = (*base, "--page-meaning", "yes", "--owner-of-question", "code", "--owner-why", "строение страницы — у DOM (AC-9)")
+    assert "--structural-only" in refused(tmp_path, *code)
+    ok(tmp_path, *code, "--structural-only", "тег и тип поля")
+    ok(tmp_path, *base, "--page-meaning", "yes", "--owner-of-question", "model", "--owner-why", "назначение поля — у модели (AC-11)")
+    assert "--page-meaning" in refused(tmp_path, "decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "b",
+                                       "--undo", "no", "--page-meaning", "no")          # only product decisions carry it
+
+
+def test_every_counted_hole_is_printed(tmp_path: Path) -> None:
+    """«не внесено: 1» with nothing named: a stale card was counted by the tick but printed only by ctl.py checked."""
+    timing_ready(tmp_path)
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    told_log(tmp_path, ("heard", "alpha|ГОТОВО | x | всё", 30))
+    st = state(tmp_path)
+    for c in st["sessions"].values() if isinstance(st["sessions"], dict) else st["sessions"]:
+        c["updated"] = "2000-01-01T00:00:00+00:00"
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    ok(tmp_path, "tick-open")
+    out = run(tmp_path, "tick-status").stdout
+    assert "карточка alpha" in out, out
