@@ -254,6 +254,20 @@ class OwnerAsk:
     if_not: str | None = None          # what happens if it is never decided; required for «whenever»
     advice: str | None = None          # the dispatcher's recommendation, so the owner can answer «да» unopened
     detail: str | None = None         # the dispatcher's own history: never on the owner's page
+    observed: Literal["live", "none"] | Partial | None = None  # where the thing asked about was seen; None: asked before this was required
+
+
+Observed = Literal["live", "stand", "code", "none"]
+OBSERVED: Mapping[Observed, str] = {"live": "на живой программе", "stand": "только на стенде или повторе",
+                                    "code": "только в коде", "none": "не о поломке"}
+OBSERVED_KEYS: Sequence[Observed] = tuple(OBSERVED)
+
+
+@dataclass(frozen=True)
+class Partial:
+    """Seen only on the stand or in code: what there matches the real program, or what was not checked."""
+    where: Literal["stand", "code"]
+    caveat: str
 
 
 @dataclass(frozen=True)
@@ -1201,7 +1215,8 @@ def _session(name: str, v: object, w: str) -> Session:
 
 def _ask(v: object, w: str) -> OwnerAsk:
     d = _obj(v, w, {"id", "what", "from", "since", "action", "state"},
-             {"blocks", "closed", "reply", "paste_to", "minutes", "answer", "confirmed", "urgency", "if_not", "advice"})
+             {"blocks", "closed", "reply", "paste_to", "minutes", "answer", "confirmed", "urgency", "if_not", "advice",
+              "observed", "caveat"})
     state = _lit(d["state"], f"{w}.state", ("open", "done"))
     if state == "done":
         if "closed" not in d:
@@ -1216,7 +1231,22 @@ def _ask(v: object, w: str) -> OwnerAsk:
                     status, _opt_str(d, "reply", w), _opt_str(d, "paste_to", w),
                     _int(d["minutes"], f"{w}.minutes", 1) if "minutes" in d else None,
                     _time(d["confirmed"], f"{w}.confirmed") if "confirmed" in d else None,
-                    _urgency(d, w), _opt_str(d, "if_not", w), _opt_str(d, "advice", w))
+                    _urgency(d, w), _opt_str(d, "if_not", w), _opt_str(d, "advice", w), observed=observed(d, w))
+
+
+def observed(d: Mapping[str, object], w: str) -> Literal["live", "none"] | Partial | None:
+    if "observed" not in d:
+        if "caveat" in d:
+            raise ParseError(f"{w}: caveat бывает только с observed")
+        return None
+    o = _lit(d["observed"], f"{w}.observed", OBSERVED_KEYS)
+    if o in ("live", "none"):
+        if "caveat" in d:
+            raise ParseError(f"{w}: оговорка бывает только у «{OBSERVED['stand']}» и «{OBSERVED['code']}»")
+        return o
+    if "caveat" not in d:
+        raise ParseError(f"{w}: «{OBSERVED[o]}» — нужна оговорка: чем это место совпадает с настоящей программой или что не проверено")
+    return Partial(o, _str(d["caveat"], f"{w}.caveat"))
 
 
 def _urgency(d: Mapping[str, object], w: str) -> Urgency:

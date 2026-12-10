@@ -265,10 +265,14 @@ def whenever_complete(item: Raw) -> None:
 
 def c_ask(st: Raw, a: argparse.Namespace) -> None:
     item: Raw = {"id": a.id, "what": a.what, "from": a.source, "since": when(a.at), "action": a.action, "state": "open"}
-    for f in ("blocks", "reply", "paste_to", "minutes", "if_not", "advice"):
+    for f in ("blocks", "reply", "paste_to", "minutes", "if_not", "advice", "observed", "caveat"):
         if getattr(a, f):
             item[f] = getattr(a, f)
     item["urgency"] = a.urgency
+    try:
+        state_model.observed(item, a.id)
+    except state_model.ParseError as e:
+        raise Refused(str(e)) from e
     ask_reads_in_a_minute(item, what=True, blocks=True)
     whenever_complete(item)
     whole_on_page(item)
@@ -1296,6 +1300,13 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 raise Refused(f"о {a.ask} владельцу уже писали в {prev[0].at.astimezone():%H:%M}: повтор запроса в чате "
                               "не принимается — он открыт на странице; новое о нём — только ответ на его вопрос")
             fact["ask"] = a.ask
+            ob = next(x.observed for x in s.owner_asks if x.id == a.ask)
+            if isinstance(ob, state_model.Partial):
+                if text is None:
+                    raise Refused(f"у {a.ask} оговорка ({state_model.OBSERVED[ob.where]}): сообщение проверяется до отправки — "
+                                  "ctl.py owner-say --kind new-ask --ask … --file …")
+                if " ".join(ob.caveat.split()) not in " ".join(text.split()):
+                    raise Refused(f"{a.ask} наблюдалось {state_model.OBSERVED[ob.where]}: в тексте нет оговорки дословно — «{ob.caveat}»")
         case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
             since = max([t.since, *(x.at for x in dispatcher_found(st).spoke if x.at < at),
                          *(x.at for x in t.allowed if x.at < at)])
@@ -3114,6 +3125,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-not", help="что будет, если не решать (обязательно для whenever)")
     s.add_argument("--advice", help="рекомендация диспетчера одной фразой (обязательно для whenever)")
     s.add_argument("--seen", nargs="+", help="решения владельца R-N, похожие на запрос: прочитаны, и вопрос не тот же")
+    s.add_argument("--observed", required=True, choices=state_model.OBSERVED_KEYS,
+                   help="где наблюдалось то, о чём вопрос: " + "; ".join(f"{k} — {v}" for k, v in state_model.OBSERVED.items()))
+    s.add_argument("--caveat", help="для stand и code: чем там стенд совпадает с настоящей программой или что не проверено; "
+                   "войдёт в сообщение владельцу дословно")
     s = cmd("owner-told", "вид сообщения владельцу: влито, остановлено, новый запрос, ответ ему, молчание, итог задачи, лишнее (промах)")
     s.add_argument("ref", nargs="?", help="1 или ЧЧ:ММ первого из ctl.py owner-untold: отмечаются по порядку")
     s.add_argument("--start", help="ЧЧ:ММ или ISO: с какого сообщения отмечать (один раз)")

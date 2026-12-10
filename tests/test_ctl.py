@@ -61,7 +61,7 @@ def test_full_flow(tmp_path: Path) -> None:
     seed(tmp_path)
     ok(tmp_path, "session", "proj-96", "--spec", "Клиент и сервер говорят одним языком",
        "--todo", "Вторая часть в продукте", "--todo", "Третья часть")
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить",
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить",
        "--blocks", "Вторая часть", "--reply", "да", "--minutes", "1")
     ok(tmp_path, "wait", "proj-96", "--on", "owner:A-1", "ответ")
     ok(tmp_path, "decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "Перенос", "--why", "Стенд занят", "--undo", "yes", "--session", "proj-96")
@@ -89,7 +89,7 @@ def test_full_flow(tmp_path: Path) -> None:
     ("session-end", "nobody"),
     ("rename", "nobody", "x"),
     ("rename", "proj-96", "proj-96"),
-    ("ask", "A-1", "--urgency", "blocking", "--from", "x", "--what", "", "--action", "y"),
+    ("ask", "--observed", "none", "A-1", "--urgency", "blocking", "--from", "x", "--what", "", "--action", "y"),
     ("close", "A-9"),
     ("decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "a", "--why", "b", "--undo", "no", "--undo-how", "c"),
     ("decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "a", "--why", "b", "--undo", "yes", "--session", "nobody"),
@@ -130,7 +130,7 @@ def test_reword(tmp_path: Path) -> None:
     ok(tmp_path, "decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "старый", "--why", "b", "--undo", "yes", "--undo-how", "откат")
     ok(tmp_path, "reword", "decision", "D-1", "--what", "Первая часть в продукте", "--undo-how", "сказать диспетчеру")
     assert state(tmp_path)["decisions"][0]["what"] == "Первая часть в продукте"
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "w", "--action", "x")
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "w", "--action", "x")
     ok(tmp_path, "reword", "ask", "A-1", "--blocks", "Только три старые работы")
     ok(tmp_path, "milestone", "proj-96", "Старая веха")
     ok(tmp_path, "reword", "milestone", "Старая веха", "--text", "Новая веха")
@@ -183,12 +183,12 @@ def test_todo_reword(tmp_path: Path) -> None:
 
 def test_close_with_answer(tmp_path: Path) -> None:
     seed(tmp_path)
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить")
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить")
     ok(tmp_path, "close", "A-1", "--answer", "Да, можно")
     assert state(tmp_path)["owner_asks"][0]["answer"] == "Да, можно"
     ok(tmp_path, "reword", "ask", "A-1", "--answer", "Да, с условием")
     assert state(tmp_path)["owner_asks"][0]["answer"] == "Да, с условием"
-    ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Ещё?", "--action", "Ответить")
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Ещё?", "--action", "Ответить")
     refused(tmp_path, "close", "A-2", "--answer", "сливай в main")
 
 
@@ -196,28 +196,28 @@ def test_close_with_answer(tmp_path: Path) -> None:
                                     "См. выше и ответить", "Сделать, как я писал", "Открыть по ссылке"])
 def test_ask_must_read_whole_from_the_page(tmp_path: Path, action: str) -> None:
     seed(tmp_path)
-    assert "целиком со страницы" in refused(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?",
+    assert "целиком со страницы" in refused(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?",
                                              "--action", action, "--reply", "x")
 
 
 def test_commands_need_the_ready_text(tmp_path: Path) -> None:
     seed(tmp_path)
-    assert "--reply" in refused(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Защита памяти?",
+    assert "--reply" in refused(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Защита памяти?",
                                 "--action", "Выполнить четыре команды в терминале")
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Защита памяти?",
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Защита памяти?",
        "--action", "Выполнить четыре команды в терминале", "--reply", "sudo a\nsudo b")
-    ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Открыть по ссылке http://x/y",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Открыть по ссылке http://x/y",
        "--reply", "да")                                                  # a link given on the page is fine
-    ok(tmp_path, "ask", "A-3", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить",
+    ok(tmp_path, "ask", "--observed", "none", "A-3", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить",
        "--reply", "команда")
-    refused(tmp_path, "reword", "ask", "A-3", "--action", "Вставить команды из сообщения")   # reword checks too
+    refused(tmp_path, "reword", "ask", "--observed", "none", "A-3", "--action", "Вставить команды из сообщения")   # reword checks too
 
 
 def test_check_records_the_look_and_the_promise(tmp_path: Path) -> None:
     import owner_data
     from datetime import datetime
     seed(tmp_path)
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить да или нет")
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить да или нет")
     (tmp_path / "log.jsonl").write_text("")
     ok(tmp_path, "reconcile", "--start", "2026-11-26T14:00+00:00")
     ok(tmp_path, "timing", "--start", "2026-11-26T14:00+00:00")
@@ -445,7 +445,7 @@ HUMAN = {"kind": "human"}
 def owner_ready(tmp: Path) -> None:
     seed(tmp)
     ok(tmp, "decide", "--can-stop-work", "no", "D-1", "--area", "host", "--what", "a", "--why", "b", "--undo", "no")
-    ok(tmp, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить да или нет")
+    ok(tmp, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить да или нет")
     ok(tmp, "reconcile", "--start", "2000-01-01T00:00+00:00")
     ok(tmp, "timing", "--start", "2000-01-01T00:00+00:00")
 
@@ -500,9 +500,9 @@ def test_an_open_ask_not_confirmed_since_the_last_check_blocks_checked(tmp_path:
     owner_ready(tmp_path)
     (tmp_path / "log.jsonl").write_text("")
     ok(tmp_path, "checked", "--at", "2026-11-26T14:20+00:00")                 # first look: new asks count as confirmed
-    ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Ещё?", "--action", "Ответить", "--at",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Ещё?", "--action", "Ответить", "--at",
        "2026-11-26T14:10+00:00")
-    ok(tmp_path, "ask", "A-3", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Новое?", "--action", "Ответить", "--at",
+    ok(tmp_path, "ask", "--observed", "none", "A-3", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Новое?", "--action", "Ответить", "--at",
        "2026-11-26T14:30+00:00")                                              # made after the look: confirmed
     ok(tmp_path, "close", "A-1")
     err = refused(tmp_path, "checked", "--at", "2026-11-26T14:50+00:00")
@@ -734,7 +734,7 @@ def test_detail_is_kept_shown_in_the_full_timeline_and_never_on_the_page(tmp_pat
     ok(tmp_path, "ruling", "Сначала оформление заказа", "--area", "product", "--about", ABOUT, "--detail", marker + "1", "--at", ago(10))
     ok(tmp_path, "decide", "--can-stop-work", "no", "--area", "host", "--what", "Стенд по одному", "--why", "Память", "--undo", "no",
        "--detail", marker + "2", "--at", ago(9))
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить", "--detail", marker + "3", "--at", ago(8))
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно?", "--action", "Ответить", "--detail", marker + "3", "--at", ago(8))
     ok(tmp_path, "milestone", "proj-96", "Сделан первый шаг", "--detail", marker + "4", "--at", ago(7))
     ok(tmp_path, "task", "proj-96", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x", "--detail", marker + "5", "--at", ago(6))
     ok(tmp_path, "detail", "decision", "D-1", "--text", "дописано позже")
@@ -1192,7 +1192,7 @@ def test_rounds_count_sessions_and_want_a_result_at_the_goal(tmp_path: Path) -> 
 
 def test_a_request_states_its_urgency_and_whenever_needs_advice(tmp_path: Path) -> None:
     owner_ready(tmp_path)                                                         # A-1, blocking
-    base = ("ask", "A-2", "--from", "proj-96", "--what", "Сократить общий файл правил?", "--action", "Ответить да или нет")
+    base = ("ask", "--observed", "none", "A-2", "--from", "proj-96", "--what", "Сократить общий файл правил?", "--action", "Ответить да или нет")
     r = run(tmp_path, *base)
     assert r.returncode != 0 and "--urgency" in r.stderr                          # required for new requests
     assert "--if-not" in refused(tmp_path, *base, "--urgency", "whenever")
@@ -1215,7 +1215,7 @@ def test_a_request_states_its_urgency_and_whenever_needs_advice(tmp_path: Path) 
 def test_whenever_is_confirmed_at_every_look_too(tmp_path: Path) -> None:
     owner_ready(tmp_path)
     ok(tmp_path, "close", "A-1")
-    ok(tmp_path, "ask", "A-2", "--urgency", "whenever", "--from", "proj-96", "--what", "Позже?", "--action", "Да или нет",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "whenever", "--from", "proj-96", "--what", "Позже?", "--action", "Да или нет",
        "--if-not", "ничего страшного", "--advice", "да", "--at", ago(120))
     (tmp_path / "log.jsonl").write_text("")
     ok(tmp_path, "checked", "--at", ago(60))
@@ -1431,7 +1431,7 @@ def test_a_session_behind_main_cannot_check_in(tmp_path: Path) -> None:
 
 def test_an_urgent_request_says_what_stands_and_a_question_is_short(tmp_path: Path) -> None:
     seed(tmp_path)
-    base = ("ask", "A-1", "--from", "proj-96", "--action", "Ответить да или нет")
+    base = ("ask", "--observed", "none", "A-1", "--from", "proj-96", "--action", "Ответить да или нет")
     assert "--blocks" in refused(tmp_path, *base, "--what", "Можно?", "--urgency", "soon")
     assert "whenever" in refused(tmp_path, *base, "--what", "Можно?", "--urgency", "blocking")
     assert "не длиннее 160" in refused(tmp_path, *base, "--what", "д" * 161, "--urgency", "blocking", "--blocks", "выпуск")
@@ -1549,7 +1549,7 @@ def test_a_slip_is_open_until_something_really_holds_it_and_a_repeat_of_a_held_o
 
 
 def test_an_ask_names_its_options_in_words(tmp_path: Path) -> None:
-    ask = ("ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--action", "Ответить")
+    ask = ("ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--action", "Ответить")
     for bad in ("Что выбрать: вариант 1 или второй?", "Берём А или Б?", "А) оставить Б) убрать — что?", "Выбрать A/B"):
         assert "словами" in refused(tmp_path, *ask, "--what", bad), bad
     ok(tmp_path, *ask, "--what", "А если оставить остановку? В работе это проще, чем вводить почту")
@@ -1616,7 +1616,7 @@ def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> Non
     assert "сначала ctl.py checked" in export().stderr                                   # never checked: nothing to publish
     ok(tmp_path, "checked", "--at", ago(15))
     assert "сначала ctl.py checked" in export().stderr                                   # checked long ago
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "alpha", "--what", "Можно ли?",
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "alpha", "--what", "Можно ли?",
        "--action", "Ответить", "--at", ago(20))
     assert "не подтверждены" in refused(tmp_path, "checked")                             # the refused look leaves the old time
     assert "сначала ctl.py checked" in export().stderr
@@ -2137,11 +2137,11 @@ def test_every_record_published_is_in_the_summary_the_dispatcher_reads(tmp_path:
 
 def test_closing_an_ask_with_details_shows_them_and_wants_read(tmp_path: Path) -> None:
     seed(tmp_path)
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить",
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Можно ли?", "--action", "Ответить",
        "--blocks", "работа", "--detail", "без него стенд встанет до утра")
     assert "без него стенд встанет до утра" in refused(tmp_path, "close", "A-1")
     ok(tmp_path, "close", "A-1", "--read")
-    ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--from", "proj-96", "--what", "А это?", "--action", "Ответить",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "blocking", "--from", "proj-96", "--what", "А это?", "--action", "Ответить",
        "--blocks", "работа")
     ok(tmp_path, "close", "A-2")                                                          # no details: nothing to read
 
@@ -2265,7 +2265,7 @@ def test_owner_ruling_needs_what_it_is_about(tmp_path: Path) -> None:
     ok(tmp_path, "ruling", "Мёржи в main, PR не жди", "--area", "product", "--about", ABOUT)   # his words kept verbatim
     r = load(tmp_path).rulings[0]
     assert (r.text, r.about) == ("Мёржи в main, PR не жди", ABOUT)
-    ok(tmp_path, "ask", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Отменять ли две устаревшие задачи плана?",
+    ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--from", "proj-96", "--what", "Отменять ли две устаревшие задачи плана?",
        "--action", "Ответить", "--blocks", "План", "--reply", "да", "--minutes", "1")
     ok(tmp_path, "ruling", "2. Да, так", "--area", "product", "--ask", "A-1")
     assert load(tmp_path).rulings[1].about == "Отменять ли две устаревшие задачи плана?"
@@ -2286,13 +2286,13 @@ def test_a_request_like_an_answered_one_is_written_only_after_his_rulings_on_it_
     seed(tmp_path)
     ok(tmp_path, "ruling", "Ставим 93", "--area", "host", "--about", "предел недельного лимита на сегодня")
     ok(tmp_path, "ruling", "Синюю", "--area", "product", "--about", "цвет кнопки на странице обзора владельца")
-    ask = ("ask", "A-1", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "ответить числом",
+    ask = ("ask", "--observed", "none", "A-1", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "ответить числом",
            "--what", "Какой предел недельного лимита на сегодня?")
     err = refused(tmp_path, *ask)
     assert "R-1" in err and "Ставим 93" in err and "R-2" not in err               # his answer is printed, the other is not
     refused(tmp_path, *ask, "--seen", "R-9")                                      # no such ruling
     ok(tmp_path, *ask, "--seen", "R-1")                                           # read, and the question is not the same
-    ok(tmp_path, "ask", "A-2", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "да или нет",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--from", "dispatcher", "--urgency", "blocking", "--blocks", "работа", "--action", "да или нет",
        "--what", "Перезапустить ли сервер сейчас?")                               # nothing like it: no --seen needed
 
 
@@ -2456,7 +2456,7 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
     """R-407: every message to the owner has one of five kinds; a second message about an open request is refused."""
     owner_ready(tmp_path)
     ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
-    ok(tmp_path, "ask", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?",
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96", "--what", "Можно ли?",
        "--action", "Ответить да или нет", "--at", ago(60))
     told_log(tmp_path, ("spoke", "Можно? Ответь да или нет", 50), ("spoke", "Напоминаю: можно?", 45),
              ("spoke", "x" * 201, 40), ("spoke", "Тихо уже час", 39), ("spoke", "Всё ещё тихо", 38))
@@ -2788,3 +2788,25 @@ def test_a_message_is_reconciled_only_with_a_decision_recorded_just_before_it(tm
     assert "D-2" in refused(tmp_path, "reconcile", hm, "--decision", "D-2")          # nor when the mark is corrected
     r = run(tmp_path, "decide", "--area", "host", "--what", "x", "--why", "b", "--undo", "no")
     assert r.returncode != 0 and "D-3" not in r.stdout + r.stderr
+
+
+def test_a_request_about_a_breakage_says_where_it_was_seen(tmp_path: Path) -> None:
+    """S-61: a request names where it was seen; seen only on the stand or in code, its caveat goes to the owner word for word."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "кто чинит?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    ask = ("ask", "--urgency", "blocking", "--blocks", "починка", "--from", "proj-96", "--what", "Кто чинит поломку формы?",
+           "--action", "Ответить кто")
+    r = run(tmp_path, *ask, "A-2")
+    assert r.returncode != 0 and "--observed" in r.stderr
+    assert "оговорка" in refused(tmp_path, *ask, "A-2", "--observed", "stand")
+    caveat = "стенд эталона читает страницу без браузера; на живой программе не проверено"
+    ok(tmp_path, *ask, "A-2", "--observed", "stand", "--caveat", caveat, "--at", ago(120))
+    (tmp_path / "bare.txt").write_text("Новый запрос: кто чинит поломку формы?")
+    (tmp_path / "full.txt").write_text(f"Новый запрос: кто чинит поломку формы? Видно {caveat}.")
+    say = ("owner-say", "--kind", "new-ask", "--ask", "A-2", "--file")
+    assert "дословно" in refused(tmp_path, *say, str(tmp_path / "bare.txt"))
+    told_log(tmp_path, ("said", "кто чинит?", 100), ("spoke", "Новый запрос задним числом", 90))
+    assert "до отправки" in refused(tmp_path, "owner-told", "1", "--kind", "new-ask", "--ask", "A-2")
+    ok(tmp_path, *say, str(tmp_path / "full.txt"))
