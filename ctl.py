@@ -1195,7 +1195,7 @@ def other_holes(st: Raw) -> list[str]:
     holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
     s = parse_state(st)   # parsed once: each parse of the whole state costs a few hundredths of a second
     holes += stale_cards(st) + behind.holes(s, now) + redchecks.holes(s, now)
-    holes += told_holes(st, s) + stand_holes(s) + run_holes(st, s)
+    holes += told_holes(st, s) + stand_holes(s) + run_holes(st, s) + round_holes(s)
     rs = s.rounds
     if rs is not None and rounds.due(rs):
         holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
@@ -1804,8 +1804,14 @@ def no_na(st: Raw, given: list[Raw]) -> None:
 
 def c_question_set(st: Raw, a: argparse.Namespace) -> None:
     x = find(questions_raw(st), "id", a.id, "вопрос")
-    if not (a.no_na or a.during or a.decide or a.decide_no_na or a.rounds_only or a.at_task):
-        raise Refused("нужно --no-na, --during, --decide, --decide-no-na, --rounds-only или --at-task")
+    if not (a.no_na or a.during or a.decide or a.decide_no_na or a.rounds_only or a.at_task or a.not_in_rounds
+            or a.needs_action):
+        raise Refused("нужно --no-na, --during, --decide, --decide-no-na, --rounds-only, --at-task, --not-in-rounds "
+                      "или --needs-action")
+    if a.not_in_rounds:
+        x["not_in_rounds"] = True
+    if a.needs_action:
+        x["needs_action"] = True
     if a.rounds_only and a.at_task:
         raise Refused("--rounds-only и --at-task вместе не бывают")
     if (a.rounds_only or a.at_task) and x["stage"] != "set":
@@ -1983,7 +1989,7 @@ def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
     parsed = parse_state(st)
     if parsed.rounds and (d := rounds.open_draw(parsed.rounds)):
         raise Refused(f"прошлый жребий ({', '.join(d.questions)}) не закрыт; не спрошены: {', '.join(rounds.not_asked(parsed.rounds, d))}")
-    live = [q for q in parsed.questions if q.retired is None]
+    live = [q for q in parsed.questions if q.retired is None and not q.not_in_rounds]
     at = when(a.at)
     who = rounds.to_ask(parsed, datetime.fromisoformat(at))
     if not live or not who:
@@ -2051,8 +2057,41 @@ def c_round(st: Raw, a: argparse.Namespace) -> None:
         asked_verbatim(st, d, a.sessions)
     lst(rounds_raw(st), "items").append(with_detail(
         {"at": when(a.at), "sessions": a.sessions, "questions": a.questions, "found_on": a.found_on or [],
-         "findings": a.findings, "actions": a.actions, "empty": a.empty, "cost": a.cost,
+         "findings": a.findings, "actions": a.actions, "empty": a.empty, "cost": a.cost, "acts": [],
          **({} if a.before_draw else {"draw": len(draws) - 1})}, a))
+
+
+def unacted(s: State) -> list[tuple[int, state_model.Round_, str]]:
+    """Findings in rounds on a question that needs an action, with neither the action nor why there is none."""
+    need = {q.id for q in s.questions if q.needs_action}
+    return [(n, r, q) for n, r in enumerate(s.rounds.items if s.rounds else ()) if r.acts is not None
+            for q in r.found_on if q in need and q not in {x.q for x in r.acts}]
+
+
+def round_holes(s: State) -> list[str]:
+    return [f"круг {r.at.astimezone():%d.%m %H:%M} ({', '.join(r.sessions)}): находка на {q} без действия — "
+            f"ctl.py round-act {q} --ref D-N|T-N|W-N | --why «почему действия нет»" for _, r, q in unacted(s)]
+
+
+def c_round_act(st: Raw, a: argparse.Namespace) -> None:
+    """The action on a round's finding: a decision, task or deferral that exists, or why there is none."""
+    if (a.ref is None) == (a.why is None):
+        raise Refused("нужно --ref D-N|T-N|W-N или --why «почему действия нет»")
+    hit = [(n, r) for n, r, q in unacted(parse_state(st)) if q == a.q]
+    if not hit:
+        raise Refused(f"на {a.q} нет находки круга, ждущей действия")
+    if a.ref is not None:
+        if not state_model.ACT_REF.fullmatch(a.ref):
+            raise Refused(f"--ref вида D-N, T-N или W-N, получено {a.ref!r}")
+        match a.ref[0]:
+            case "D":
+                find(lst(st, "decisions"), "id", a.ref, "решение")
+            case "T":
+                task_raw(st, a.ref)
+            case _:
+                find(lst(later_raw(st), "items"), "id", a.ref, "отложенное")
+    item = lst(rounds_raw(st), "items")[hit[0][0]]
+    lst(item, "acts").append({"q": a.q, **({"ref": a.ref} if a.ref else {"why": a.why})})
 
 
 def c_round_result(st: Raw, a: argparse.Namespace) -> None:
@@ -3035,7 +3074,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
-    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
 }
 
 
@@ -3370,6 +3409,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--decide-no-na", action="store_true", help="то же, и «не применимо» не принимается")
     s.add_argument("--rounds-only", action="store_true", help="вопрос постановки задаётся только в кругах: ctl.py task его не требует")
     s.add_argument("--at-task", action="store_true", help="вернуть вопрос постановки в обязательные при ctl.py task")
+    s.add_argument("--not-in-rounds", action="store_true", help="не выпадает в жребии кругов; там, где обязателен, остаётся")
+    s.add_argument("--needs-action", action="store_true",
+                   help="находка на нём в круге называет действие (D-N, T-N, W-N) или почему его нет: ctl.py round-act")
     cmd("questions", "список простых вопросов")
     s = cmd("checkin", "сверка по ходу задачи: ответы сессии на вопросы «по ходу», с её сообщением")
     s.add_argument("id")
@@ -3470,6 +3512,10 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--late", action="store_true", help="ответ сессии, пропущенной в последнем жребии (round-skip), пришёл позже")
     g.add_argument("--before-draw", action="store_true", help="круг, заданный вручную до первого жребия: только с --at раньше него")
     s.add_argument("--detail")
+    s = cmd("round-act", "действие по находке круга: решение, задача или отложенное, или почему его нет")
+    s.add_argument("q", metavar="Q-N")
+    s.add_argument("--ref", help="D-N, T-N или W-N")
+    s.add_argument("--why", help="почему действия нет")
     cmd("round-draw", "вытянуть три вопроса для круга: печатает их и кого спросить", at=True)
     s = cmd("round-skip", "сессию из жребия в этом круге не спрашивали: почему")
     s.add_argument("session")

@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import Literal, cast
 
 QUESTION_ID = re.compile(r"Q-[1-9][0-9]*")
+ACT_REF = re.compile(r"[DTW]-[1-9][0-9]*")
 SLIP_ID = re.compile(r"S-[1-9][0-9]*")
 REPORT_ID = re.compile(r"P-[1-9][0-9]*")
 WAIT_ID = re.compile(r"W-[1-9][0-9]*")
@@ -474,6 +475,8 @@ class Question:
     decide: bool = False      # the dispatcher answers it at each decision of its own
     decide_no_na: bool = False
     rounds_only: bool = False  # a setting question asked in rounds only, not required when a task is set
+    not_in_rounds: bool = False  # never drawn for rounds; still asked where it is required
+    needs_action: bool = False   # a finding on it in a round names an action, or why there is none
 
 
 @dataclass(frozen=True)
@@ -749,6 +752,14 @@ class Correction:
     detail: str | None = None
 
 
+def _round_act(x: object, w: str) -> RoundAct:
+    a = _obj(x, w, {"q"}, {"ref", "why"})
+    if ("ref" in a) == ("why" in a):
+        raise ParseError(f"{w}: у действия по находке либо ref, либо why")
+    q = _str(a["q"], f"{w}.q")
+    return RoundAct(q, ActRef(_id(a["ref"], f"{w}.ref", ACT_REF)) if "ref" in a else NoAction(_str(a["why"], f"{w}.why")))
+
+
 # ---------- rounds of random questions: does asking three of them every half hour give anything ----------
 
 @dataclass(frozen=True)
@@ -763,6 +774,24 @@ class Round_:
     cost: str
     detail: str | None = None
     draw: int | None = None       # the lot it answered, by number; None on rounds before the binding
+    acts: tuple[RoundAct, ...] | None = None   # actions on findings; None on rounds before they were required
+
+
+@dataclass(frozen=True)
+class ActRef:
+    """The decision, task or deferral that acts on a finding."""
+    ref: str   # D-N, T-N or W-N
+
+
+@dataclass(frozen=True)
+class NoAction:
+    why: str
+
+
+@dataclass(frozen=True)
+class RoundAct:
+    q: str
+    by: ActRef | NoAction
 
 
 @dataclass(frozen=True)
@@ -1740,7 +1769,7 @@ def _correction(v: object, w: str) -> Correction:
 
 
 def _question(v: object, w: str) -> Question:
-    d = _obj(v, w, {"id", "text", "stage", "added", "history"}, {"retired", "retired_why", "covered_by", "report", "detail", "no_na", "by_hamster", "during", "decide", "decide_no_na", "rounds_only"})
+    d = _obj(v, w, {"id", "text", "stage", "added", "history"}, {"retired", "retired_why", "covered_by", "report", "detail", "no_na", "by_hamster", "during", "decide", "decide_no_na", "rounds_only", "not_in_rounds", "needs_action"})
     hist = tuple(Reworded(_time(_obj(h, f"{w}.history[{k}]", {"at", "was", "why"})["at"], f"{w}.history[{k}].at"),
                           _str(cast(dict[str, object], h)["was"], f"{w}.history[{k}].was"),
                           _str(cast(dict[str, object], h)["why"], f"{w}.history[{k}].why"))
@@ -1755,13 +1784,16 @@ def _question(v: object, w: str) -> Question:
         raise ParseError(f"{w}: условие приёмки отчёта бывает только у вопроса приёмки")
     if _flag(d, "rounds_only", w) and stage != "set":
         raise ParseError(f"{w}: «только в кругах» бывает только у вопроса постановки")
+    if _flag(d, "rounds_only", w) and _flag(d, "not_in_rounds", w):
+        raise ParseError(f"{w}: «только в кругах» и «не в кругах» вместе не бывают")
     return Question(_id(d["id"], f"{w}.id", QUESTION_ID), _str(d["text"], f"{w}.text"), stage,
                     _time(d["added"], f"{w}.added"), hist,
                     (_time(d["retired"], f"{w}.retired"), _str(d["retired_why"], f"{w}.retired_why"))
                     if "retired" in d else None,
                     _lit(d["covered_by"], f"{w}.covered_by", COVERED) if "covered_by" in d else None,
                     rep_, _opt_str(d, "detail", w), _flag(d, "no_na", w), _flag(d, "by_hamster", w),
-                    _flag(d, "during", w), _flag(d, "decide", w), _flag(d, "decide_no_na", w), _flag(d, "rounds_only", w))
+                    _flag(d, "during", w), _flag(d, "decide", w), _flag(d, "decide_no_na", w), _flag(d, "rounds_only", w),
+                    _flag(d, "not_in_rounds", w), _flag(d, "needs_action", w))
 
 
 def _flag(d: Mapping[str, object], key: str, w: str) -> bool:
@@ -1778,7 +1810,8 @@ def _rounds(v: object) -> Rounds:
         return tuple(_str(y, w) for y in _list(x, w))
 
     def item(x: object, w: str) -> Round_:
-        r = _obj(x, w, {"at", "sessions", "questions", "found_on", "findings", "actions", "empty", "cost"}, {"detail", "draw"})
+        r = _obj(x, w, {"at", "sessions", "questions", "found_on", "findings", "actions", "empty", "cost"},
+                 {"detail", "draw", "acts"})
         sessions, qs, found = strs(r["sessions"], f"{w}.sessions"), strs(r["questions"], f"{w}.questions"), \
             strs(r["found_on"], f"{w}.found_on")
         if not sessions or not qs or len(set(sessions)) != len(sessions):
@@ -1787,7 +1820,8 @@ def _rounds(v: object) -> Rounds:
             raise ParseError(f"{w}: находка на вопросе, который не задавали")
         return Round_(_time(r["at"], f"{w}.at"), sessions, qs, found, _int(r["findings"], f"{w}.findings"),
                       _int(r["actions"], f"{w}.actions"), _int(r["empty"], f"{w}.empty"), _str(r["cost"], f"{w}.cost"),
-                      _opt_str(r, "detail", w), _int(r["draw"], f"{w}.draw") if "draw" in r else None)
+                      _opt_str(r, "detail", w), _int(r["draw"], f"{w}.draw") if "draw" in r else None,
+                      tuple(_round_act(y, f"{w}.acts") for y in _list(r["acts"], f"{w}.acts")) if "acts" in r else None)
     if ("result" in d) != ("result_at" in d):
         raise ParseError("rounds: итогу нужны и текст, и время")
     return Rounds(tuple(item(x, f"rounds.items[{n}]") for n, x in enumerate(_list(d["items"], "rounds.items"))),

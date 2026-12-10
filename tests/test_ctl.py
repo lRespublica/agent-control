@@ -2810,3 +2810,30 @@ def test_a_request_about_a_breakage_says_where_it_was_seen(tmp_path: Path) -> No
     told_log(tmp_path, ("said", "кто чинит?", 100), ("spoke", "Новый запрос задним числом", 90))
     assert "до отправки" in refused(tmp_path, "owner-told", "1", "--kind", "new-ask", "--ask", "A-2")
     ok(tmp_path, *say, str(tmp_path / "full.txt"))
+
+
+def test_rounds_skip_empty_questions_and_findings_on_unchecked_work_lead_to_an_action(tmp_path: Path) -> None:
+    """«Да, сделай так»: questions marked out of rounds are never drawn; a finding on a question that needs an action holds
+    the tick until it names a decision, task or deferral, or why there is none."""
+    questions_ready(tmp_path)
+    ok(tmp_path, "question-add", "--stage", "set", "--text", "Что худшее случится?")
+    ok(tmp_path, "question-add", "--stage", "accept", "--text", "Какие ограничения поставил?")
+    for q in ("Q-2", "Q-3", "Q-4"):
+        ok(tmp_path, "question-set", q, "--not-in-rounds")
+    ok(tmp_path, "question-set", "Q-1", "--needs-action")
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест",
+       "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--answer", "Q-2", "x", "--answer", "Q-5", "y")
+    ok(tmp_path, "task-start", "T-1")
+    qs = run(tmp_path, "round-draw").stdout.splitlines()[0].split()
+    assert sorted(qs) == ["Q-1", "Q-5", "Q-6"]                                    # out of rounds, still asked at the task
+    tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
+    ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, "--found-on", "Q-1", "--findings", "1", "--actions", "0",
+       "--empty", "2", "--cost", "одно сообщение")
+    ok(tmp_path, "tick-open")
+    assert "round-act" in refused(tmp_path, "tick-accept")
+    assert "D-9" in refused(tmp_path, "round-act", "Q-1", "--ref", "D-9")
+    assert "--ref" in refused(tmp_path, "round-act", "Q-1")
+    assert "Q-5" in refused(tmp_path, "round-act", "Q-5", "--why", "x")             # no open finding on it
+    ok(tmp_path, "round-act", "Q-1", "--ref", "T-1")
+    assert "round-act" not in run(tmp_path, "tick-accept").stderr
