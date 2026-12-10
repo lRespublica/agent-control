@@ -2715,7 +2715,14 @@ def test_round_results_go_to_the_owner_once_per_recorded_round(tmp_path: Path) -
        "--cost", "одно сообщение")
     assert "дословно" in refused(tmp_path, *say, str(short))
     ok(tmp_path, *say, str(full))
-    assert "уже" in refused(tmp_path, *say, str(full))
+    fixed = tmp_path / "f.txt"
+    fixed.write_text(full.read_text() + "\nИсправлено после проверки.")
+    ok(tmp_path, *say, str(fixed))                                             # not sent yet: a corrected text is checked again
+    assert "дословно" in refused(tmp_path, *say, str(short))
+    told_log(tmp_path, ("spoke", fixed.read_text(), 0))
+    assert "уже" in refused(tmp_path, *say, str(full))                        # sent: the round is told
+    (tmp_path / "risk.txt").write_text("Риск: недельный лимит у предела.")
+    ok(tmp_path, "owner-say", "--kind", "risk", "--file", str(tmp_path / "risk.txt"))
     ok(tmp_path, "round-draw")
     assert "не записан" in refused(tmp_path, *say, str(full))                    # a new lot: its round first
 

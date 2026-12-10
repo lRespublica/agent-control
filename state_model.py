@@ -1066,8 +1066,8 @@ class FullRun:
 
 
 # What a message to the owner may be; anything else in his chat is refused (R-407).
-ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence", "slip", "done", "round"]
-TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence", "slip", "done", "round")
+ToldKind = Literal["merged", "stopped", "new_ask", "answer", "silence", "slip", "done", "round", "risk"]
+TOLD_KINDS: tuple[ToldKind, ...] = ("merged", "stopped", "new_ask", "answer", "silence", "slip", "done", "round", "risk")
 # The fact each kind rests on, by field; a field appears only with its kind (None on marks made before S-56).
 TOLD_FACT: Mapping[str, ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "stop": "stopped", "task": "done",
                                      "round": "round"}

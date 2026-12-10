@@ -1206,7 +1206,7 @@ def other_holes(st: Raw) -> list[str]:
 
 TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
                                                   "answer": "answer", "silence": "silence", "slip": "slip", "done": "done",
-                                                  "round": "round"}
+                                                  "round": "round", "risk": "risk"}
 TOLD_ARGS: Mapping[str, state_model.ToldKind] = {"ask": "new_ask", "slip": "slip", "pr": "merged", "msg": "stopped",
                                                  "limit": "stopped", "task": "done"}   # each flag belongs to one kind
 SILENCE_MAX = 200   # the owner allowed one short line on a silence reminder
@@ -1344,7 +1344,7 @@ def told_round(s: State, items: Sequence[state_model.Told], text: str | None) ->
     if r is None or not r.draws or not any(x.draw == len(r.draws) - 1 for x in r.items):
         raise Refused("круг последнего жребия не записан: сначала ctl.py round …")
     n = len(r.draws) - 1
-    if any(x.round == n for x in [*items, *(s.owner_told.allowed if s.owner_told else ())]):
+    if any(x.round == n for x in items):   # a cleared text not yet sent may be corrected and checked again
         raise Refused("итоги этого круга владельцу уже писали: следующие — после нового жребия и круга")
     if bad := rounds.reworded(r.draws[n].texts, text):
         raise Refused(f"в тексте нет вопросов круга дословно ({len(bad)} из {len(r.draws[n].texts)}): «{bad[0][0]}»")
