@@ -1806,7 +1806,13 @@ def test_a_stand_window_needs_a_replay_of_the_stop_without_the_stand(tmp_path: P
     timing_ready(tmp_path)
     fake_vm_tool(tmp_path, {"vm-a": True, "vm-b": False})
     assert "стенд поднят: vm-a" in run(tmp_path, "untracked").stdout
-    base = ("stand-window", "alpha", "--work", "формы", "--until", ago(-60))
+    bare = ("stand-window", "alpha", "--work", "формы", "--until", ago(-60), "--no-replay", "страница живая")
+    err = refused(tmp_path, *bare)
+    assert all(f in err for f in ("--queue-empty-seen", "--replies-kept-seen", "--job-filled-seen"))
+    assert "--job-filled-seen" in refused(tmp_path, *bare, "--queue-empty-seen", "список заявок пуст", "--replies-kept-seen", "флаг включён")
+    facts = ("--queue-empty-seen", "список заявок пуст, клиент выключен", "--replies-kept-seen", "флаг сохранения включён",
+             "--job-filled-seen", "запись вакансии из набора, описание есть")
+    base = ("stand-window", "alpha", "--work", "формы", "--until", ago(-60), *facts)
     assert "повтор" in refused(tmp_path, *base)
     assert "нет папки" in refused(tmp_path, *base, "--replay-dir", str(tmp_path / "nope"), "--stop-line", "x")
     assert "строк" in refused(tmp_path, *base, "--replay-dir", str(tmp_path), "--stop-line", " ")
@@ -1826,7 +1832,7 @@ def test_a_stand_window_needs_a_replay_of_the_stop_without_the_stand(tmp_path: P
     out = run(tmp_path, *base, *short, "--stand-only", "кнопку отправки сохранённая страница не нажимает").stdout
     assert "‼ ДАЛЬШЕ ТОЛЬКО НА СТЕНДЕ: кнопку отправки сохранённая страница не нажимает" in out.splitlines()[0]
     assert state(tmp_path)["stand_windows"][-1]["replay"]["stand_only"] == "кнопку отправки сохранённая страница не нажимает"
-    ok(tmp_path, "stand-window", "beta", "--work", "капча", "--until", ago(-30), "--no-replay", "страница живая, снимка нет")
+    ok(tmp_path, "stand-window", "beta", "--work", "капча", "--until", ago(-30), "--no-replay", "страница живая, снимка нет", *facts)
     assert state(tmp_path)["stand_windows"][-1]["no_replay"] == "повтором нельзя: страница живая, снимка нет"
     s = state(tmp_path)
     for x in s["stand_windows"]:

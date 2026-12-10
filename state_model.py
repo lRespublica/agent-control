@@ -1139,6 +1139,20 @@ class StandWindow:
     work: str
     until: datetime
     proof: Replay | NoReplay
+    seen: StandFacts | None = None   # None on windows before the rule
+
+
+STAND_FACTS: Mapping[str, str] = {"queue_empty": "очередь заявок пуста при выключенном клиенте",
+                                  "replies_kept": "сохранение ответов модели включено",
+                                  "job_filled": "запись вакансии на стенде заполнена из набора"}
+
+
+@dataclass(frozen=True)
+class StandFacts:
+    """Night of 11 Dec: each one missing cost passes. How each was checked, in the dispatcher's words."""
+    queue_empty: str
+    replies_kept: str
+    job_filled: str
 
 
 # A session's non-blocking note (interaction model, variant Б): read by the dispatcher in a batch, not on arrival.
@@ -1977,7 +1991,7 @@ def _owner_told(v: object) -> OwnerTold:
 
 
 def _stand_window(v: object, w: str) -> StandWindow:
-    d = _obj(v, w, {"at", "session", "work", "until"}, {"replay", "no_replay"})
+    d = _obj(v, w, {"at", "session", "work", "until"}, {"replay", "no_replay", "seen"})
     if ("replay" in d) == ("no_replay" in d):
         raise ParseError(f"{w}: нужен ровно один из replay и no_replay")
     if "replay" in d:
@@ -1993,7 +2007,9 @@ def _stand_window(v: object, w: str) -> StandWindow:
     else:
         proof = NoReplay(_str(d["no_replay"], f"{w}.no_replay"))
     return StandWindow(_time(d["at"], f"{w}.at"), _str(d["session"], f"{w}.session"), _str(d["work"], f"{w}.work"),
-                       _time(d["until"], f"{w}.until"), proof)
+                       _time(d["until"], f"{w}.until"), proof,
+                       StandFacts(*(_str(x, f"{w}.seen") for x in (_obj(d["seen"], f"{w}.seen", set(STAND_FACTS)) [k] for k in STAND_FACTS)))
+                       if "seen" in d else None)
 
 
 def _red(v: object) -> Red:

@@ -2279,7 +2279,11 @@ def c_stand_window(st: Raw, a: argparse.Namespace) -> None:
     if replay_dir is None and no_replay is None:
         raise Refused("окно стенда — только после повтора остановки без стенда: --replay-dir ПАПКА_ПРОХОДА "
                       "--stop-line «строка остановки», или --no-replay «почему повтором нельзя»")
-    item: Raw = {"at": now_iso(), "session": a.session, "work": a.work, "until": when(a.until)}
+    seen = {k: (getattr(a, f"{k}_seen") or "").strip() for k in state_model.STAND_FACTS}
+    if missing := [k for k, v in seen.items() if not v]:
+        raise Refused("окно стенда — с тремя проверенными фактами, чем проверено каждое: "
+                      + "; ".join(f"--{k.replace('_', '-')}-seen ({state_model.STAND_FACTS[k]})" for k in missing))
+    item: Raw = {"at": now_iso(), "session": a.session, "work": a.work, "until": when(a.until), "seen": seen}
     if no_replay is not None:
         why = no_replay.strip()
         if not why:
@@ -3191,6 +3195,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--reached", help="до какого состояния дошёл прогон на сохранённых страницах после правки")
     s.add_argument("--goal", help="цель прохода на стенде")
     s.add_argument("--stand-only", help="когда не дошли до цели: почему дальше без стенда нельзя")
+    for k, v in state_model.STAND_FACTS.items():
+        s.add_argument(f"--{k.replace('_', '-')}-seen", help=f"{v}: чем проверено")
     s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
     s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
     s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")
