@@ -308,6 +308,9 @@ def c_close(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_decide(st: Raw, a: argparse.Namespace) -> None:
+    slips_read_gate(st)
+    if USER_CHECK_WORDS.search(f"{a.what} {a.why}"):
+        raise Refused(USER_CHECK_OFF)
     no_overdue_tick(st)
     if a.id is not None and not re.fullmatch(r"D-[1-9][0-9]*", a.id):
         raise Refused(f"id решения вида D-число, получено {a.id!r}; лучше не указывать — инструмент выдаст сам")
@@ -767,7 +770,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
-FOUND_V = 3   # what an entry holds; an entry of another version is read again from the start
+FOUND_V = 4   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -804,6 +807,29 @@ def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
     cache[str(f)] = {"v": FOUND_V, "ino": stt.st_ino, "offset": off, "tail": tail, "found": reconcile.found_to_json(got)}
     _found[key] = got
     return got
+
+
+SLIPS_READ = STATE.with_name("slips-read")   # touched by slips and handover
+
+
+def slips_read_gate(st: Raw) -> None:
+    """11 Dec: «сверяйся с ним после каждой компактификации» — after the last compaction the slips are read first."""
+    try:
+        last = max(dispatcher_found(st).compacts, default=None)
+    except Refused:   # no readable record: nothing to say when it was compacted
+        return
+    if last is not None and (not SLIPS_READ.exists() or SLIPS_READ.stat().st_mtime < last.timestamp()):
+        raise Refused(f"разговор сжат в {last.astimezone():%H:%M}, реестр промахов после этого не читан: ctl.py handover "
+                      "или ctl.py slips")
+
+
+def slips_block(s: State, now: datetime) -> str:
+    """What handover opens with: slips nothing holds yet, and all of the last three days, whole."""
+    ss = state_model.slip_states(s.slips)
+    xs = [x for x in s.slips if ss[x.id] in ("open", "broken") or now - x.at <= timedelta(days=3)]
+    return "\n".join(["ПРОМАХИ (без ограничения и за трое суток):", *(
+        f"  {x.id} {x.at.astimezone():%d.%m %H:%M} [{state_model.SLIP_STATES[ss[x.id]]}] {x.who}: {x.what} — «{x.said}»; "
+        f"вместо: {x.fix}" for x in xs)] or ["  нет"])
 
 
 def dispatcher_found(st: Raw) -> reconcile.Found:
@@ -995,6 +1021,8 @@ def page_hash() -> str:
 
 
 def c_page_accepted(st: Raw, a: argparse.Namespace) -> None:
+    if a.judge == "user":
+        raise Refused(USER_CHECK_OFF)
     cast(list[Raw], st.setdefault("page_accepted", [])).append({"at": now_iso(), "by": a.judge, "verdict": a.verdict, "hash": page_hash()})
 
 
@@ -1419,6 +1447,8 @@ def c_owner_told(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
+    if a.kind:   # a message, not the setting of the start
+        slips_read_gate(st)
     """A message to the owner is checked before it is sent; its print is kept, the text printed to send as is."""
     raw = owner_told_raw(st)
     if a.start:
@@ -1842,10 +1872,9 @@ def c_report_accept(st: Raw, a: argparse.Namespace) -> None:
 
 
 def to_owner_gate(st: Raw, rid: str) -> None:
-    """A report goes to the owner with the plain-user check and the advisor's look at its shots, or why each is missing."""
+    """A report goes to the owner with the advisor's look at its shots, or why it is missing (the plain-user check: R-382)."""
     r = next(x for x in parse_state(st).reports if x.id == rid)
-    miss = [w for k, w, done in (("hamster", "проверки глазами пользователя (ctl.py report-hamster)", r.hamster),
-                                 ("advisor", "просмотра снимков советником по интерфейсу (ctl.py report-advisor)", r.advisor))
+    miss = [w for k, w, done in (("advisor", "просмотра снимков советником по интерфейсу (ctl.py report-advisor)", r.advisor),)
             if not done and k not in r.skipped]
     if miss:
         raise Refused(f"{rid} владельцу не идёт: нет {' и '.join(miss)}; или причина — ctl.py report-skip {rid} --check … --why …")
@@ -1858,7 +1887,14 @@ def c_report_advisor(st: Raw, a: argparse.Namespace) -> None:
     x["advisor"] = {"at": now_iso(), "said": a.said, "shots": list(a.shot)}
 
 
+USER_CHECK_OFF = ("R-382: проверку глазами пользователя больше не проводим (09.12, подтверждено 11.12) — "
+                  "ни записи о ней, ни решений, которые ею что-то держат")
+USER_CHECK_WORDS = re.compile(r"глазами\s+пользовател|хомяч|hamster", re.IGNORECASE)
+
+
 def c_report_skip(st: Raw, a: argparse.Namespace) -> None:
+    if a.check == "hamster":
+        raise Refused(USER_CHECK_OFF)
     cast(Raw, report(st, a.id).setdefault("skipped", {}))[a.check] = a.why
 
 
@@ -2011,7 +2047,8 @@ HAMSTER_DIR = SETTINGS.hamster_dir
 
 
 def c_report_hamster(st: Raw, a: argparse.Namespace) -> None:
-    """The plain-user check's verdict on a report; the path file is copied beside the tool, out of temp folders."""
+    """The plain-user check's verdict on a report: cancelled by R-382, kept only so old records still read."""
+    raise Refused(USER_CHECK_OFF)
     x = report(st, a.id)
     if a.verdict == "not_applicable" and not a.why:
         raise Refused("«не применимо» — только с причиной: --why «человек ничего не видит и не нажимает»")
@@ -3980,6 +4017,8 @@ def main(argv: list[str]) -> int:
                         left = reconcile.unanswered(*owner_since(st))
                     except Refused:   # the reconciliation of his messages was never started: nothing to list
                         left = []
+                    SLIPS_READ.touch()
+                    print(slips_block(parse_state(st), datetime.now().astimezone()) + "\n")
                     print(handover.render(parse_state(st), datetime.now().astimezone(),
                                           [f"{s.at.astimezone():%d.%m %H:%M}: {s.head}" for s in left], later_holes(st)))
                     return 0
@@ -3989,6 +4028,7 @@ def main(argv: list[str]) -> int:
                             print(f"{r.id}\t{r.at.astimezone():%d.%m %H:%M}\t{r.text}" + (f"\t— {r.about}" if r.about else ""))
                     return 0
                 if a.cmd == "slips":
+                    SLIPS_READ.touch()
                     sl = parse_state(st).slips
                     rep_ = [x for x in sl if x.repeat]
                     ss = state_model.slip_states(sl)

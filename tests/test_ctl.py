@@ -859,7 +859,6 @@ def test_a_report_is_shown_only_after_a_reading_round(tmp_path: Path) -> None:
     ok(tmp_path, "report-read", "P-1", "--returned", "1. нет цифр; 2. лишние слова")
     ok(tmp_path, "report-fixed", "P-1", "--fixed", "оба")
     (tmp_path / "path.md").write_text("1. шаг\n")
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "нормально", "--path", str(tmp_path / "path.md"))
     ok(tmp_path, "report-evidence", "P-1", "--none", "тест")
     ok(tmp_path, "report-accept", "P-1")
     ok(tmp_path, "report-skip", "P-1", "--check", "advisor", "--why", "тест")
@@ -878,7 +877,6 @@ def test_a_gated_feature_cannot_be_marked_merged_without_approval(tmp_path: Path
     assert "без одобренного" in refused(tmp_path, "happened", "merged", "--text", "search")
     ok(tmp_path, "report-read", "P-1", "--returned", "ок")
     ok(tmp_path, "report-skip", "P-1", "--check", "advisor", "--why", "тест")
-    ok(tmp_path, "report-skip", "P-1", "--check", "hamster", "--why", "тест")
     ok(tmp_path, "report-shown", "P-1")
     ok(tmp_path, "report-answer", "P-1", "--answer", "Подумаю")                    # shown, not approved
     refused(tmp_path, "happened", "merged", "--text", "search")
@@ -998,7 +996,6 @@ def test_a_report_needs_acceptance_answers_and_a_real_answer_to_what_was_tested(
     ok(tmp_path, "report-read", "P-1", "--returned", "ок", "--na", "Q-1", "не применимо: копия формы",
        "--answer", "Q-4", "видел снимки")
     (tmp_path / "path.md").write_text("1. шаг\n")
-    ok(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "нормально", "--path", str(tmp_path / "path.md"))
     ok(tmp_path, "report-evidence", "P-1", "--none", "тест")
     assert "настоящего ответа" in refused(tmp_path, "report-accept", "P-1")       # «does not apply» is not enough
     ok(tmp_path, "report-accept", "P-1", "--answer", "Q-1", "один настоящий заказ на живом сайте")
@@ -1075,19 +1072,16 @@ def test_a_report_on_a_gated_feature_is_accepted_without_the_plain_user_check(tm
     assert "hamster" not in state(tmp_path)["reports"][0]
 
 
-def test_not_applicable_needs_a_reason_and_never_for_the_three_features(tmp_path: Path) -> None:
+def test_the_plain_user_check_is_cancelled_and_refused(tmp_path: Path) -> None:
+    """R-382 «Проверку глазами пользователя больше не проводим» (09.12, confirmed 11.12): nothing asks for it or records it."""
     hamster_ready(tmp_path, feature="search")
-    na = ("report-hamster", "P-1", "--verdict", "not_applicable", "--path", str(tmp_path / "path.md"))
-    refused(tmp_path, *na)                                                          # no reason
-    assert "всегда что-то видит" in refused(tmp_path, *na, "--why", "ничего не видно")
-    ok(tmp_path, "report", "alpha", "--feature", "other", "--path", "/tmp/r2.md")
-    ok(tmp_path, "report-hamster", "P-2", "--verdict", "not_applicable", "--path", str(tmp_path / "path.md"),
-       "--why", "служебный отчёт, человек ничего не видит")
-    raw = state(tmp_path)
-    del raw["reports"][1]["hamster"][0]["why_na"]                               # the parser holds it too
-    with pytest.raises(ParseError):
-        parse_state(raw)
-
+    assert "R-382" in refused(tmp_path, "report-hamster", "P-1", "--verdict", "ok", "--main", "x", "--path", str(tmp_path / "path.md"))
+    assert "R-382" in refused(tmp_path, "report-skip", "P-1", "--check", "hamster", "--why", "x")
+    assert "R-382" in refused(tmp_path, "page-accepted", "--by", "user", "--verdict", "x")
+    dec = ("decide", "--can-stop-work", "no", "--area", "host", "--why", "y", "--undo", "yes")
+    assert "R-382" in refused(tmp_path, *dec, "--what", "Отчёт ждёт проверки глазами пользователя")
+    assert "R-382" in refused(tmp_path, *dec, "--what", "Покажи хомячку")
+    ok(tmp_path, *dec, "--what", "Отчёт ждёт советника по интерфейсу")
 
 def test_what_you_saw_yourself_takes_no_not_applicable_anywhere(tmp_path: Path) -> None:
     hamster_ready(tmp_path)
@@ -2092,7 +2086,7 @@ def test_tasks_closed_without_acceptance_are_one_slip(tmp_path: Path) -> None:
 
 def test_export_names_a_dead_page_service_instead_of_a_traceback(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    for by in ("advisor", "user"):
+    for by in ("advisor",):
         ok(tmp_path, "page-accepted", "--by", by, "--verdict", "принято")
     ok(tmp_path, "checked")
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl"),
@@ -2119,7 +2113,7 @@ def test_every_record_published_is_in_the_summary_the_dispatcher_reads(tmp_path:
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     timing_ready(tmp_path)
-    for by in ("advisor", "user"):
+    for by in ("advisor",):
         ok(tmp_path, "page-accepted", "--by", by, "--verdict", "принято")
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl"),
            "CONTROL_USAGE_LOG": str(tmp_path / "usage.jsonl"), "CONTROL_PUBLISHED_DIR": str(tmp_path / "pub"),
@@ -2231,7 +2225,7 @@ def test_an_unaccepted_look_sends_the_data_under_the_published_page(tmp_path: Pa
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     timing_ready(tmp_path)
-    for by in ("advisor", "user"):
+    for by in ("advisor",):
         ok(tmp_path, "page-accepted", "--by", by, "--verdict", "принято")
     pub, out = tmp_path / "pub", tmp_path / "a"
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl"),
@@ -2454,6 +2448,9 @@ def told_log(tmp: Path, *entries: tuple[str, str, int]) -> None:
             lines.append(json.dumps({"type": "user", "uuid": f"p-{i}", "timestamp": ts, "origin": {
                 "kind": "peer", "name": who, "msg_id": f"m-{i}", "body": body},
                 "message": {"role": "user", "content": "<cross-session-message>"}}, ensure_ascii=False))
+        elif kind == "compact":                              # the summary that opens a compacted conversation
+            lines.append(json.dumps({"type": "user", "uuid": f"c-{i}", "timestamp": ts, "isCompactSummary": True,
+                                     "message": {"role": "user", "content": text}}, ensure_ascii=False))
         elif kind == "spoke":
             lines.append(json.dumps({"type": "assistant", "uuid": f"a-{i}", "timestamp": ts, "message": {
                 "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}, ensure_ascii=False))
@@ -2894,9 +2891,8 @@ def test_a_report_reaches_the_owner_only_after_the_plain_user_and_interface_chec
     (tmp_path / "m.txt").write_text("Нужно твоё слово: отчёт о формах.")
     say = ("owner-say", "--kind", "new-ask", "--ask", "A-1", "--report", "P-1", "--file", str(tmp_path / "m.txt"))
     err = refused(tmp_path, *say)
-    assert "глазами пользователя" in err and "советник" in err
+    assert "советник" in err and "глазами пользователя" not in err                   # R-382: that check is cancelled
     assert "советник" in refused(tmp_path, "report-shown", "P-1")
-    ok(tmp_path, "report-skip", "P-1", "--check", "hamster", "--why", "проверка шла на стенде без окна")
     (tmp_path / "shot.png").write_bytes(b"x")
     assert "файла нет" in refused(tmp_path, "report-advisor", "P-1", "--said", "читается", "--shot", str(tmp_path / "no.png"))
     ok(tmp_path, "report-advisor", "P-1", "--said", "читается, кнопка на месте", "--shot", str(tmp_path / "shot.png"))
@@ -3049,3 +3045,22 @@ def test_night_of_11_dec_rules_hold_by_refusals(tmp_path: Path) -> None:
     assert "--not-a-side-work" in refused(tmp_path, *win)
     ok(tmp_path, *win, "--not-a-side-work", "проверка той же правки")
     ok(tmp_path, "stand-window", "alpha", "--work", "починка", "--until", ago(-60), "--no-replay", "живая", *facts)
+
+
+def test_after_a_compaction_the_slips_are_read_before_speaking_or_deciding(tmp_path: Path) -> None:
+    """«запиши всё в реестр промахов. И сверяйся с ним после каждой компактификации» (11 Dec): held by the tool."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    ok(tmp_path, "slip", "--who", "диспетчер", "--what", "сохранил проход без ответов", "--said", "Исправься",
+       "--cost", "ночь", "--fix", "сохранять проход целиком одной командой", "--fix-kind", "word")
+    told_log(tmp_path, ("said", "что сделано?", 30), ("compact", "This session is being continued", 5))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "a.txt").write_text("Сделано одно.")
+    say = ("owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    dec = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "y", "--undo", "yes")
+    assert "slips" in refused(tmp_path, *say)
+    assert "slips" in refused(tmp_path, *dec)
+    out = run(tmp_path, "handover").stdout
+    assert out.startswith("ПРОМАХИ") and "сохранять проход целиком одной командой" in out.split("\n\n")[0]
+    ok(tmp_path, *say)
+    ok(tmp_path, *dec)
