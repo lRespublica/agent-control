@@ -352,6 +352,16 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
             item["page_meaning"] = raw
     elif a.page_meaning is not None:
         raise Refused("--page-meaning — только у решений --area product")
+    if a.area == "product":   # 11 Dec: compare with the version that worked before changing behaviour
+        if bool(a.last_good) == bool(a.no_last_good):
+            raise Refused("решение о продукте: --last-good «версия, которая дошла до конца на настоящей вакансии, и где это "
+                          "видели» или --no-last-good «почему такой версии нет»")
+        item["last_good"] = {"version": a.last_good} if a.last_good else {"none": a.no_last_good}
+    if a.pr is not None:   # 11 Dec: local checks of the touched place before work moves to review or merge
+        if not a.local_run:
+            raise Refused("решение о работе --pr: --local-run «какие местные проверки и тесты затронутого места прошли "
+                          "и на каком коммите»")
+        item["local_run"] = a.local_run
     if a.area == "acceptance" and MERGE_WORD.search(a.what):
         if a.pr is None:
             raise Refused("решение о слиянии: --pr N — какая работа вливается")
@@ -1427,7 +1437,7 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     if not text:
         raise Refused("пустое сообщение")
     now = datetime.now().astimezone()
-    batch_gate(parse_state(st), text, a.batch_run, now)
+    batch_gate(parse_state(st), text, a.batch_run, now, a.tip_is, a.tip_fix)
     fact = told_fact(st, a, now, len(text), text)
     cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
     print(text)
@@ -1448,7 +1458,8 @@ def owner_cleared(st: Raw, text: str, now: datetime) -> None:
 BATCH_COUNT = re.compile(r"\b\d+\s+из\s+\d+\b")   # «3 из 5 дошли»: a count from a batch run
 
 
-def batch_gate(s: State, text: str, run: str | None, now: datetime) -> None:
+def batch_gate(s: State, text: str, run: str | None, now: datetime, tip_is: str | None = None,
+               tip_fix: str | None = None) -> None:
     """Night of 11 Dec: a count to the owner rests on a run at the last recorded tip, not on one before it moved."""
     if not BATCH_COUNT.search(text):
         return
@@ -1456,6 +1467,10 @@ def batch_gate(s: State, text: str, run: str | None, now: datetime) -> None:
     if m is None:
         raise Refused("в тексте счёт («N из M»): --batch-run «вершина, ЧЧ:ММ или ISO прогона», на котором он получен")
     tip, at = m.group(1), datetime.fromisoformat(when(m.group(2)))
+    if tip_is is None:   # 11 Dec: a count only from a clean version
+        raise Refused("счёт — только с чистой версии: --tip-is main (основная) или main-plus-one (основная и одна правка)")
+    if tip_is == "main-plus-one" and not tip_fix:
+        raise Refused("--tip-is main-plus-one: --tip-fix «какая одна правка»")
     if at > now:
         raise Refused(f"прогон {at.astimezone():%H:%M} позже этого сообщения")
     if s.tips:
@@ -2340,6 +2355,7 @@ def c_stand_window(st: Raw, a: argparse.Namespace) -> None:
     if prev := [w for w in parse_state(st).stand_windows if w.session == a.session and w.seen and w.closed is None]:
         raise Refused(f"прошлое окно {a.session} ({prev[-1].at.astimezone():%d.%m %H:%M}) не закрыто: ctl.py stand-close "
                       f"{a.session} --pass ПАПКА … (в каждой {', '.join(state_model.PASS_FILES)}) или --no-passes «почему»")
+    side_work_gate(st, None, a.session, a.not_a_side_work)   # a window names no goal: any other session's window
     seen = {k: (getattr(a, f"{k}_seen") or "").strip() for k in state_model.STAND_FACTS}
     if missing := [k for k, v in seen.items() if not v]:
         raise Refused("окно стенда — с тремя проверенными фактами, чем проверено каждое: "
@@ -2782,6 +2798,34 @@ def entered(st: Raw) -> None:
         raise Refused(f"отложенного с наступившим условием: {len(holes)}; первое — {holes[0]}")
 
 
+def goal_of(s: State, tid: str | None) -> str | None:
+    """The owner's ruling a task serves, through the tasks it is a step of."""
+    ts = {t.id: t for t in s.timing.tasks} if s.timing else {}
+    while tid is not None and (t := ts.get(tid)) is not None:
+        match t.order:
+            case state_model.Ordered(ruling=r):
+                return r
+            case state_model.StepOf(task=up):
+                tid = up
+            case None:
+                return None
+    return None
+
+
+def open_fixes(s: State) -> list[state_model.Task]:
+    return [t for t in (s.timing.tasks if s.timing else ()) if t.the_fix and isinstance(t.phase, (state_model.Waiting, state_model.Running))]
+
+
+def side_work_gate(st: Raw, goal: str | None, session: str, why: str | None) -> None:
+    """11 Dec: once a cause is found, one work fixes it; other work for the same goal says why it is not a side work."""
+    s = parse_state(st)
+    fixes = [t for t in open_fixes(s) if (goal is None or goal_of(s, t.id) == goal) and t.session != session]
+    if fixes and not why:
+        f = fixes[0]
+        raise Refused(f"идёт починка найденной причины: {f.id} ({f.session}) «{f.the_fix}» — другая работа той же цели "
+                      "только с --not-a-side-work «почему это не побочное»")
+
+
 def c_task(st: Raw, a: argparse.Namespace) -> None:
     t = timing_raw(st)
     steps = a.step or []
@@ -2814,6 +2858,12 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
         item["answers"] = given
     if steps:
         item["steps"] = [{"what": w, "minutes": m} for w, m in zip(steps, a.step_minutes)]
+    side_work_gate(st, cast(str | None, cast(Raw, order).get("ruling")) or goal_of(parse_state(st), a.step_of),
+                   a.session, a.not_a_side_work)
+    if a.the_fix:
+        item["the_fix"] = a.the_fix
+    if a.not_a_side_work:
+        item["side"] = a.not_a_side_work
     lst(t, "tasks").append(with_detail(item, a))
     if a.msg:
         mark(st, pick(untracked(st), a.msg), tid)
@@ -3258,6 +3308,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--stand-only", help="когда не дошли до цели: почему дальше без стенда нельзя")
     for k, v in state_model.STAND_FACTS.items():
         s.add_argument(f"--{k.replace('_', '-')}-seen", help=f"{v}: чем проверено")
+    s.add_argument("--not-a-side-work", help="идёт починка найденной причины у другой сессии: почему это окно не побочное")
     s = cmd("stand-close", "окно стенда закрыто: каждый проход сохранён целиком")
     s.add_argument("session")
     s.add_argument("--pass", dest="passes", action="append", help="папка прохода; на каждый проход окна")
@@ -3330,6 +3381,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--task", help="T-N (с --kind done)")
     s.add_argument("--observed", choices=state_model.OBSERVED_KEYS, help="у risk: где видели; none — не о поломке")
     s.add_argument("--version", help="у risk о поломке: на какой версии видели; войдёт в текст дословно")
+    s.add_argument("--tip-is", choices=("main", "main-plus-one"), help="при --batch-run: вершина — основная или основная+одна правка")
+    s.add_argument("--tip-fix", help="при main-plus-one: какая правка")
     s.add_argument("--batch-run", help="при счёте «N из M» в тексте: «вершина, ЧЧ:ММ» прогона, на котором он получен")
     s.add_argument("--report", help="P-N: запрос об отчёте — нужны проверка глазами пользователя и советник, или причина")
     s = cmd("priority", "приоритет владельца: одна запись из его слова, показывается при постановке задач")
@@ -3389,6 +3442,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--owner-of-question", choices=state_model.PAGE_ANSWERERS, help="кто по правилам отвечает на вопрос о странице")
     s.add_argument("--owner-why", help="почему по правилам проекта (AC-9..12, без антенн) отвечает он")
     s.add_argument("--structural-only", help="для code: какие структурные факты, без положения, порядка и порогов")
+    s.add_argument("--last-good", help="для product: версия, дошедшая до конца на настоящей вакансии, и где это видели")
+    s.add_argument("--no-last-good", help="для product: почему такой версии нет")
+    s.add_argument("--local-run", help="с --pr: какие местные проверки и тесты прошли и на каком коммите")
     s = cmd("supersede", "решение отменено или заменено другим: помечается, не исчезает")
     s.add_argument("id")
     s.add_argument("--by", help="чем заменено: D-… на D-…, R-… на R-…; веху (M-…) — чем угодно из трёх")
@@ -3461,6 +3517,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--unblocks", help="работа на инструмент при идущей по приоритету: что из приоритета она разблокирует сегодня")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
+    s.add_argument("--the-fix", help="причина найдена, задача её чинит: другие работы той же цели ждут")
+    s.add_argument("--not-a-side-work", help="идёт починка найденной причины: почему эта работа не побочная")
     s = cmd("task-start", "задача начата (по часам хоста)", at=True)
     s.add_argument("id")
     s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at)")

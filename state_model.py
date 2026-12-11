@@ -574,7 +574,8 @@ class Task:
     steps: tuple[Step, ...] = ()
     sids: tuple[str, ...] = ()   # log ids of the sessions that marked its start or end themselves; empty = bound by name
     order: Ordered | StepOf | None = None   # what it rests on; None only on tasks set before the rule
-    premise: Premise | None = None          # None only on tasks set before the rule         # the dispatcher's own history: never on the owner's page
+    premise: Premise | None = None          # None only on tasks set before the rule
+    the_fix: str | None = None              # the cause found and being fixed: other work for the same goal waits         # the dispatcher's own history: never on the owner's page
 
 
 @dataclass(frozen=True)
@@ -1341,7 +1342,8 @@ def _urgency(d: Mapping[str, object], w: str) -> Urgency:
 
 
 def _decision(v: object, w: str) -> Decision:
-    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr", "page_meaning"})
+    d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr", "page_meaning",
+                                                    "last_good", "local_run"})
     if "can_stop_work" in d and d["can_stop_work"] != "no":   # one that can is the owner's to take: recorded as a request
         raise ParseError(f"{w}: решение, которое может остановить работу, диспетчер сам не принимает")
     if _lit(d["undo"], f"{w}.undo", ("yes", "no")) == "yes":
@@ -1568,7 +1570,7 @@ def _phase(d: Mapping[str, object], w: str) -> Waiting | Running | Finished | Cu
 
 
 def _task(v: object, w: str) -> Task:
-    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order", "premise"})
+    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order", "premise", "the_fix", "side"})
     e = d["estimate"]
     if isinstance(e, dict) and "none" in e:
         est: Estimated | NotAsked = NotAsked(_str(_obj(e, f"{w}.estimate", {"none"})["none"], f"{w}.estimate.none"))
@@ -1595,7 +1597,8 @@ def _task(v: object, w: str) -> Task:
                 if "steps" in d else (),
                 sids=tuple(_str(x, f"{w}.sids") for x in _list(d["sids"], f"{w}.sids")) if "sids" in d else (),
                 order=_task_order(d["order"], f"{w}.order") if "order" in d else None,
-                premise=_premise(d["premise"], f"{w}.premise") if "premise" in d else None)
+                premise=_premise(d["premise"], f"{w}.premise") if "premise" in d else None,
+                the_fix=_opt_str(d, "the_fix", w))
 
 
 def _premise(v: object, w: str) -> Premise:

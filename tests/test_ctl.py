@@ -2515,7 +2515,7 @@ def test_a_merge_waits_for_the_full_set_on_the_head(tmp_path: Path) -> None:
     """R-407: a merge of work that changes integration tests needs the full set green on its present head."""
     seed(tmp_path)
     merge = ("decide", "--can-stop-work", "no", "--area", "acceptance", "--what", "Слияние работы 7", "--why", "готово",
-             "--undo", "no")
+             "--undo", "no", "--local-run", "тесты затронутого места зелёные на aaa111")
     fake_gh(tmp_path, ["webapp/tests/integration/test_x.py"], "aaa111", ["pass", "fail"], [])
     assert "--pr N" in refused(tmp_path, *merge)
     assert "итога полного набора нет" in refused(tmp_path, *merge, "--pr", "7")
@@ -2541,7 +2541,7 @@ def test_a_stand_window_is_not_put_off_over_red_tests_alone(tmp_path: Path) -> N
     from datetime import datetime, timedelta
     at = lambda m: (datetime.now().astimezone() - timedelta(minutes=m)).strftime("%H:%M")  # noqa: E731
     defer = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "Окно стенда для alpha отложено",
-             "--why", "красные проверки на работе", "--undo", "yes")
+             "--why", "красные проверки на работе", "--undo", "yes", "--local-run", "тест")
     assert "--pr N" in refused(tmp_path, *defer)
     assert "нет ответа сессии" in refused(tmp_path, *defer, "--pr", "7")
     assert "ровно одно" in refused(tmp_path, "red-cause", "7", "--msg", "00:00", "--tests-only")
@@ -2909,7 +2909,7 @@ def test_a_product_decision_on_what_a_page_means_names_who_answers_it(tmp_path: 
     why, and for code only structural facts — no position, order or thresholds."""
     owner_ready(tmp_path)
     base = ("decide", "--can-stop-work", "no", "--area", "product", "--what", "правка чтения страницы", "--why", "b",
-            "--undo", "yes")
+            "--undo", "yes", "--no-last-good", "тест")
     r = run(tmp_path, *base)
     assert r.returncode != 0 and "--page-meaning" in r.stdout + r.stderr and "D-" not in r.stdout
     assert "--owner-of-question" in refused(tmp_path, *base, "--page-meaning", "yes")
@@ -2963,7 +2963,7 @@ def test_a_batch_count_to_the_owner_rests_on_a_run_at_the_current_tip(tmp_path: 
     told_log(tmp_path, ("said", "сколько дошло?", 50))
     ok(tmp_path, "owner-say", "--start", ago(60))
     (tmp_path / "n.txt").write_text("Отвечаю: 3 из 5 дошли.")
-    say = ("owner-say", "--kind", "answer", "--file", str(tmp_path / "n.txt"))
+    say = ("owner-say", "--kind", "answer", "--file", str(tmp_path / "n.txt"), "--tip-is", "main")
     assert "--batch-run" in refused(tmp_path, *say)
     ok(tmp_path, "tip-moved", "--tip", "abc1234", "--why", "снято правило чтения", "--at", ago(30))
     assert "старше" in refused(tmp_path, *say, "--batch-run", f"abc1234, {at_hm(40)}")
@@ -3012,3 +3012,40 @@ def test_a_stand_window_is_closed_with_its_passes_saved_whole(tmp_path: Path) ->
     assert "открытого окна" in refused(tmp_path, "stand-close", "alpha", "--pass", str(full))
     ok(tmp_path, *win)
     ok(tmp_path, "stand-close", "alpha", "--no-passes", "проход не начался: стенд не поднялся")
+
+
+def test_night_of_11_dec_rules_hold_by_refusals(tmp_path: Path) -> None:
+    """«Исправься немедленно!»: compare with the last good version first; a count only from a clean version; one work
+    after the cause is found; local tests before moving work to review or merge."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
+    prod = ("decide", "--can-stop-work", "no", "--area", "product", "--page-meaning", "no", "--what", "правка обхода",
+            "--why", "обход не дошёл до конца", "--undo", "yes")
+    assert "--last-good" in refused(tmp_path, *prod)                                                   # 1
+    ok(tmp_path, *prod, "--last-good", "a1b2c3d дошла до отправки на настоящей вакансии, видно в проходе 0412")
+    ok(tmp_path, *prod, "--no-last-good", "функция новая, рабочей версии не было")
+    merge = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "к ревью", "--why", "b", "--undo", "yes", "--pr", "7")
+    assert "--local-run" in refused(tmp_path, *merge)                                                  # 6
+    ok(tmp_path, *merge, "--local-run", "pyright и тесты формы зелёные на 4f3e2a1")
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "сколько дошло?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "n.txt").write_text("Отвечаю: 3 из 5 дошли.")
+    say = ("owner-say", "--kind", "answer", "--file", str(tmp_path / "n.txt"), "--batch-run", f"abc1234, {at_hm(10)}")
+    assert "--tip-is" in refused(tmp_path, *say)                                                       # 3
+    assert "--tip-fix" in refused(tmp_path, *say, "--tip-is", "main-plus-one")
+    ok(tmp_path, *say, "--tip-is", "main-plus-one", "--tip-fix", "правка чтения кнопки, работа 4901")
+    task = ("--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест",
+            "--minutes", "30", "--basis", "мерка")
+    ok(tmp_path, "ruling", "Чини формы", "--area", "product", "--about", ABOUT)
+    ok(tmp_path, "priority", "R-1")
+    for s in ("alpha", "beta"):
+        ok(tmp_path, "session", s, "--about", "x", "--where", "y", "--no-code", "тест")
+    ok(tmp_path, "task", "alpha", "--what", "Чиним найденную причину", "--the-fix", "кнопку читали по положению", *task)
+    assert "--not-a-side-work" in refused(tmp_path, "task", "beta", "--what", "Ещё одна правка", *task)  # 5
+    ok(tmp_path, "task", "beta", "--what", "Ещё одна правка", *task, "--not-a-side-work", "другая форма, причина не та")
+    facts = ("--queue-empty-seen", "пусто", "--replies-kept-seen", "включено", "--job-filled-seen", "заполнено")
+    win = ("stand-window", "beta", "--work", "другое", "--until", ago(-60), "--no-replay", "живая", *facts)
+    assert "--not-a-side-work" in refused(tmp_path, *win)
+    ok(tmp_path, *win, "--not-a-side-work", "проверка той же правки")
+    ok(tmp_path, "stand-window", "alpha", "--work", "починка", "--until", ago(-60), "--no-replay", "живая", *facts)
