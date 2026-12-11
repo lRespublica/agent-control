@@ -232,9 +232,11 @@ class Found:
     said: tuple[Said, ...] = ()
     heard: tuple[Heard, ...] = ()
     spoke: tuple[Spoke, ...] = ()
+    compacts: tuple[datetime, ...] = ()   # when the conversation was compacted
 
     def __add__(self, o: Found) -> Found:
-        return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard, self.spoke + o.spoke)
+        return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard, self.spoke + o.spoke,
+                     self.compacts + o.compacts)
 
 
 def _at(r: dict[str, Any]) -> datetime:
@@ -247,11 +249,13 @@ def scan(lines: Iterable[str]) -> Found:
     said: list[Said] = []
     heard: list[Heard] = []
     spoke: list[Spoke] = []
+    compacts: list[datetime] = []
     for line in lines:
         s_, o_, h_ = '"SendMessage"' in line, '"human"' in line or '"enqueue"' in line, \
             '"peer"' in line or "queued_command" in line
         p_ = '"end_turn"' in line or '"PushNotification"' in line
-        if not (s_ or o_ or h_ or p_):
+        c_ = '"isCompactSummary"' in line
+        if not (s_ or o_ or h_ or p_ or c_):
             continue
         try:
             r = json.loads(line)
@@ -268,7 +272,9 @@ def scan(lines: Iterable[str]) -> Found:
             heard.append(y)
         if p_:
             spoke += _spoke(rd)
-    return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke))
+        if c_ and rd.get("isCompactSummary") is True and isinstance(rd.get("timestamp"), str):
+            compacts.append(_at(rd))
+    return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke), tuple(compacts))
 
 
 def found_to_json(f: Found) -> dict[str, list[list[object]]]:
@@ -276,7 +282,7 @@ def found_to_json(f: Found) -> dict[str, list[list[object]]]:
         return [x.at.isoformat() if isinstance(v, datetime) else list(v) if isinstance(v, tuple) else v
                 for v in (getattr(x, k.name) for k in fields(x))]
     return {"sent": [row(x) for x in f.sent], "said": [row(x) for x in f.said], "heard": [row(x) for x in f.heard],
-            "spoke": [row(x) for x in f.spoke]}
+            "spoke": [row(x) for x in f.spoke], "compacts": [[x.isoformat()] for x in f.compacts]}
 
 
 def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
@@ -284,4 +290,5 @@ def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
     return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
                  tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
                  tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]),
-                 tuple(Spoke(a, t(b), c, e) for a, b, c, e in d["spoke"]))
+                 tuple(Spoke(a, t(b), c, e) for a, b, c, e in d["spoke"]),
+                 tuple(t(x[0]) for x in d["compacts"]))
