@@ -1734,6 +1734,7 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
     qs2 = state(tmp_path)["rounds"]["draws"][-1]["questions"]
     refused(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2[:2], *tail)        # late, but still all three
     refused(tmp_path, "round", "--late", "--sessions", "gamma", "--questions", *qs2, *tail)           # was not skipped
+    assert "--late" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs2, *tail)  # 11 Dec: the way is named
     tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
     ok(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2, *tail)
     refused(tmp_path, "round", "--before-draw", "--sessions", "alpha", "--questions", "Q-1", *tail)    # no time given

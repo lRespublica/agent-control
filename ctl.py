@@ -2098,7 +2098,10 @@ def open_draw(st: Raw) -> Raw:
     if rs is None or not rs.draws:
         raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
     if rounds.open_draw(rs) is None:
-        raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw")
+        skipped = [k for k, _ in rs.draws[-1].skips]
+        raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw"
+                      + (f"; ответ пропущенной ({', '.join(skipped)}) записывается в него: ctl.py round --late --sessions …"
+                         if skipped else ""))
     return cast(list[Raw], rounds_raw(st)["draws"])[-1]
 
 
