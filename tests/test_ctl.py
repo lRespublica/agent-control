@@ -1822,6 +1822,7 @@ def test_a_stand_window_needs_a_replay_of_the_stop_without_the_stand(tmp_path: P
     assert "--reached" in refused(tmp_path, *base, *rp)                            # how far the saved pages got, and the goal
     assert "--reached" in refused(tmp_path, *base, *rp, "--goal", "отклик отправлен")
     ok(tmp_path, *base, *rp, "--reached", "отклик отправлен", "--goal", "Отклик отправлен ")
+    ok(tmp_path, "stand-close", "alpha", "--no-passes", "тест")
     assert "стенд поднят" not in run(tmp_path, "untracked").stdout
     w = state(tmp_path)["stand_windows"][-1]
     assert w["session"] == "alpha" and w["replay"] == {"dir": str(tmp_path), "line": "stopped: no_admissible_intent",
@@ -2987,3 +2988,26 @@ def test_a_silence_line_follows_another_only_with_news_and_after_a_pause(tmp_pat
     assert "15 мин" in refused(b, *say, str(b / "s.txt"))
     setup(c := tmp_path / "c", 40, ("heard", "alpha|НАХОДКА | формы | поле не заполнено", 20))
     ok(c, *say, str(c / "s.txt"))
+
+
+def test_a_stand_window_is_closed_with_its_passes_saved_whole(tmp_path: Path) -> None:
+    """Night of 11 Dec: five passes saved as «pages only», the pair returned to snapshots, the answers lost. A window is
+    closed only with each pass folder holding profile.json and answers.json; the session's next window waits for it."""
+    timing_ready(tmp_path)
+    facts = ("--queue-empty-seen", "пусто", "--replies-kept-seen", "включено", "--job-filled-seen", "заполнено")
+    win = ("stand-window", "alpha", "--work", "формы", "--until", ago(-60), "--no-replay", "страница живая", *facts)
+    ok(tmp_path, *win)
+    assert "stand-close" in refused(tmp_path, *win)
+    full, pages = tmp_path / "pass1", tmp_path / "pass2"
+    for d in (full, pages):
+        d.mkdir()
+        (d / "page-1.html").write_text("<html/>")
+    (full / "profile.json").write_text("{}")
+    (full / "answers.json").write_text("{}")
+    assert "--pass" in refused(tmp_path, "stand-close", "alpha")
+    err = refused(tmp_path, "stand-close", "alpha", "--pass", str(full), "--pass", str(pages))
+    assert "pass2" in err and "profile.json" in err and "answers.json" in err
+    ok(tmp_path, "stand-close", "alpha", "--pass", str(full))
+    assert "открытого окна" in refused(tmp_path, "stand-close", "alpha", "--pass", str(full))
+    ok(tmp_path, *win)
+    ok(tmp_path, "stand-close", "alpha", "--no-passes", "проход не начался: стенд не поднялся")

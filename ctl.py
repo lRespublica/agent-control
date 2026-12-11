@@ -1473,6 +1473,24 @@ def c_tip_moved(st: Raw, a: argparse.Namespace) -> None:
     cast(list[Raw], st.setdefault("tips", [])).append({"at": when(a.at), "tip": a.tip, "why": a.why})
 
 
+def c_stand_close(st: Raw, a: argparse.Namespace) -> None:
+    """A stand window ends with every pass saved whole (night of 11 Dec: pages only, answers lost); oldest open first."""
+    ws = [w for w in cast(list[Raw], st.get("stand_windows") or []) if w["session"] == a.session and "seen" in w
+          and "closed" not in w]
+    if not ws:
+        raise Refused(f"открытого окна у {a.session} нет")
+    if bool(a.passes) == bool(a.no_passes):
+        raise Refused("закрытие окна: --pass ПАПКА на каждый проход (сколько было) или --no-passes «почему проходов не было»")
+    if a.no_passes:
+        ws[0]["closed"] = {"at": now_iso(), "none": a.no_passes}
+        return
+    short = [f"{p}: нет {', '.join(f for f in state_model.PASS_FILES if not (Path(p) / f).is_file())}"
+             for p in a.passes if not all((Path(p) / f).is_file() for f in state_model.PASS_FILES)]
+    if short:
+        raise Refused("проход сохранён не целиком (одной командой до возврата пары): " + "; ".join(short))
+    ws[0]["closed"] = {"at": now_iso(), "passes": list(a.passes)}   # oldest open first
+
+
 def told_stop(st: Raw, a: argparse.Namespace, before: datetime) -> str:
     """«Stopped» rests on a session's stop message to the dispatcher, or on the stop recorded at the weekly cap."""
     if a.limit:
@@ -2316,6 +2334,9 @@ def c_stand_window(st: Raw, a: argparse.Namespace) -> None:
     if replay_dir is None and no_replay is None:
         raise Refused("окно стенда — только после повтора остановки без стенда: --replay-dir ПАПКА_ПРОХОДА "
                       "--stop-line «строка остановки», или --no-replay «почему повтором нельзя»")
+    if prev := [w for w in parse_state(st).stand_windows if w.session == a.session and w.seen and w.closed is None]:
+        raise Refused(f"прошлое окно {a.session} ({prev[-1].at.astimezone():%d.%m %H:%M}) не закрыто: ctl.py stand-close "
+                      f"{a.session} --pass ПАПКА … (в каждой {', '.join(state_model.PASS_FILES)}) или --no-passes «почему»")
     seen = {k: (getattr(a, f"{k}_seen") or "").strip() for k in state_model.STAND_FACTS}
     if missing := [k for k, v in seen.items() if not v]:
         raise Refused("окно стенда — с тремя проверенными фактами, чем проверено каждое: "
@@ -3182,7 +3203,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
-    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "tip-moved": c_tip_moved, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
+    "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "tip-moved": c_tip_moved, "stand-close": c_stand_close, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
 }
 
 
@@ -3234,6 +3255,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--stand-only", help="когда не дошли до цели: почему дальше без стенда нельзя")
     for k, v in state_model.STAND_FACTS.items():
         s.add_argument(f"--{k.replace('_', '-')}-seen", help=f"{v}: чем проверено")
+    s = cmd("stand-close", "окно стенда закрыто: каждый проход сохранён целиком")
+    s.add_argument("session")
+    s.add_argument("--pass", dest="passes", action="append", help="папка прохода; на каждый проход окна")
+    s.add_argument("--no-passes", help="почему проходов в окне не было")
     s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
     s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
     s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")

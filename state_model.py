@@ -1148,6 +1148,17 @@ class StandWindow:
     until: datetime
     proof: Replay | NoReplay
     seen: StandFacts | None = None   # None on windows before the rule
+    closed: StandClosed | None = None   # windows with `seen` are closed with their passes saved whole
+
+
+@dataclass(frozen=True)
+class StandClosed:
+    at: datetime
+    passes: tuple[str, ...]   # pass folders, each holding the files of PASS_FILES
+    none: str | None          # no pass in the window: why
+
+
+PASS_FILES: tuple[str, ...] = ("profile.json", "answers.json")
 
 
 STAND_FACTS: Mapping[str, str] = {"queue_empty": "очередь заявок пуста при выключенном клиенте",
@@ -2001,7 +2012,7 @@ def _owner_told(v: object) -> OwnerTold:
 
 
 def _stand_window(v: object, w: str) -> StandWindow:
-    d = _obj(v, w, {"at", "session", "work", "until"}, {"replay", "no_replay", "seen"})
+    d = _obj(v, w, {"at", "session", "work", "until"}, {"replay", "no_replay", "seen", "closed"})
     if ("replay" in d) == ("no_replay" in d):
         raise ParseError(f"{w}: нужен ровно один из replay и no_replay")
     if "replay" in d:
@@ -2019,7 +2030,17 @@ def _stand_window(v: object, w: str) -> StandWindow:
     return StandWindow(_time(d["at"], f"{w}.at"), _str(d["session"], f"{w}.session"), _str(d["work"], f"{w}.work"),
                        _time(d["until"], f"{w}.until"), proof,
                        StandFacts(*(_str(x, f"{w}.seen") for x in (_obj(d["seen"], f"{w}.seen", set(STAND_FACTS)) [k] for k in STAND_FACTS)))
-                       if "seen" in d else None)
+                       if "seen" in d else None, _stand_closed(d["closed"], f"{w}.closed") if "closed" in d else None)
+
+
+def _stand_closed(v: object, w: str) -> StandClosed:
+    d = _obj(v, w, {"at"}, {"passes", "none"})
+    if ("passes" in d) == ("none" in d):
+        raise ParseError(f"{w}: либо папки проходов, либо почему их нет")
+    passes = tuple(_str(x, f"{w}.passes") for x in _list(d["passes"], f"{w}.passes")) if "passes" in d else ()
+    if "passes" in d and not passes:
+        raise ParseError(f"{w}: пустой список проходов")
+    return StandClosed(_time(d["at"], f"{w}.at"), passes, _opt_str(d, "none", w))
 
 
 def _red(v: object) -> Red:
