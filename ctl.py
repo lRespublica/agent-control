@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -753,6 +754,13 @@ def c_ruling(st: Raw, a: argparse.Namespace) -> None:
         card(st, a.session)
         item["session"] = a.session
     lst(st, "rulings").append(with_detail(until(item, a), a))
+    if a.ask:   # his answer closes the request it answers: one word of his, one command
+        c_close(st, argparse.Namespace(id=a.ask, answer=a.text, read=a.read, at=a.at))
+    if a.msg:   # and marks his message as recorded by this ruling
+        c_owner_reconcile(st, argparse.Namespace(ref=a.msg, ruling=item["id"], ask=None, decision=None, none=False,
+                                                 slip=a.slip, no_slip=a.no_slip))
+    elif a.slip or a.no_slip:
+        raise Refused("--slip/--no-slip — с --msg: к какому его сообщению")
 
 
 DISPATCHER_LOG = SETTINGS.dispatcher_log
@@ -1065,14 +1073,26 @@ DECISION_WORDS = re.compile(r"\b(решение|решаю|принимаю|со
 NONE_ROW, NONE_WINDOW = 3, timedelta(minutes=1)   # more «nothing to record» in a row within a minute is a batch
 
 
-def none_gate(st: Raw, text: str, decision: str | None) -> None:
-    """A mark with no record: refused on words of a decision, and as the fourth in a row within a minute."""
+_whys: set[str] = set()   # reasons given in this process: a batch names its own reason per message
+
+
+def none_gate(st: Raw, text: str, decision: str | None, why: str | None = None) -> None:
+    """A mark with no record: refused on words of a decision, and as the fourth in a row within a minute unless each
+    names its own reason (--why), which shows the message was read; the same reason twice is refused."""
     if decision is not None:
         find(lst(st, "decisions"), "id", decision, "решение")
         st["nones"] = []
         return
     if w := DECISION_WORDS.search(text):
         raise Refused(f"в сообщении слово решения «{w.group(0)}»: запиши ctl.py decide …, затем отметь с --decision D-N")
+    if why is not None:
+        key = " ".join(why.split()).casefold()
+        if not key:
+            raise Refused("--why: причина одной фразой — почему записывать нечего")
+        if key in _whys:
+            raise Refused(f"причина «{why}» уже дана другому сообщению: у каждого своя")
+        _whys.add(key)
+        return
     now = datetime.now().astimezone()
     recent = [t for t in parse_state(st).nones if now - t <= NONE_WINDOW]
     if len(recent) >= NONE_ROW:
@@ -1090,6 +1110,40 @@ def decision_before(st: Raw, did: str, sent_at: datetime) -> None:
     if sent_at - at > DECISION_LEAD:
         raise Refused(f"{did} записано {at.astimezone():%d.%m %H:%M}, сообщение ушло {sent_at.astimezone():%d.%m %H:%M} — "
                       f"больше {timing.minutes(DECISION_LEAD)} мин раньше: запиши новое решение (ctl.py decide) или --none")
+
+
+def write_one(st: Raw, a: argparse.Namespace) -> None:
+    for f in OWNER_FIELDS:
+        if (f == "text" and a.cmd == "ruling") or (f == "text" and a.cmd == "reword" and a.kind == "ruling"):
+            continue   # his words are kept verbatim; «about» carries the checks
+        v = getattr(a, f, None)
+        for x in v if isinstance(v, list) else [v]:
+            for y in x if isinstance(x, list) else [x]:  # --answer Q-N «text» arrives as a pair
+                plain(y, f)
+    WRITES[a.cmd](st, a)
+    parse_state(st)
+
+
+BATCHABLE = frozenset({"track", "reconcile", "owner-reconcile"})
+
+
+def c_batch(st: Raw, a: argparse.Namespace) -> None:
+    """Many marks in one call, one command per line; all or nothing: a refused line refuses the batch."""
+    lines = [x for x in Path(a.file).read_text(encoding="utf-8").splitlines() if x.strip()]
+    if not lines:
+        raise Refused("пакет пуст")
+    p = parser()
+    for i, line in enumerate(lines, 1):
+        try:
+            sa = p.parse_args(shlex.split(line))
+        except SystemExit:
+            raise Refused(f"строка {i}: команда не разобрана — {line}") from None
+        if sa.cmd not in BATCHABLE:
+            raise Refused(f"строка {i}: в пакете только {', '.join(sorted(BATCHABLE))}, а не {sa.cmd}")
+        try:
+            write_one(st, sa)
+        except Refused as e:
+            raise Refused(f"строка {i} ({line}): {e}") from None
 
 
 def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
@@ -1122,10 +1176,12 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
     s = hit[0]
-    none_gate(st, f"{s.summary} {s.text}", a.decision)
+    none_gate(st, f"{s.summary} {s.text}", a.decision, a.why)
     if a.decision:
         decision_before(st, a.decision, s.at)
     item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "to": s.to, "summary": s.summary}
+    if a.why:
+        item["why"] = a.why
     if a.decision:
         item["decision"] = a.decision
     lst(cast(Raw, st["reconciled"]), "items").append(item)
@@ -1134,7 +1190,7 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
 # ---------- agents' deadlines ----------
 
 TRACKER = SETTINGS.tracker
-TIMING_CMDS = {"review", "timing", "task", "task-start", "task-done", "task-more", "task-cause", "measure", "track"}
+TIMING_CMDS = {"batch", "review", "timing", "task", "task-start", "task-done", "task-more", "task-cause", "measure", "track"}
 
 
 def timing_raw(st: Raw) -> Raw:
@@ -3190,10 +3246,12 @@ def c_track(st: Raw, a: argparse.Namespace) -> None:
     if isinstance(m, reconcile.Heard) != (a.kind is not None):
         raise Refused("входящее от сессии отмечается с --kind (вид по протоколу или off); исходящее — без него")
     if a.none:
-        none_gate(st, f"{m.summary} {m.text}" if isinstance(m, reconcile.Sent) else m.head, a.decision)
+        none_gate(st, f"{m.summary} {m.text}" if isinstance(m, reconcile.Sent) else m.head, a.decision, a.why)
     else:
         st["nones"] = []
     mark(st, m, a.task)
+    if a.why:
+        lst(timing_raw(st), "marks")[-1]["why"] = a.why
     if a.decision:
         lst(timing_raw(st), "marks")[-1]["decision"] = a.decision
     if a.kind:
@@ -3369,6 +3427,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("ref", nargs="?", help="номер из ctl.py unrecorded или время ЧЧ:ММ[:СС]")
     s.add_argument("--decision", help="id решения, которым оно записано")
     s.add_argument("--none", action="store_true", help="не решение: вопрос, пересылка, объявление")
+    s.add_argument("--why", help="с --none: почему записывать нечего, своя причина у каждого сообщения")
     s.add_argument("--start", help="с какого времени спрашивать (ЧЧ:ММ или ISO); первый запуск")
     s = cmd("owner-cleared", "для Stop-хука: этот текст владельцу проверен owner-say только что; иначе отказ")
     s.add_argument("--file", required=True, help="путь к тексту; /dev/stdin — со входа")
@@ -3516,7 +3575,11 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
     s.add_argument("text", help="его слова дословно: проверок текста для владельца на них нет")
     s.add_argument("--about", help="о чём: предмет, вопрос, на который он отвечал, что из этого следует")
-    s.add_argument("--ask", help="A-N: ответ на этот запрос — о чём берётся из его вопроса")
+    s.add_argument("--ask", help="A-N: ответ на этот запрос — о чём берётся из его вопроса; запрос закрывается")
+    s.add_argument("--read", action="store_true", help="с --ask: подробности запроса прочитаны (нужно, когда они есть)")
+    s.add_argument("--msg", help="его сообщение (номер из unanswered или ЧЧ:ММ): отмечается этим решением")
+    s.add_argument("--slip", help="с --msg: S-N, он указал на промах")
+    s.add_argument("--no-slip", metavar="ПОЧЕМУ", help="с --msg: почему не промах")
     s.add_argument("--session", help="к работе какого агента относится")
     s.add_argument("--area", choices=tuple(AREAS), required=True, help=AREA_HELP)
     s = cmd("reword", "переписать текст решения, пункта для владельца или вехи (время не меняется)")
@@ -3602,12 +3665,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--work", required=True)
     s.add_argument("--measure", required=True)
     cmd("untracked", "что по срокам не внесено: сообщения без отметки, истёкшие оценки, расхождения без причины")
+    s = cmd("batch", "много отметок одной командой: по строке на track, reconcile или owner-reconcile; всё или ничего")
+    s.add_argument("--file", required=True, help="файл со строками команд без «ctl.py»")
     s = cmd("track", "отметить сообщение: ставит или касается задачи T-N, или не задача")
     s.add_argument("ref", help="номер из ctl.py untracked или время ЧЧ:ММ[:СС]")
     s.add_argument("--kind", choices=state_model.PROTO_KEYS, help="вид входящего по протоколу; off — вне протокола")
     s.add_argument("--task")
     s.add_argument("--none", action="store_true")
     s.add_argument("--decision", help="D-N: сообщение без задачи со словами решения записано этим решением")
+    s.add_argument("--why", help="с --none: почему не задача, своя причина у каждого сообщения")
     s = cmd("defer", "отложить работу до условия; печатает W-N", at=True)
     s.add_argument("--what", required=True)
     s.add_argument("--who", required=True, help="сессия, «диспетчер» или «владелец»")
@@ -4112,15 +4178,10 @@ def main(argv: list[str]) -> int:
                 if a.cmd == "show":
                     print(json.dumps(st[a.section] if a.section else st, ensure_ascii=False, indent=1))
                     return 0
-                for f in OWNER_FIELDS:
-                    if (f == "text" and a.cmd == "ruling") or (f == "text" and a.cmd == "reword" and a.kind == "ruling"):
-                        continue   # his words are kept verbatim; «about» carries the checks
-                    v = getattr(a, f, None)
-                    for x in v if isinstance(v, list) else [v]:
-                        for y in x if isinstance(x, list) else [x]:  # --answer Q-N «text» arrives as a pair
-                            plain(y, f)
-                WRITES[a.cmd](st, a)
-                parse_state(st)
+                if a.cmd == "batch":
+                    c_batch(st, a)
+                else:
+                    write_one(st, a)
         except (ParseError, Refused, json.JSONDecodeError) as e:
             print(f"ОТКАЗ: {e}", file=sys.stderr)
             return 2

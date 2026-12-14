@@ -2274,6 +2274,7 @@ def test_owner_ruling_needs_what_it_is_about(tmp_path: Path) -> None:
        "--action", "Ответить", "--blocks", "План", "--reply", "да", "--minutes", "1")
     ok(tmp_path, "ruling", "2. Да, так", "--area", "product", "--ask", "A-1")
     assert load(tmp_path).rulings[1].about == "Отменять ли две устаревшие задачи плана?"
+    assert "уже закрыт" in refused(tmp_path, "close", "A-1")                    # 15 Dec: his answer closed it
     refused(tmp_path, "reword", "ruling", "R-2", "--about", "x")
     ok(tmp_path, "reword", "ruling", "R-2", "--about", "отмена двух устаревших задач плана проверки поиска")
     assert load(tmp_path).rulings[1].text == "2. Да, так"
@@ -3083,3 +3084,38 @@ def test_the_owner_is_never_asked_to_raise_the_limit_cap(tmp_path: Path) -> None
     ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "m.txt"))
     order = next(x for x in (Path(__file__).parents[1] / "ctl.py").read_text().splitlines() if x.startswith("LIMIT_ORDER"))
     assert "вопрос" not in order and "уведомлен" in order                         # the stop notice asks nothing
+
+
+def test_a_batch_marks_many_messages_each_with_its_own_reason(tmp_path: Path) -> None:
+    """15 Dec: one call for many marks; a reason per message replaces the one-minute wait; all or nothing."""
+    seed(tmp_path)
+    ok(tmp_path, "reconcile", "--start", "2000-01-01T00:00+00:00")
+    ok(tmp_path, "timing", "--start", "2000-01-01T00:00+00:00")
+    sent(tmp_path, *((f"Вопрос {k}", 40 - k) for k in range(6)))
+    b = tmp_path / "b.txt"
+    times = [line.split()[1] for line in run(tmp_path, "unrecorded").stdout.splitlines() if line.strip()[:1].isdigit()]
+    assert len(times) == 6
+    b.write_text("".join(f"reconcile {t} --none --why \"вопрос {k}, решения нет\"\n" for k, t in enumerate(times[:5]))
+                 + f"reconcile {times[5]} --none --why \"вопрос 0, решения нет\"\n")
+    assert "строка 6" in refused(tmp_path, "batch", "--file", str(b))          # the same reason twice
+    assert "несверенных: 6" in run(tmp_path, "unrecorded").stdout              # nothing written
+    b.write_text("".join(f"reconcile {t} --none\n" for t in times[:4]))
+    assert "подряд" in refused(tmp_path, "batch", "--file", str(b))            # no reasons: the old limit stands
+    b.write_text("checked\n")
+    assert "только" in refused(tmp_path, "batch", "--file", str(b))
+    b.write_text("".join(f"reconcile {t} --none --why \"вопрос {k}, решения нет\"\n" for k, t in enumerate(times)))
+    ok(tmp_path, "batch", "--file", str(b))
+    assert "несверенных: 0" in run(tmp_path, "unrecorded").stdout
+    assert [x.get("why") for x in state(tmp_path)["reconciled"]["items"]][-1] == "вопрос 5, решения нет"
+
+
+def test_one_word_of_the_owner_is_one_command(tmp_path: Path) -> None:
+    """15 Dec: ruling --msg also marks his message, so owner-reconcile is not called again for it."""
+    owner_ready(tmp_path)
+    told_log(tmp_path, ("said", "Да, делай так", 5))
+    before = run(tmp_path, "unanswered").stdout
+    assert "Да, делай так" in before
+    assert "--msg" in refused(tmp_path, "ruling", "Да, делай так", "--area", "product", "--about", ABOUT, "--no-slip", "согласие")
+    ok(tmp_path, "ruling", "Да, делай так", "--area", "product", "--about", ABOUT, "--msg", "1", "--no-slip", "согласие")
+    assert "Да, делай так" not in run(tmp_path, "unanswered").stdout
+    assert state(tmp_path)["owner_reconciled"]["items"][-1]["handled"] == {"kind": "ruling", "ref": "R-1"}

@@ -1509,9 +1509,11 @@ def _reconciliation(v: object) -> Reconciliation:
     r = _obj(v, "reconciled", {"since", "items"})
 
     def item(x: object, w: str) -> Reconciled:
-        i = _obj(x, w, {"id", "at", "to", "summary"}, {"decision", "changed"})
+        i = _obj(x, w, {"id", "at", "to", "summary"}, {"decision", "changed", "why"})
         if "changed" in i:
             _time(i["changed"], f"{w}.changed")
+        if "why" in i:
+            _str(i["why"], f"{w}.why")
         return Reconciled(_str(i["id"], f"{w}.id"), _time(i["at"], f"{w}.at"), _str(i["to"], f"{w}.to"),
                           i["summary"] if isinstance(i["summary"], str) else _str(i["summary"], f"{w}.summary"),
                           _opt_str(i, "decision", w))
@@ -1686,7 +1688,9 @@ def _timing(v: object) -> Timing:
                        _str(m["measure"], f"{w}.measure"))
 
     def mark(x: object, w: str) -> Mark:
-        m = _obj(x, w, {"id", "at", "kind", "who", "summary"}, {"task", "proto", "decision"})
+        m = _obj(x, w, {"id", "at", "kind", "who", "summary"}, {"task", "proto", "decision", "why"})
+        if "why" in m:
+            _str(m["why"], f"{w}.why")
         if "decision" in m and "task" in m:
             raise ParseError(f"{w}: решение — только у сообщения без задачи")
         return Mark(_str(m["id"], f"{w}.id"), _time(m["at"], f"{w}.at"), _lit(m["kind"], f"{w}.kind", ("sent", "heard")),
