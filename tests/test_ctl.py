@@ -1995,7 +1995,7 @@ def test_at_the_cap_and_not_before_the_tick_says_stop_and_waits_for_who_stopped(
     ok(tmp_path, "tick-accept")
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 30% used'")
     first = run(tmp_path, "tick-open").stdout.splitlines()[0]
-    assert first == "недельный лимит дошёл до предела владельца: останови все сессии; владельцу один вопрос с уведомлением"
+    assert first == "недельный лимит дошёл до предела владельца: останови все сессии; владельцу одно уведомление о стопе, ничего не спрашивая"
     assert "какие сессии остановлены" in refused(tmp_path, "tick-accept")
     assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", "--why", "в обход")    # not bypassable
     refused(tmp_path, "limit-stopped")

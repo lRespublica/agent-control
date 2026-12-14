@@ -112,7 +112,7 @@ ln -s "$PWD/skills/hamster-check" ~/.claude/skills/hamster-check
 ## Тесты
 
 ```sh
-uv run --no-project --with pytest python -m pytest -q tests
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -q -n 2 tests   # два процесса: ~4 мин вместо ~7
 uvx basedpyright        # проверка типов кода программы (область — pyrightconfig.json); её же запускает tests/test_types.py
 ```
 
