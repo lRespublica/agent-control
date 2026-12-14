@@ -3064,3 +3064,22 @@ def test_after_a_compaction_the_slips_are_read_before_speaking_or_deciding(tmp_p
     assert out.startswith("ПРОМАХИ") and "сохранять проход целиком одной командой" in out.split("\n\n")[0]
     ok(tmp_path, *say)
     ok(tmp_path, *dec)
+
+
+def test_the_owner_is_never_asked_to_raise_the_limit_cap(tmp_path: Path) -> None:
+    """14 Dec: «Никогда не спрашивай у меня о повышении лимита, я сам распределю как им лучше пользоваться»."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    ask = ("ask", "--observed", "none", "A-2", "--urgency", "blocking", "--blocks", "работа", "--from", "proj-96",
+           "--action", "Ответить", "--at", ago(5))
+    for bad in ("Назови новый предел.", "Подними предел до 25 %?", "Можно предел выше?", "Нужно ещё 6 пунктов.",
+                "Если поднимешь лимит, успеем.", "Ждать сброса или поднять предел?"):
+        assert "повышении лимита" in refused(tmp_path, *ask, "--what", bad), bad
+        (tmp_path / "m.txt").write_text(bad)
+        assert "повышении лимита" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "m.txt")), bad
+    (tmp_path / "m.txt").write_text("Неделя 17 % при пределе 18 %; к остановке успеет проход форм, отправка — нет.")
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "m.txt"))
+    order = next(x for x in (Path(__file__).parents[1] / "ctl.py").read_text().splitlines() if x.startswith("LIMIT_ORDER"))
+    assert "вопрос" not in order and "уведомлен" in order                         # the stop notice asks nothing

@@ -263,7 +263,19 @@ def whenever_complete(item: Raw) -> None:
                       "владелец должен мочь ответить «да», не раскрывая")
 
 
+LIMIT_RAISE = re.compile(r"(подн\w*|повы[сш]\w*)\W+(\w+\W+){0,3}?(предел|лимит|потол)|предел\w*\W+(\w+\W+){0,2}?выше"
+                         r"|нов\w+\s+предел|нужно\s+ещё\s+\d+\s*(пункт|%)|если\s+(подним|повыс)", re.IGNORECASE)
+NO_RAISE = ("владелец, 14.12: «Никогда не спрашивай у меня о повышении лимита, я сам распределю как им лучше "
+            "пользоваться» — назови замер (процент, ход, когда остановка) и что успеет до неё, без просьбы о пределе")
+
+
+def no_limit_raise(*texts: str | None) -> None:
+    if any(t and LIMIT_RAISE.search(t) for t in texts):
+        raise Refused(NO_RAISE)
+
+
 def c_ask(st: Raw, a: argparse.Namespace) -> None:
+    no_limit_raise(a.what, a.action, a.blocks, a.reply, a.if_not, a.advice, a.caveat)
     item: Raw = {"id": a.id, "what": a.what, "from": a.source, "since": when(a.at), "action": a.action, "state": "open"}
     for f in ("blocks", "reply", "paste_to", "minutes", "if_not", "advice", "observed", "caveat"):
         if getattr(a, f):
@@ -1467,6 +1479,7 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     if not text:
         raise Refused("пустое сообщение")
     now = datetime.now().astimezone()
+    no_limit_raise(text)
     batch_gate(parse_state(st), text, a.batch_run, now, a.tip_is, a.tip_fix)
     fact = told_fact(st, a, now, len(text), text)
     cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
@@ -1596,7 +1609,7 @@ def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
     return [*other_holes(st), *key_holes(st), *later_holes(st, frozenset({"key"}))], out, owner
 
 
-LIMIT_ORDER = "недельный лимит дошёл до предела владельца: останови все сессии; владельцу один вопрос с уведомлением"
+LIMIT_ORDER = "недельный лимит дошёл до предела владельца: останови все сессии; владельцу одно уведомление о стопе, ничего не спрашивая"
 
 
 def at_cap() -> dict[str, int] | None:
