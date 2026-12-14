@@ -517,9 +517,27 @@ def test_an_open_ask_not_confirmed_since_the_last_check_blocks_checked(tmp_path:
 
 # ---------- agents' deadlines ----------
 
+_PIN: list[datetime] = []   # one clock per test: a record written and a time named later fall in the same minute
+
+
+@pytest.fixture(autouse=True)
+def _pin_clock() -> None:
+    _PIN[:] = [datetime.now().astimezone()]
+
+
+def clock() -> datetime:
+    return _PIN[0] if _PIN else datetime.now().astimezone()
+
+
+def pin_now() -> datetime:
+    """A record written now: later named times (ago, at_hm) count from this same instant."""
+    _PIN[:] = [datetime.now().astimezone()]
+    return _PIN[0]
+
+
 def ago(minutes: int) -> str:
-    from datetime import datetime, timedelta
-    return (datetime.now().astimezone() - timedelta(minutes=minutes)).isoformat(timespec="minutes")
+    from datetime import timedelta
+    return (clock() - timedelta(minutes=minutes)).isoformat(timespec="minutes")
 
 
 def timing_ready(tmp: Path) -> None:
@@ -616,7 +634,7 @@ def heard(tmp: Path, *msgs: tuple[str, str, int]) -> None:
     from datetime import datetime, timedelta, timezone
     lines = []
     for i, (who, body, ago_) in enumerate(msgs):
-        ts = (datetime.now(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")
+        ts = (pin_now().astimezone(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")
         lines.append(json.dumps({"type": "user", "uuid": f"p-{i}", "timestamp": ts, "origin": {
             "kind": "peer", "name": who, "msg_id": f"m-{i}", "body": body},
             "message": {"role": "user", "content": "<cross-session-message>"}}, ensure_ascii=False))
@@ -2443,7 +2461,7 @@ def told_log(tmp: Path, *entries: tuple[str, str, int]) -> None:
     from datetime import datetime, timedelta, timezone
     lines = []
     for i, (kind, text, ago_) in enumerate(entries):
-        ts = (datetime.now(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")
+        ts = (pin_now().astimezone(timezone.utc) - timedelta(minutes=ago_)).isoformat().replace("+00:00", "Z")
         if kind == "heard":                                  # a session's message to the dispatcher: "who|body"
             who, body = text.split("|", 1)
             lines.append(json.dumps({"type": "user", "uuid": f"p-{i}", "timestamp": ts, "origin": {
@@ -2624,8 +2642,8 @@ def test_a_kind_of_message_to_the_owner_rests_on_a_fact(tmp_path: Path) -> None:
 
 
 def at_hm(minutes_ago: int) -> str:
-    from datetime import datetime, timedelta
-    return f"{datetime.now().astimezone() - timedelta(minutes=minutes_ago):%H:%M}"
+    from datetime import timedelta
+    return f"{clock() - timedelta(minutes=minutes_ago):%H:%M}"
 
 
 def test_a_long_run_stops_or_is_vouched_for_when_a_finding_comes(tmp_path: Path) -> None:
