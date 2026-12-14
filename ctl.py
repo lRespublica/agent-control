@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import fcntl
 import json
@@ -855,6 +857,12 @@ def slips_block(s: State, now: datetime) -> str:
 def dispatcher_found(st: Raw) -> reconcile.Found:
     """Everything the parsers need from the listed record files, reading only what was added since the last call."""
     files = dispatcher_files(st)
+    try:   # every file already read in this call and unchanged since: the cache file is not opened again
+        keys = [(str(f), (s := f.stat()).st_ino, s.st_size, s.st_mtime_ns) for f in files]
+        if keys and all(k in _found for k in keys):
+            return sum((_found[k] for k in keys), reconcile.Found())
+    except OSError:
+        pass
     try:
         cache = cast(dict[str, Raw], json.loads(FOUND_CACHE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -1537,9 +1545,30 @@ def c_owner_say(st: Raw, a: argparse.Namespace) -> None:
     now = datetime.now().astimezone()
     no_limit_raise(text)
     batch_gate(parse_state(st), text, a.batch_run, now, a.tip_is, a.tip_fix)
-    fact = told_fact(st, a, now, len(text), text)
+    if a.try_kinds:
+        for k, why in kinds_now(st, a, now, text):
+            print(f"{k}: " + ("пройдёт" if why is None else f"нет — {why}"))
+        return
+    try:
+        fact = told_fact(st, a, now, len(text), text)
+    except Refused as e:
+        ok_ = [k for k, why in kinds_now(st, a, now, text) if why is None and k != a.kind]
+        raise Refused(f"{e}; этот текст сейчас пройдёт как: " + (", ".join(f"--kind {k}" for k in ok_) if ok_ else
+                      "ни один вид без других флагов (все: --try-kinds)")) from None
     cast(list[Raw], raw.setdefault("allowed", [])).append({"id": text_print(text), "at": now.isoformat(timespec="seconds"), **fact})
     print(text)
+
+
+def kinds_now(st: Raw, a: argparse.Namespace, now: datetime, text: str) -> list[tuple[str, str | None]]:
+    """Each kind this text would pass as now, with the flags given; checked on a copy, nothing kept."""
+    out: list[tuple[str, str | None]] = []
+    for k in (x for x in TOLD_FLAGS if x != "slip"):
+        try:
+            told_fact(copy.deepcopy(st), argparse.Namespace(**{**vars(a), "kind": k}), now, len(text), text)
+            out.append((k, None))
+        except Refused as e:
+            out.append((k, str(e)))
+    return out
 
 
 CLEARED_FOR = timedelta(minutes=15)   # owner-say prints the text, the reply follows within the same turn
@@ -2538,6 +2567,9 @@ def c_seen(st: Raw, a: argparse.Namespace) -> None:
     see_limit(st)
 
 
+RED_WORKERS = 4   # parallel watcher calls in red: GitHub's rate, not the host, is the limit
+
+
 def c_red(st: Raw, a: argparse.Namespace) -> None:
     """Ask the shared watcher about every open work of the account, one after another; whose each is — by its branch."""
     whose = {git(s.code.path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(): s.name
@@ -2552,13 +2584,18 @@ def c_red(st: Raw, a: argparse.Namespace) -> None:
         listed = None
     if listed is None:
         print("служба не ответила: состояние работ неизвестно, публикацию это не держит")
-    for x in sorted(listed or [], key=lambda x: cast(int, x["number"])):
-        n = cast(int, x["number"])
+    def watch(n: int) -> tuple[int, str]:
         try:
             w = subprocess.run([sys.executable, PR_WATCH, str(n), "--once"], cwd=REPO, capture_output=True, text=True, timeout=180)
-            code, reason = w.returncode, redchecks.short((w.stdout.strip().splitlines() or ["?"])[-1])
+            return w.returncode, redchecks.short((w.stdout.strip().splitlines() or ["?"])[-1])
         except (OSError, subprocess.TimeoutExpired):
-            code, reason = 2, "наблюдатель не ответил"
+            return 2, "наблюдатель не ответил"
+
+    rows = sorted(listed or [], key=lambda x: cast(int, x["number"]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=RED_WORKERS) as pool:   # each waits on the network, not the CPU
+        seen = list(pool.map(watch, [cast(int, x["number"]) for x in rows]))
+    for x, (code, reason) in zip(rows, seen):
+        n = cast(int, x["number"])
         was = old.get(n) or {}
         same = was.get("code") == code and was.get("reason") == reason
         fact: Raw = {"pr": n, "code": code, "reason": reason, "since": was["since"] if same else now,
@@ -3483,6 +3520,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--start", help="ЧЧ:ММ или ISO: с этого времени непроверенное сообщение — лишнее (один раз)")
     s.add_argument("--kind", choices=tuple(k for k in TOLD_FLAGS if k != "slip"))
     s.add_argument("--file", help="файл с текстом сообщения, ровно как уйдёт")
+    s.add_argument("--try-kinds", action="store_true", help="только показать, каким видом текст пройдёт сейчас; ничего не пишет")
     s.add_argument("--ask", help="A-N (с --kind new-ask)")
     s.add_argument("--pr", type=int, help="N (с --kind merged)")
     s.add_argument("--msg", help="ЧЧ:ММ сообщения сессии вида стоп (с --kind stopped)")

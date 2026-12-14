@@ -3119,3 +3119,18 @@ def test_one_word_of_the_owner_is_one_command(tmp_path: Path) -> None:
     ok(tmp_path, "ruling", "Да, делай так", "--area", "product", "--about", ABOUT, "--msg", "1", "--no-slip", "согласие")
     assert "Да, делай так" not in run(tmp_path, "unanswered").stdout
     assert state(tmp_path)["owner_reconciled"]["items"][-1]["handled"] == {"kind": "ruling", "ref": "R-1"}
+
+
+def test_a_refused_owner_message_names_the_kind_it_would_pass_as(tmp_path: Path) -> None:
+    """15 Dec: the dispatcher learnt the right kind only by trying; the refusal and --try-kinds now say it."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("spoke", "Ответ дан", 50))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "m.txt").write_text("Нового нет.")
+    err = refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "m.txt"))
+    assert "ничего не писал" in err and "пройдёт как: --kind silence" in err
+    before = state(tmp_path)
+    out = run(tmp_path, "owner-say", "--try-kinds", "--file", str(tmp_path / "m.txt")).stdout
+    assert "silence: пройдёт" in out and "answer: нет — " in out
+    assert state(tmp_path).get("owner_told") == before.get("owner_told")             # nothing written
