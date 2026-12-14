@@ -26,7 +26,10 @@ def test_usage_now_prints_the_weekly_all_models_percent_or_fails_empty(tmp_path:
     out = tmp_path / "usage.txt"
     out.write_text("Current session: 3% used\nCurrent week (all models): 42% used · resets Fri\nCurrent week (Fable): 9% used\n")
     got = ctl("usage-now", CONTROL_USAGE_CMD=f"cat {out}")
-    assert (got.returncode, got.stdout) == (0, "42\n")
+    assert (got.returncode, got.stdout.splitlines()[0]) == (0, "42")
+    fable = ctl("usage-now", CONTROL_USAGE_CMD=f"cat {out}", CONTROL_LIMIT_COUNTER="Fable")   # 15 Dec: the cap is Fable's
+    assert fable.stdout.splitlines() == ["9", "предел считается по week (Fable): 9 %; все модели: 42 %"]
+    assert ctl("usage-now", CONTROL_USAGE_CMD=f"cat {out}", CONTROL_LIMIT_COUNTER="fable").returncode != 0   # closed set
     none = ctl("usage-now", CONTROL_USAGE_CMD="true")
     assert none.returncode != 0 and none.stdout == ""
 

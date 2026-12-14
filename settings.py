@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass
+from typing import Literal, get_args
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -49,6 +50,9 @@ _OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL", "key_bu
 _LISTS = {"stand_vms", "gated"}
 _INTS: dict[str, str] = {"limit_cap": "CONTROL_LIMIT_CAP"}   # optional whole percents, 1..100
 _TABLES = {"features", "model_factors"}
+LimitCounter = Literal["Fable", "all models"]
+LIMIT_COUNTERS: tuple[LimitCounter, ...] = get_args(LimitCounter)   # the «Current week (…)» line the cap is compared with
+_CHOICES: dict[str, tuple[str, LimitCounter]] = {"limit_counter": ("CONTROL_LIMIT_COUNTER", "all models")}   # key → (env, default)
 
 
 @dataclass(frozen=True)
@@ -78,13 +82,14 @@ class Settings:
     features: Mapping[str, str]   # product features reports are written on: key → name the owner reads; «other» always
     gated: frozenset[str]         # features whose work is marked merged only after the owner approved a report on it
     limit_cap: int | None         # the owner's cap on the weekly limit, %: the limit watcher and the tick's stop order read it
+    limit_counter: LimitCounter   # which weekly counter the cap is compared with
     model_factors: Mapping[str, float]   # model name part → how much faster than the baseline it spends the common limit
 
 
 def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
     """The file's table plus the environment, into Settings; anything unknown or mistyped is refused."""
-    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - set(_OPTIONAL_TEXTS) - _LISTS - _TABLES - set(_INTS):
-        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_OPTIONAL_TEXTS, *_LISTS, *_TABLES, *_INTS})}")
+    if unknown := set(raw) - set(_PATHS) - set(_TEXTS) - set(_OPTIONAL_TEXTS) - _LISTS - _TABLES - set(_INTS) - set(_CHOICES):
+        raise SettingsError(f"{FILE}: незнакомые ключи {sorted(unknown)}; допустимы {sorted({*_PATHS, *_TEXTS, *_OPTIONAL_TEXTS, *_LISTS, *_TABLES, *_INTS, *_CHOICES})}")
 
     def text(k: str, var: str) -> str | None:
         v = env.get(var, raw.get(k))
@@ -121,6 +126,14 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
             raise SettingsError(f"{FILE}: {k} — целое от 1 до 100, получено {v!r}")
         return v
 
+    def counter() -> LimitCounter:
+        var, default = _CHOICES["limit_counter"]
+        v = env.get(var, raw.get("limit_counter", default))
+        for c in LIMIT_COUNTERS:
+            if v == c:
+                return c
+        raise SettingsError(f"{FILE}: limit_counter — одно из {list(LIMIT_COUNTERS)}, получено {v!r}")
+
     def path(k: str) -> Path:
         p = paths[k]
         assert p is not None, k   # every key with a default file name has a path
@@ -139,7 +152,7 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
                     publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]),
                     key_budget_cmd=text("key_budget_cmd", _OPTIONAL_TEXTS["key_budget_cmd"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
                     gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}),
-                    limit_cap=percent("limit_cap"))
+                    limit_cap=percent("limit_cap"), limit_counter=counter())
 
 
 def load() -> Settings:

@@ -38,7 +38,7 @@ LIMIT_WATCH = re.compile(r"(limit-watch\.sh)(\s+\d+)?\s*$")
 def watcher_line(w: Watcher, cap: int | None) -> str:
     """The limit watcher takes the owner's cap from settings; its stored threshold goes stale when he moves it."""
     if cap is not None and LIMIT_WATCH.search(w.cmd):
-        return (f"- {w.name}: стоп всех сессий при {cap} % недельного лимита (предел владельца, limit_cap в настройках)"
+        return (f"- {w.name}: стоп всех сессий при {cap} % недельного лимита {SETTINGS.limit_counter} (предел владельца, limit_cap и limit_counter в настройках)"
                 f"\n    {LIMIT_WATCH.sub(rf'\g<1> {cap}', w.cmd)}")
     return f"- {w.name}: {w.why}\n    {w.cmd}"
 

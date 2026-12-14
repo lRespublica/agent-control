@@ -1697,14 +1697,20 @@ def tick_left(st: Raw) -> tuple[list[str], list[str], list[str]]:
 LIMIT_ORDER = "недельный лимит дошёл до предела владельца: останови все сессии; владельцу одно уведомление о стопе, ничего не спрашивая"
 
 
+CAP_UNREAD = "‼ счётчик предела не прочитан: предел не проверен в этом тике — ctl.py usage-now"
+
+
 def at_cap() -> dict[str, int] | None:
-    """The weekly percent and the cap once the percent reached the cap in settings; None without a cap or a reading."""
+    """The weekly percent and the cap once the percent reached the cap in settings; None below it or without a cap.
+    An unread counter is said aloud, never taken as «below the cap»."""
     cap = SETTINGS.limit_cap
     if cap is None:
         return None
-    week = [c["pct"] for c in usage.read_counter() if "all models" in str(c["window"])]
-    pct = week[0] if week else None
-    return {"pct": pct, "cap": cap} if isinstance(pct, int) and pct >= cap else None
+    pct = usage.week_pct(usage.read_counter(), SETTINGS.limit_counter)
+    if pct is None:
+        print(CAP_UNREAD)
+        return None
+    return {"pct": pct, "cap": cap} if pct >= cap else None
 
 
 def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
@@ -2549,8 +2555,8 @@ def see_limit(st: Raw) -> None:
     if lt is None:
         return
     now = datetime.now().astimezone()
-    pts = [(datetime.fromisoformat(cast(str, r["at"])), c["pct"]) for r in usage.records("sample")
-           for c in cast(list[dict[str, object]], r.get("counters") or []) if c.get("window") == "week (all models)"]
+    pts = [(datetime.fromisoformat(cast(str, r["at"])), usage.week_pct(cast(list[Raw], r.get("counters") or []),
+                                                                       SETTINGS.limit_counter)) for r in usage.records("sample")]
     for d in lt.items:
         if d.closed is None and d.when == "limit" and deferred.met_at(d, lt, now) is None:
             hit = sorted(t for t, p in pts if t >= (d.moved or d.at) and isinstance(p, int) and p >= int(d.text))
@@ -2713,7 +2719,7 @@ def day_numbers(st: State, start: datetime) -> dict[str, object]:
     steps = [s_ for t in (tm.tasks if tm else ()) for s_ in t.steps if s_.done is not None and start <= s_.done < end]
     pts = [(datetime.fromisoformat(str(r["at"])), c["pct"]) for r in usage.records("sample")
            if start <= datetime.fromisoformat(str(r["at"])) < end
-           for c in cast(list[Raw], r.get("counters") or []) if c.get("window") == "week (all models)"]
+           for c in cast(list[Raw], r.get("counters") or []) if c.get("window") == usage.window("all models")]
     return {"start": start, "end": end, "wakes": wakes, "disp": disp, "marks": marks, "replies": replies,
             "steps": len(steps), "milestones": sum(start <= m.at < end for m in st.milestones),
             "growth": measure.growth(cast(list[tuple[datetime, int]], pts))}
@@ -2883,7 +2889,7 @@ def usage_report(st: State, hours: int) -> str:
         out.append(f"  {r['id']} {r['session']}: {r['estimate_min']} / {cast(Raw, r['declared'])['minutes']} / "
                    f"{m.get('work_min')}+{m.get('wait_min')}+{m.get('idle_min')}; {w:.2f} млн; привязка: {r['binding']}")
     samples = usage.records("sample")
-    speed = usage.pct_per_hour(usage.records("sample"), "week (all models)")
+    speed = usage.pct_per_hour(usage.records("sample"), usage.window("all models"))
     out += ["", "Скорость общего счётчика между двумя последними замерами, где он вырос: "
             + (f"{speed} % в час" if speed is not None else "замеров мало")]
     out += ["", "Цена одного процента между соседними замерами (вес, млн; только где счётчик вырос):"]
@@ -3810,7 +3816,7 @@ def parser() -> argparse.ArgumentParser:
     cmd("dispatcher-scratch", "папка выгрузки страницы в блокноте нынешней сессии диспетчера")
     s = cmd("setting", "напечатать значение настройки для скриптов сторожей; не задана — пусто")
     s.add_argument("key")
-    cmd("usage-now", "процент недельного лимита всех моделей, голым числом, без записи; не прочитан — отказ")
+    cmd("usage-now", "процент счётчика предела (limit_counter) голым числом первой строкой, затем оба; без записи")
     cmd("seen", "что инструмент видит сам: слитые работы по номеру и свободный стенд по арендам машин (vm_tool в настройках)")
     cmd("red", "спросить общего наблюдателя о каждой открытой работе: где кто-то должен действовать сейчас")
     s = cmd("red-told", "сессии сказано, что её работа стоит и почему")
@@ -3995,12 +4001,15 @@ def main(argv: list[str]) -> int:
     a = parser().parse_args(argv)
     if a.cmd == "setting":   # neither reads the state: a watcher asks every few minutes and needs no lock
         return print_setting(a.key)
-    if a.cmd == "usage-now":
-        week = [c["pct"] for c in usage.read_counter() if "all models" in str(c["window"])]
-        if not week:
-            print("счётчик не ответил или его вывод не разобран", file=sys.stderr)
+    if a.cmd == "usage-now":   # first line: the cap's counter alone, for watchers; then both, named
+        cs = usage.read_counter()
+        cap_pct, all_pct = usage.week_pct(cs, SETTINGS.limit_counter), usage.week_pct(cs, "all models")
+        if cap_pct is None:
+            print(f"счётчик не ответил или в нём нет «{usage.window(SETTINGS.limit_counter)}»", file=sys.stderr)
             return 2
-        print(week[0])
+        print(cap_pct)
+        print(f"предел считается по {usage.window(SETTINGS.limit_counter)}: {cap_pct} %; все модели: "
+              + (f"{all_pct} %" if all_pct is not None else "нет"))
         return 0
     STATE.parent.mkdir(parents=True, exist_ok=True)
     pre = load() if a.cmd in READ_ONLY or (a.cmd == "board" and not a.read) else None

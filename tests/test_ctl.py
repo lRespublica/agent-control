@@ -2024,6 +2024,14 @@ def test_at_the_cap_and_not_before_the_tick_says_stop_and_waits_for_who_stopped(
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")
     assert "останови" not in run(tmp_path, "tick-open").stdout                     # no cap in settings: no order
     assert run(tmp_path, "setting", "limit_cap").stdout == ""
+    monkeypatch.setenv("CONTROL_LIMIT_CAP", "95")                                   # 15 Dec: «Лимит -- 95% у fable»
+    monkeypatch.setenv("CONTROL_LIMIT_COUNTER", "Fable")
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "printf 'Current week (all models): 97%% used\\nCurrent week (Fable): 21%% used\\n'")
+    assert "останови" not in run(tmp_path, "tick-open").stdout                     # all models over, Fable under: no order
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "printf 'Current week (all models): 60%% used\\nCurrent week (Fable): 95%% used\\n'")
+    assert "останови" in run(tmp_path, "tick-open").stdout
+    monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")   # no Fable line: said aloud
+    assert "счётчик предела не прочитан" in run(tmp_path, "tick-open").stdout
 
 
 def test_a_tick_is_accepted_only_when_nothing_is_left_unentered(tmp_path: Path) -> None:

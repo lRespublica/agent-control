@@ -5,7 +5,7 @@ A long collection: raw samples and per-task rows go to an append-only log, so th
 
 from __future__ import annotations
 
-from settings import S as SETTINGS
+from settings import S as SETTINGS, LimitCounter
 import json
 import os
 import re
@@ -26,6 +26,15 @@ KINDS = tuple(WEIGHTS)
 # How much faster a model spends the common weekly limit than the baseline, from settings; a measurement, not a truth.
 # Not a truth: recount with `ctl.py usage-factor`. A model not listed counts 1.
 MODEL_FACTOR: Mapping[str, float] = SETTINGS.model_factors
+def window(counter: LimitCounter) -> str:
+    """The counter's own line name: «Current week (Fable)» is read as «week (Fable)»."""
+    return f"week ({counter})"
+
+
+def week_pct(counters: Sequence[Mapping[str, object]], counter: LimitCounter) -> int | None:
+    """The weekly percent of one counter from the counter's lines or a sample; None when it is not there."""
+    pct = next((c.get("pct") for c in counters if c.get("window") == window(counter)), None)
+    return pct if isinstance(pct, int) else None
 FABLE_SHARE = 0.5   # the plan's own Fable weekly limit is half the common one
 WORK = timedelta(minutes=5)    # 98.6 % of pauses between a session's answers are shorter
 IDLE = timedelta(minutes=60)   # the cache lives an hour: a longer pause is a cold wake-up
@@ -98,8 +107,8 @@ def measure_factor(ivs: Sequence[Interval]) -> tuple[float, int] | None:
     d_all = d_fab = w_fab = w_rest = 0.0
     n = 0
     for iv in ivs:
-        pa, pb = iv.before.get("week (all models)"), iv.after.get("week (all models)")
-        fa, fb = iv.before.get("week (Fable)"), iv.after.get("week (Fable)")
+        pa, pb = iv.before.get(window("all models")), iv.after.get(window("all models"))
+        fa, fb = iv.before.get(window("Fable")), iv.after.get(window("Fable"))
         if pa is None or pb is None or fa is None or fb is None or pb < pa or fb < fa:
             continue
         n += 1
