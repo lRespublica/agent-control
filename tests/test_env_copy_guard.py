@@ -24,6 +24,7 @@ REFUSED = [
     "cp webapp/.env.example webapp/.env",
     "cd webapp && cp .env.example .env",
     "sed 's/a/b/' webapp/.env.example > webapp/.env",
+    "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=x/' webapp/.env > ./webapp/.env",
     "sed 's/POSTGRES_DB/POSTGRES_DB/' webapp/.env.example > webapp/.env",
     "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=/' webapp/.env.example > webapp/.env",
     "sed 's/a/b/' webapp/.env.example > webapp/.env  # POSTGRES_DB",
@@ -40,6 +41,8 @@ REFUSED = [
 ]
 ALLOWED = [
     "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt1/' webapp/.env.example > webapp/.env",
+    "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt3/' ../a/webapp/.env > webapp/.env",
+    "cd webapp && sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt4/' ../../a/webapp/.env > .env",
     "sed -i 's/a/b/' webapp/.env",
     "sed 's|^POSTGRES_DB=.*|POSTGRES_DB=wt1|; s|x|y|' webapp/.env.example > webapp/.env",
     "cd webapp && sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt2/' .env.example > .env",
@@ -66,6 +69,12 @@ def test_a_webapp_env_copied_from_elsewhere_is_refused(command: str) -> None:
 @pytest.mark.parametrize("command", ALLOWED)
 def test_sed_from_the_example_reading_and_other_commands_pass(command: str) -> None:
     assert run(command).returncode == 0
+
+
+def test_the_example_in_the_refusal_passes() -> None:
+    sys.path.insert(0, str(HOOK.parent))
+    import env_copy_guard
+    assert run(env_copy_guard.EXAMPLE).returncode == 0
 
 
 def test_an_unreadable_event_passes() -> None:

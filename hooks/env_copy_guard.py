@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (Bash): a */webapp/.env is made only by sed from .env.example that renames POSTGRES_DB.
+"""PreToolUse hook (Bash): a */webapp/.env is made only by sed that gives it its own POSTGRES_DB.
 
 17 Dec: a session copied webapp/.env out of another session's worktree, so it ran on that worktree's database.
 Exit 2 with the reason on stderr refuses the command; an unreadable event passes (the hook never breaks Bash).
@@ -7,6 +7,7 @@ Exit 2 with the reason on stderr refuses the command; an unreadable event passes
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -22,8 +23,10 @@ WRITES = frozenset({">", ">>", "&>", "&>>", ">|"})
 DUPS = frozenset({">&", "<&", "<", "<<", "<<<"})
 DB_KEY = "POSTGRES_DB"   # the template's shared database: a worktree's copy renames it
 RENAMES_DB = re.compile(rf"s(?P<d>[^\w\s])\^?{DB_KEY}=(?:(?!(?P=d)).)*(?P=d){DB_KEY}=(?:(?!(?P=d)).)+(?P=d)")
-REASON = ("webapp/.env не копируют — ни из другой рабочей копии, ни из образца как есть: у копии должна быть своя база. "
-          f"Делай так: sed 's/^{DB_KEY}=.*/{DB_KEY}=<своя>/' webapp/.env.example > webapp/.env")
+TEMPLATE = ".env.example"
+EXAMPLE = f"sed 's/^{DB_KEY}=.*/{DB_KEY}=wt_my_branch/' ../other-worktree/webapp/.env > webapp/.env"
+REASON = ("webapp/.env не копируют как есть — у копии должна быть своя база. Адрес и пароль можно взять из другой "
+          f"рабочей копии, но имя базы замени: {EXAMPLE} (или из webapp/{TEMPLATE})")
 
 
 def _tokens(command: str) -> list[str]:
@@ -50,7 +53,7 @@ def _is_env(path: str, in_webapp: bool) -> bool:
 
 
 def _is_template(path: str) -> bool:
-    return path.endswith(".env.example")
+    return path.endswith(TEMPLATE)
 
 
 def _is_webapp_dir(path: str, in_webapp: bool) -> bool:
@@ -88,8 +91,9 @@ def refusal(command: str, cwd: str = "") -> str | None:
             if inner:
                 return inner
         if any(_is_env(t, in_webapp) for t in targets) and not (
-                verb == "sed" and any(_is_template(w) for w in args) and any(RENAMES_DB.search(w) for w in args)
-                and not any(_is_env(w, in_webapp) for w in args)):
+                verb == "sed" and any(RENAMES_DB.search(w) for w in args)
+                and any(_is_template(w) or _is_env(w, in_webapp) for w in args)
+                and not {os.path.normpath(w) for w in args} & {os.path.normpath(t) for t in targets}):   # > empties it first
             return REASON
         if verb in COPIERS and args:
             dest, sources = args[-1], args[:-1]
