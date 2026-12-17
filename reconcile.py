@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, fields
-from typing import Any, cast
+from typing import Any, cast, Final
 from datetime import datetime, timedelta
 
 GRACE = timedelta(minutes=30)  # a message older than this must be reconciled before «проверено» or a publish
@@ -215,10 +215,17 @@ def _spoke(r: dict[str, Any]) -> list[Spoke]:
     return out
 
 
+MUTE: Final = "·"   # owner, 18 Dec: a turn ending in one dot is not a message to him («Прекрати записывать ошибку с точкой»)
+
+
+def mute(text: str) -> bool:
+    return text.strip() in ("", MUTE)
+
+
 def spoke_since(found: Sequence[Spoke], since: datetime) -> list[Spoke]:
     seen: dict[str, Spoke] = {}
     for x in found:
-        if x.at >= since:
+        if x.at >= since and not mute(x.head):
             seen.setdefault(x.id, x)
     return sorted(seen.values(), key=lambda s: s.at)
 

@@ -2726,8 +2726,8 @@ def test_a_message_to_the_owner_is_checked_before_it_is_sent(tmp_path: Path) -> 
     assert "До правила" in r.stdout and "Влито" not in r.stdout and "Пересказ" not in r.stdout
     assert run(tmp_path, "rulings").stdout.startswith("лишних сообщений владельцу за сутки: 1")   # any call
     told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
-             ("spoke", "Влито: работа 7.", 0), ("spoke", "Влито: работа 7.", 0))
-    assert run(tmp_path, "owner-untold").stdout.startswith("лишних сообщений владельцу за сутки: 1")  # a print serves once
+             ("spoke", "Влито: работа 7.", 0), ("spoke", "Влито: работа 7.", 0), ("spoke", "·", 0))
+    assert run(tmp_path, "owner-untold").stdout.startswith("лишних сообщений владельцу за сутки: 1")  # once; a dot is not one
 
 
 def test_messages_are_not_reconciled_in_a_batch(tmp_path: Path) -> None:
@@ -2910,6 +2910,8 @@ def test_a_reply_not_started_by_the_owner_is_cleared_only_by_a_checked_message(t
     ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
     ok(tmp_path, "owner-cleared", "--file", str(tmp_path / "a.txt"))
     assert "не проверено" in refused(tmp_path, "owner-cleared", "--file", str(tmp_path / "n.txt"))     # short, still surplus
+    (tmp_path / "d.txt").write_text("·\n")
+    ok(tmp_path, "owner-cleared", "--file", str(tmp_path / "d.txt"))                           # one dot: no message, no slip
     st = state(tmp_path)
     st["owner_told"]["allowed"][-1]["at"] = "2000-01-01T00:00:00+00:00"
     (tmp_path / "state.json").write_text(json.dumps(st))

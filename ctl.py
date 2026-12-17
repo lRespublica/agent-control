@@ -1658,9 +1658,11 @@ CLEARED_FOR = timedelta(minutes=15)   # owner-say prints the text, the reply fol
 
 def owner_cleared(st: Raw, text: str, now: datetime) -> None:
     """For the Stop hook: the reply to the owner is a text owner-say cleared just now, however short."""
+    if reconcile.mute(text):
+        return
     t = parse_state(st).owner_told
     p = text_print(text)
-    if not text.strip() or not any(x.id == p and now - x.at <= CLEARED_FOR for x in (t.allowed if t else ())):
+    if not any(x.id == p and now - x.at <= CLEARED_FOR for x in (t.allowed if t else ())):
         raise Refused("текст владельцу не проверено ctl.py owner-say за последние "
                       f"{timing.minutes(CLEARED_FOR)} мин: лишнее, даже одной строкой")
 

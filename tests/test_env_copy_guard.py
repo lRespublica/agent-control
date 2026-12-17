@@ -13,7 +13,7 @@ HOOK = Path(__file__).resolve().parent.parent / "hooks" / "env_copy_guard.py"
 REFUSED = [
     "cp ../other/webapp/.env webapp/.env",
     "cp webapp/.env.example ../a/webapp/.env webapp/.env",
-    "cp -p /home/x/.worktrees/a/webapp/.env /home/x/.worktrees/b/webapp/",
+    "cp -p /srv/w/.worktrees/a/webapp/.env /srv/w/.worktrees/b/webapp/",
     "install -m600 ../a/webapp/.env webapp/.env",
     "rsync -a ../a/webapp/.env ./webapp/.env",
     "cat ../a/webapp/.env > webapp/.env",
