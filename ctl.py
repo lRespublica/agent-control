@@ -272,10 +272,16 @@ NO_RAISE = ("владелец, 14.12: «Никогда не спрашивай �
             "пользоваться» — назови замер (процент, ход, когда остановка) и что успеет до неё, без просьбы о пределе")
 
 
-NOT = r"(?<!\bне )(?<!\bНе )"   # «не продолжай», «не экономь» say the opposite
-RESUME = re.compile(NOT + r"\b(продолжа(й|йте|ем|ть)|продолжи(те)?\b|возобнов\w*|снят[оаы]?\b)", re.IGNORECASE)
-STOP_AT = re.compile(NOT + r"\b(останов\w*|стоп\w*|прекрат\w*)\W+(?:\w+\W+){0,3}?(\d{1,3})\s*%", re.IGNORECASE)
-SPARE = re.compile(NOT + r"\b(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
+RESUME = re.compile(r"\b(продолжа(й|йте|ем|ть)|продолжи(те)?\b|возобнов\w*|снят[оаы]?\b)", re.IGNORECASE)
+STOP_AT = re.compile(r"\b(остан(?:ов|авл)\w*|стоп\w*|прекрат\w*|stop\w*)\W+(?:\w+\W+){0,3}?(?:на|при|at|on)\s+(\d{1,3})\s*%",
+                     re.IGNORECASE)   # a threshold names where to stop («на 35 %»); a bare reading («Fable 73 %») is not one
+SPARE = re.compile(r"\b(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
+NEGATED = re.compile(r"(?<!\w)(не|not|never|нельзя|don't)\W+$", re.IGNORECASE)   # right before: «не продолжай», «do not stop»
+
+
+def unnegated(pattern: re.Pattern[str], text: str) -> list[re.Match[str]]:
+    """Matches not cancelled by a negation directly before them; «не экономь, остановись на 35 %» keeps the second."""
+    return [m for m in pattern.finditer(text) if not NEGATED.search(text[:m.start()])]
 
 
 def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
@@ -283,12 +289,12 @@ def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
     pauses = s.later.pause if s.later else ()
     stops = [x for x in (s.work_stopped, *(p.at for p in pauses if p.on)) if x and x < at]
     words = [*(r.at for r in s.rulings), *(p.at for p in pauses if not p.on)]   # a ruling, or his lift of the pause
-    if stops and RESUME.search(text) and not any(max(stops) < w <= at for w in words):
+    if stops and unnegated(RESUME, text) and not any(max(stops) < w <= at for w in words):
         raise Refused(f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
                       "прямому слову, записанному позже (ctl.py ruling …)")
-    if cap is not None and (low := [int(m.group(2)) for m in STOP_AT.finditer(text) if int(m.group(2)) < cap]):
+    if cap is not None and (low := [n for m in unnegated(STOP_AT, text) if (n := int(m.group(2))) < cap]):
         raise Refused(f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера")
-    if SPARE.search(text):
+    if unnegated(SPARE, text):
         raise Refused("просьба беречь расход: владелец не велел экономить — единственная остановка на его пределе")
 
 

@@ -3214,9 +3214,13 @@ def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_lat
     ok(tmp_path, "pause", "on", "--said", "стой", "--at", ago(60))
     sent(tmp_path, ("Продолжай работу", 12), ("Остановись на 35 % лимита", 11), ("Береги расход лимита", 10),
          ("Остановись на 40 %", 9), ("Не продолжай, жди", 8), ("Недельный лимит 30 %, работай", 7),
-         ("Не экономь расход лимита", 6), ("Продолжительность прогона 20 мин", 5))
+         ("Не экономь расход лимита", 6), ("Продолжительность прогона 20 мин", 5),
+         ("Не останавливайся раньше слова «стоп» — Fable 33 % при пределе 40", 4), ("Do not stop at 30 %, go on", 3),
+         ("Остановка близко: Fable 33 % сейчас", 2),
+         ("Не экономь, останавливайся на 30 %", 1))
     rec = lambda why, *x: ("reconcile", "1", "--none", "--why", why, *x)  # noqa: E731
     assert "35 %" in refused(tmp_path, "reconcile", "2", "--none", "--why", "порог")
+    assert "30 %" in refused(tmp_path, "reconcile", "12", "--none", "--why", "порог после запятой")
     assert "беречь" in refused(tmp_path, "reconcile", "3", "--none", "--why", "расход")
     ok(tmp_path, "ruling", "Продолжайте", "--area", "agents", "--about", ABOUT, "--at", ago(3))   # after the message
     assert "прямому слову" in refused(tmp_path, *rec("возобновление"))
@@ -3226,7 +3230,7 @@ def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_lat
        "--fix-kind", "word")
     ok(tmp_path, *rec("порог, промах записан", "--slip", "S-1"))
     ok(tmp_path, *rec("расход, промах тот же", "--slip", "S-1"))
-    for n in range(5):                                         # exactly at the cap, negations, a status reading, a long word
+    for n in range(8):                                         # exactly at the cap, negations, a status reading, a long word
         ok(tmp_path, *rec(f"разрешено {n}"))
 
 
