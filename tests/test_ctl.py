@@ -535,6 +535,16 @@ def pin_now() -> datetime:
     return _PIN[0]
 
 
+def seen(tmp: Path) -> tuple[str, ...]:
+    """Run red and behind in the open tick and give the codes their first lines printed, as tick-accept wants them."""
+    out: list[str] = []
+    for n in ("red", "behind"):
+        first = run(tmp, n).stdout.splitlines()[:1]
+        if first and first[0].startswith(f"код прочтения {n}: "):
+            out += [f"--{n}-seen", first[0].split()[3]]
+    return tuple(out)
+
+
 def ago(minutes: int) -> str:
     from datetime import timedelta
     return (clock() - timedelta(minutes=minutes)).isoformat(timespec="minutes")
@@ -2010,16 +2020,16 @@ def test_at_the_cap_and_not_before_the_tick_says_stop_and_waits_for_who_stopped(
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 29% used'")
     assert "останови" not in run(tmp_path, "tick-open").stdout
     refused(tmp_path, "limit-stopped")                                             # below the cap: nothing to record
-    ok(tmp_path, "tick-accept")
+    ok(tmp_path, "tick-accept", *seen(tmp_path))
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 30% used'")
     first = run(tmp_path, "tick-open").stdout.splitlines()[0]
     assert first == "недельный лимит дошёл до предела владельца: останови все сессии; владельцу одно уведомление о стопе, ничего не спрашивая"
-    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept")
-    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", "--why", "в обход")    # not bypassable
+    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", *seen(tmp_path))
+    assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", *seen(tmp_path), "--why", "в обход")    # not bypassable
     refused(tmp_path, "limit-stopped")
     ok(tmp_path, "limit-stopped", "--session", "alpha", "--session", "beta")
     assert state(tmp_path)["tick"]["limit"]["stopped"] == ["alpha", "beta"] and state(tmp_path)["work_stopped"]
-    ok(tmp_path, "tick-accept")
+    ok(tmp_path, "tick-accept", *seen(tmp_path))
     monkeypatch.delenv("CONTROL_LIMIT_CAP")
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")
     assert "останови" not in run(tmp_path, "tick-open").stdout                     # no cap in settings: no order
@@ -2040,18 +2050,18 @@ def test_a_tick_is_accepted_only_when_nothing_is_left_unentered(tmp_path: Path) 
     assert "нечего принимать" in refused(tmp_path, "tick-accept")
     assert "не принят" not in run(tmp_path, "tick-open").stdout
     assert "исходящих несверено: 0" in run(tmp_path, "tick-status").stdout
-    ok(tmp_path, "tick-accept")
+    ok(tmp_path, "tick-accept", *seen(tmp_path))
     assert "не принят" not in run(tmp_path, "tick-open").stdout
     sent(tmp_path, ("решение по стенду", 5))
     assert "исходящих несверено: 1" in run(tmp_path, "tick-status").stdout
-    assert "решение по стенду" in refused(tmp_path, "tick-accept")
+    assert "решение по стенду" in refused(tmp_path, "tick-accept", *seen(tmp_path))
     assert "‼ прошлый тик" in run(tmp_path, "tick-open").stdout.splitlines()[0]
-    ok(tmp_path, "tick-accept", "--why", "сверю после стенда")
+    ok(tmp_path, "tick-accept", *seen(tmp_path), "--why", "сверю после стенда")
     slip = state(tmp_path)["slips"][-1]
     assert "сверю после стенда" in slip["what"] and state(tmp_path)["tick"]["accept"]["slip"] == slip["id"]
     assert "не принят" not in run(tmp_path, "tick-open").stdout
     # the same record still unentered at the next tick: a second bypass for it is refused
-    assert "те же" in refused(tmp_path, "tick-accept", "--why", "опять после стенда")
+    assert "те же" in refused(tmp_path, "tick-accept", *seen(tmp_path), "--why", "опять после стенда")
     e = page_event(tmp_path, "tb-" + slip["id"])                  # the owner's page carries the bypass as its own line
     assert (e["k"], e["x"], e["why"]) == ("auto", "Часовой круг принят в обход: не внесено 1", "сверю после стенда")
 
@@ -2332,7 +2342,7 @@ def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_w
     """Past 90 minutes since the last clean tick, decide refuses; a bypass does not reset it, a pause stops it."""
     timing_ready(tmp_path)
     decide = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "a", "--why", "b", "--undo", "yes")
-    ok(tmp_path, "tick-open"); ok(tmp_path, "tick-accept")
+    ok(tmp_path, "tick-open"); ok(tmp_path, "tick-accept", *seen(tmp_path))
     ok(tmp_path, *decide)
 
     def shift(minutes: int) -> None:   # the last clean acceptance moves into the past
@@ -2351,7 +2361,7 @@ def test_a_decision_is_refused_while_the_hourly_tick_is_overdue_but_the_owners_w
     assert "просрочен" in refused(tmp_path, *decide)   # but not held open for ever
     ok(tmp_path, "tick-open")
     sent(tmp_path, ("решение по стенду", 5))
-    ok(tmp_path, "tick-accept", "--why", "сверю после стенда")
+    ok(tmp_path, "tick-accept", *seen(tmp_path), "--why", "сверю после стенда")
     assert "просрочен" in refused(tmp_path, *decide)   # a bypass does not reset the deadline
     ok(tmp_path, "pause", "on", "--said", "стоп до вечера")
     ok(tmp_path, *decide)                            # paused by the owner: not overdue
@@ -2675,7 +2685,7 @@ def test_a_long_run_stops_or_is_vouched_for_when_a_finding_comes(tmp_path: Path)
     assert "идёт прогоном" not in out and "T-1" in out and "T-2" in out and "во время прогона" in out
     assert "во время прогона" in refused(tmp_path, "checked")
     run(tmp_path, "tick-open")
-    assert "во время прогона" in refused(tmp_path, "tick-accept", "--why", "в обход")       # not bypassable
+    assert "во время прогона" in refused(tmp_path, "tick-accept", *seen(tmp_path), "--why", "в обход")       # not bypassable
     assert "не находка" in refused(tmp_path, "run-check", "T-1", "--msg", at_hm(5), "--still-valid", "x")
     ok(tmp_path, "run-check", "T-1", "--msg", at_hm(10), "--still-valid", "находка про другое поле")
     assert "уже" in refused(tmp_path, "run-check", "T-1", "--msg", at_hm(10), "--stopped")
@@ -2806,23 +2816,23 @@ def test_the_tick_reads_the_key_and_names_work_waiting_for_it(tmp_path: Path, mo
     pause = run(tmp_path, "pause", "on", "--said", "пауза до сброса ключа", "--waits", "key").stdout.split()[0]
     work = run(tmp_path, "defer", "--what", "прогон доли", "--who", "alpha", "--when", "key").stdout.split()[0]
     assert "остаток ключа: 0.00 из 5" in run(tmp_path, "tick-open").stdout
-    ok(tmp_path, "tick-accept")                                   # no money yet: nothing came
+    ok(tmp_path, "tick-accept", *seen(tmp_path))                                   # no money yet: nothing came
     monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", key_reply(2.0))
     ok(tmp_path, "tick-open")
     status = run(tmp_path, "tick-status").stdout
     assert "остаток ключа: 2.00" in status and pause in status and work in status
-    err = refused(tmp_path, "tick-accept")
+    err = refused(tmp_path, "tick-accept", *seen(tmp_path))
     assert pause in err and work in err and "ключа модели снова" in err
     ok(tmp_path, "defer-close", pause, "--done")
     ok(tmp_path, "defer-move", work, "--when", "owner_word", "--why", "ждёт слова владельца о доле")
-    ok(tmp_path, "tick-accept")
+    ok(tmp_path, "tick-accept", *seen(tmp_path))
     monkeypatch.setenv("CONTROL_KEY_BUDGET_CMD", "false")         # the provider does not answer: the reading is old
     assert "не спрошен" in run(tmp_path, "tick-open").stdout
     st = state(tmp_path)
     st["key_budget"]["at"] = "2000-01-01T00:00:00+00:00"
     (tmp_path / "state.json").write_text(json.dumps(st))
     assert "спрошен до тика" in run(tmp_path, "tick-status").stdout
-    assert "key-budget" in refused(tmp_path, "tick-accept")
+    assert "key-budget" in refused(tmp_path, "tick-accept", *seen(tmp_path))
 
 
 def test_a_message_is_reconciled_only_with_a_decision_recorded_just_before_it(tmp_path: Path) -> None:
@@ -2880,12 +2890,12 @@ def test_rounds_skip_empty_questions_and_findings_on_unchecked_work_lead_to_an_a
     ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, "--found-on", "Q-1", "--findings", "1", "--actions", "0",
        "--empty", "2", "--cost", "одно сообщение")
     ok(tmp_path, "tick-open")
-    assert "round-act" in refused(tmp_path, "tick-accept")
+    assert "round-act" in refused(tmp_path, "tick-accept", *seen(tmp_path))
     assert "D-9" in refused(tmp_path, "round-act", "Q-1", "--ref", "D-9")
     assert "--ref" in refused(tmp_path, "round-act", "Q-1")
     assert "Q-5" in refused(tmp_path, "round-act", "Q-5", "--why", "x")             # no open finding on it
     ok(tmp_path, "round-act", "Q-1", "--ref", "T-1")
-    assert "round-act" not in run(tmp_path, "tick-accept").stderr
+    assert "round-act" not in run(tmp_path, "tick-accept", *seen(tmp_path)).stderr
 
 
 def test_a_reply_not_started_by_the_owner_is_cleared_only_by_a_checked_message(tmp_path: Path) -> None:
@@ -3201,3 +3211,25 @@ def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_lat
     ok(tmp_path, "reconcile", "4", "--none", "--why", "ровно на пределе")
     ok(tmp_path, "ruling", "Продолжайте", "--area", "agents", "--about", ABOUT, "--at", ago(20))
     ok(tmp_path, "reconcile", "1", "--none", "--why", "возобновление по его слову")
+
+
+def test_a_tick_is_taken_only_with_red_and_behind_read_and_a_round_asked(tmp_path: Path) -> None:
+    """Owner 17 Dec: the tick was closed with red's and behind's output thrown away and no round; both are now required."""
+    questions_ready(tmp_path)
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест",
+       "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--answer", "Q-2", "x")
+    ok(tmp_path, "task-start", "T-1")
+    ok(tmp_path, "tick-open")
+    assert "--red-seen" in refused(tmp_path, "tick-accept", "--why", "в обход")              # not bypassable
+    codes = seen(tmp_path)
+    assert len(codes) == 4
+    assert "red" in refused(tmp_path, "tick-accept", "--red-seen", "ф000", *codes[2:])       # a guessed code
+    assert "round-draw" in refused(tmp_path, "tick-accept", *codes)
+    qs = run(tmp_path, "round-draw").stdout.splitlines()[0].split()
+    assert "не закрыт" in refused(tmp_path, "tick-accept", *codes)
+    tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
+    ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, "--findings", "0", "--actions", "0", "--empty", "3",
+       "--cost", "одно сообщение")
+    err = run(tmp_path, "tick-accept", *codes).stderr                                     # older holes may still hold it
+    assert "вывод не прочитан" not in err and "за круг не было" not in err and "не закрыт" not in err

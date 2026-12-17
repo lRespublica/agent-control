@@ -1781,6 +1781,11 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     if rf := run_findings(st, parse_state(st)):   # never taken around: a run on code found wrong is ruled on first
         raise Refused(f"находок во время прогона без решения: {len(rf)} — ctl.py run-check {rf[0][0].task} --msg … "
                       "--still-valid «почему» | --stopped")
+    if unread := [n for n in state_model.READ_CMDS if not t.read.get(n) or getattr(a, f"{n}_seen") != t.read[n]]:
+        raise Refused(f"вывод не прочитан в этом тике: {', '.join(unread)} — запусти и прочти, код с первой строки: "
+                      + " ".join(f"--{n}-seen КОД" for n in unread))
+    if (rh := round_hole(parse_state(st), t)) is not None:
+        raise Refused(rh)
     if t.limit is not None and t.limit.stopped is None:
         raise Refused(f"недельный лимит {t.limit.pct} % при пределе {t.limit.cap} %: тик не принимается, пока не записано, "
                       "какие сессии остановлены — ctl.py limit-stopped --session ИМЯ …")
@@ -1808,6 +1813,19 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
         b.pop("left", None)   # only the newest bypass is compared with the next one
     past.append({"at": now_iso(), "why": a.why, "slip": sid, "n": len(left), "left": left})
     print(sid)
+
+
+def round_hole(s: State, t: state_model.Tick) -> str | None:
+    """Working sessions and no closed round of three questions since the last acceptance: the tick is not taken."""
+    since = max([x for x in (t.clean_at, *(b.at for b in t.bypasses)) if x], default=t.at - timedelta(hours=1))
+    if not rounds.to_ask(s, t.at):
+        return None
+    r = s.rounds
+    if r is None or not r.draws or r.draws[-1].at <= since:
+        return "за круг не было вопросов сессиям: ctl.py round-draw, задать дословно, ctl.py round …"
+    if rounds.open_draw(r):
+        return f"круг не закрыт: не спрошены {', '.join(rounds.not_asked(r, r.draws[-1]))} — ctl.py round … или round-skip"
+    return None
 
 
 TICK_LIMIT = timedelta(minutes=90)
@@ -2419,6 +2437,7 @@ def git(path: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 def c_behind(st: Raw, a: argparse.Namespace) -> None:
     """Compare each working session's folder with the main version; the only command that touches git or the network."""
+    read_code(st, "behind")
     parsed = parse_state(st)
     b = cast(Raw, st.setdefault("behind", {"facts": {}, "fetched": {}}))
     fetched, facts = cast(dict[str, str], b.setdefault("fetched", {})), cast(dict[str, Raw], b["facts"])
@@ -2610,8 +2629,19 @@ def c_seen(st: Raw, a: argparse.Namespace) -> None:
 RED_WORKERS = 4   # parallel watcher calls in red: GitHub's rate, not the host, is the limit
 
 
+def read_code(st: Raw, name: str) -> None:
+    """In an open tick: a fresh code on the output's first line; the tick is taken only with it (owner 17 Dec)."""
+    t = parse_state(st).tick
+    if t is None or t.accept is not None:
+        return
+    code = random.SystemRandom().choice("абвгдежзиклмнпрстуфхцчшэюя") + f"{random.SystemRandom().randrange(1000):03d}"
+    cast(Raw, cast(Raw, st["tick"]).setdefault("read", {}))[name] = code
+    print(f"код прочтения {name}: {code} — для ctl.py tick-accept --{name}-seen {code}")
+
+
 def c_red(st: Raw, a: argparse.Namespace) -> None:
     """Ask the shared watcher about every open work of the account, one after another; whose each is — by its branch."""
+    read_code(st, "red")
     whose = {git(s.code.path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(): s.name
              for s in parse_state(st).sessions if isinstance(s.code, Worktree)}
     old = {cast(int, p["pr"]): p for p in cast(list[Raw], cast(Raw, st.get("red") or {}).get("prs") or [])}
@@ -3847,6 +3877,8 @@ def parser() -> argparse.ArgumentParser:
     cmd("tick-status", "три числа тика: прочего не внесено, исходящих несверено, сообщений владельца без отметки")
     s = cmd("tick-accept", "принять тик: только при трёх нулях; --why — в обход, причина уходит в реестр промахов")
     s.add_argument("--why")
+    for n in state_model.READ_CMDS:
+        s.add_argument(f"--{n}-seen", help=f"код с первой строки вывода ctl.py {n} в этом тике")
     cmd("dispatcher-scratch", "папка выгрузки страницы в блокноте нынешней сессии диспетчера")
     s = cmd("setting", "напечатать значение настройки для скриптов сторожей; не задана — пусто")
     s.add_argument("key")

@@ -1200,6 +1200,7 @@ class Tick:
     bypasses: tuple[PastBypass, ...] = ()   # the last week's bypasses, carried from tick to tick, oldest first
     clean_at: datetime | None = None        # the last clean acceptance, carried from tick to tick; a bypass is not one
     limit: TickLimit | None = None          # opened with the weekly limit at the owner's cap
+    read: Mapping[str, str] = MappingProxyType({})   # red/behind → the code their output printed in this tick
 
 
 @dataclass(frozen=True)
@@ -1223,7 +1224,7 @@ TICK_KINDS: tuple[TickKind, ...] = ("clean", "bypass")
 
 
 def _tick(x: object) -> Tick:
-    d = _obj(x, "tick", {"at"}, {"accept", "bypasses", "clean_at", "limit"})
+    d = _obj(x, "tick", {"at"}, {"accept", "bypasses", "clean_at", "limit", "read"})
     acc: TickClean | TickBypass | None = None
     if "accept" in d:
         a = _obj(d["accept"], "tick.accept", {"kind", "at"}, {"why", "slip"})
@@ -1255,7 +1256,12 @@ def _tick(x: object) -> Tick:
         lim = TickLimit(_int(ld["pct"], "tick.limit.pct"), _int(ld["cap"], "tick.limit.cap", 1), stopped)
     if acc is not None and lim is not None and lim.stopped is None:
         raise ParseError("tick: принят, а остановленные по пределу сессии не записаны")
-    return Tick(_time(d["at"], "tick.at"), acc, tuple(past), clean, lim)
+    rd = _obj(d.get("read", {}), "tick.read", set(), set(READ_CMDS))
+    return Tick(_time(d["at"], "tick.at"), acc, tuple(past), clean, lim,
+                MappingProxyType({k: _str(v, f"tick.read.{k}") for k, v in rd.items()}))
+
+
+READ_CMDS: tuple[str, ...] = ("red", "behind")   # their output is read before the hourly tick is taken
 
 
 @dataclass(frozen=True)
