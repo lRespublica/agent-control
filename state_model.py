@@ -1519,7 +1519,9 @@ def _reconciliation(v: object) -> Reconciliation:
     r = _obj(v, "reconciled", {"since", "items"})
 
     def item(x: object, w: str) -> Reconciled:
-        i = _obj(x, w, {"id", "at", "to", "summary"}, {"decision", "changed", "why"})
+        i = _obj(x, w, {"id", "at", "to", "summary"}, {"decision", "changed", "why", "slip"})
+        if "slip" in i:
+            _id(i["slip"], f"{w}.slip", SLIP_ID)
         if "changed" in i:
             _time(i["changed"], f"{w}.changed")
         if "why" in i:

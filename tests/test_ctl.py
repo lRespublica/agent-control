@@ -3199,18 +3199,28 @@ def test_a_turn_a_session_started_takes_only_merged_stopped_new_ask_and_round(tm
 
 
 def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_later_word(tmp_path: Path, monkeypatch) -> None:
-    """Owner 17 Dec: after a stop «продолжай» to a session counts only with his word recorded later; no threshold below
-    his cap and no request to spare the limit (W-98)."""
+    """Owner 17 Dec: after a stop «продолжай» to a session counts only with his word recorded later; no stop threshold
+    below his cap and no request to spare the limit (W-98); a negation or a status reading is not one; a refused
+    message is recorded as a slip, never left to hold the tick."""
     monkeypatch.setenv("CONTROL_LIMIT_CAP", "40")
     owner_ready(tmp_path)
     ok(tmp_path, "pause", "on", "--said", "стой", "--at", ago(60))
-    sent(tmp_path, ("Продолжай работу", 10), ("Остановись на 35 % лимита", 9), ("Береги расход лимита", 8), ("Остановись на 40 %", 7))
-    assert "прямому слову" in refused(tmp_path, "reconcile", "1", "--none", "--why", "возобновление")
+    sent(tmp_path, ("Продолжай работу", 12), ("Остановись на 35 % лимита", 11), ("Береги расход лимита", 10),
+         ("Остановись на 40 %", 9), ("Не продолжай, жди", 8), ("Недельный лимит 30 %, работай", 7),
+         ("Не экономь расход лимита", 6), ("Продолжительность прогона 20 мин", 5))
+    rec = lambda why, *x: ("reconcile", "1", "--none", "--why", why, *x)  # noqa: E731
     assert "35 %" in refused(tmp_path, "reconcile", "2", "--none", "--why", "порог")
     assert "беречь" in refused(tmp_path, "reconcile", "3", "--none", "--why", "расход")
-    ok(tmp_path, "reconcile", "4", "--none", "--why", "ровно на пределе")
+    ok(tmp_path, "ruling", "Продолжайте", "--area", "agents", "--about", ABOUT, "--at", ago(3))   # after the message
+    assert "прямому слову" in refused(tmp_path, *rec("возобновление"))
     ok(tmp_path, "ruling", "Продолжайте", "--area", "agents", "--about", ABOUT, "--at", ago(20))
-    ok(tmp_path, "reconcile", "1", "--none", "--why", "возобновление по его слову")
+    ok(tmp_path, *rec("возобновление по его слову"))
+    ok(tmp_path, "slip", "--who", "диспетчер", "--what", "порог ниже предела", "--said", "—", "--cost", "—", "--fix", "отказ",
+       "--fix-kind", "word")
+    ok(tmp_path, *rec("порог, промах записан", "--slip", "S-1"))
+    ok(tmp_path, *rec("расход, промах тот же", "--slip", "S-1"))
+    for n in range(5):                                         # exactly at the cap, negations, a status reading, a long word
+        ok(tmp_path, *rec(f"разрешено {n}"))
 
 
 def test_a_tick_is_taken_only_with_red_and_behind_read_and_a_round_asked(tmp_path: Path) -> None:
@@ -3226,6 +3236,11 @@ def test_a_tick_is_taken_only_with_red_and_behind_read_and_a_round_asked(tmp_pat
     assert len(codes) == 4
     assert "red" in refused(tmp_path, "tick-accept", "--red-seen", "ф000", *codes[2:])       # a guessed code
     assert "round-draw" in refused(tmp_path, "tick-accept", *codes)
+    ok(tmp_path, "pause", "on", "--said", "стой")
+    assert "round-draw" not in run(tmp_path, "tick-accept", *codes).stderr                # work stopped: nobody is asked
+    ok(tmp_path, "pause", "off", "--said", "продолжай")
+    ok(tmp_path, "tick-open")
+    codes = seen(tmp_path)
     qs = run(tmp_path, "round-draw").stdout.splitlines()[0].split()
     assert "не закрыт" in refused(tmp_path, "tick-accept", *codes)
     tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
@@ -3275,3 +3290,15 @@ def test_after_the_hooks_compaction_stamp_handover_and_slips_are_both_read_first
     run(tmp_path, "handover")
     ok(tmp_path, *dec)
     ok(tmp_path, "reconcile", "--start", "2000-01-01T00:00+00:00")
+
+
+def test_a_broken_session_folder_is_named_by_behind_and_does_not_lose_its_read_code(tmp_path: Path) -> None:
+    """Code review 17 Dec: one bad folder refused behind after its code was printed, so no tick could be taken."""
+    _, work = behind_ready(tmp_path)
+    ok(tmp_path, "session", "proj-96", "--worktree", str(work))
+    ok(tmp_path, "tick-open")
+    import shutil
+    shutil.rmtree(work / ".git") if (work / ".git").is_dir() else (work / ".git").unlink()
+    out = run(tmp_path, "behind")
+    assert out.returncode == 0 and "не рабочая папка git" in out.stdout
+    assert state(tmp_path)["tick"]["read"]["behind"] == out.stdout.split()[3]

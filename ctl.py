@@ -272,10 +272,10 @@ NO_RAISE = ("владелец, 14.12: «Никогда не спрашивай �
             "пользоваться» — назови замер (процент, ход, когда остановка) и что успеет до неё, без просьбы о пределе")
 
 
-RESUME = re.compile(r"продолж|возобнов|\bснят[оаы]?\b", re.IGNORECASE)
-THRESHOLD = re.compile(r"(\d{1,3})\s*%", re.IGNORECASE)
-STOP_WORDS = re.compile(r"предел|лимит|останов|стоп", re.IGNORECASE)
-SPARE = re.compile(r"(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
+NOT = r"(?<!\bне )(?<!\bНе )"   # «не продолжай», «не экономь» say the opposite
+RESUME = re.compile(NOT + r"\b(продолжа(й|йте|ем|ть)|продолжи(те)?\b|возобнов\w*|снят[оаы]?\b)", re.IGNORECASE)
+STOP_AT = re.compile(NOT + r"\b(останов\w*|стоп\w*|прекрат\w*)\W+(?:\w+\W+){0,3}?(\d{1,3})\s*%", re.IGNORECASE)
+SPARE = re.compile(NOT + r"\b(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
 
 
 def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
@@ -283,10 +283,10 @@ def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
     pauses = s.later.pause if s.later else ()
     stops = [x for x in (s.work_stopped, *(p.at for p in pauses if p.on)) if x and x < at]
     words = [*(r.at for r in s.rulings), *(p.at for p in pauses if not p.on)]   # a ruling, or his lift of the pause
-    if stops and RESUME.search(text) and not any(w > max(stops) for w in words):
+    if stops and RESUME.search(text) and not any(max(stops) < w <= at for w in words):
         raise Refused(f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
                       "прямому слову, записанному позже (ctl.py ruling …)")
-    if cap is not None and STOP_WORDS.search(text) and (low := [int(m.group(1)) for m in THRESHOLD.finditer(text) if int(m.group(1)) < cap]):
+    if cap is not None and (low := [int(m.group(2)) for m in STOP_AT.finditer(text) if int(m.group(2)) < cap]):
         raise Refused(f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера")
     if SPARE.search(text):
         raise Refused("просьба беречь расход: владелец не велел экономить — единственная остановка на его пределе")
@@ -1221,7 +1221,10 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
     s = hit[0]
-    to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at, SETTINGS.limit_cap)
+    if a.slip is None:   # a refused message is still recorded, as the slip it is
+        to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at, SETTINGS.limit_cap)
+    elif datetime.fromisoformat(cast(str, find(lst(st, "slips"), "id", a.slip, "промах")["at"])) < s.at:
+        raise Refused(f"{a.slip} записан раньше сообщения: промах об этом сообщении — ctl.py slip …, потом его номер")
     none_gate(st, f"{s.summary} {s.text}", a.decision, a.why)
     if a.decision:
         decision_before(st, a.decision, s.at)
@@ -1230,6 +1233,8 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         item["why"] = a.why
     if a.decision:
         item["decision"] = a.decision
+    if a.slip:
+        item["slip"] = a.slip
     lst(cast(Raw, st["reconciled"]), "items").append(item)
 
 
@@ -1857,10 +1862,13 @@ def wrote(st: Raw) -> list[tuple[str, datetime]]:
 def round_hole(s: State, t: state_model.Tick, wrote_: Sequence[tuple[str, datetime]]) -> str | None:
     """Working sessions and no closed round of three questions since the last acceptance (clean or bypass): not taken."""
     since = max([x for x in (t.clean_at, *(b.at for b in t.bypasses)) if x], default=t.at - rounds.RECENT)
+    pauses = s.later.pause if s.later else ()
+    if pauses and pauses[-1].on or t.limit is not None and t.limit.stopped is not None:
+        return None   # work stopped: nobody is asked
     if not rounds.to_ask(s, t.at, wrote=wrote_):
         return None
     r = s.rounds
-    if r is None or not r.draws or r.draws[-1].at <= since:
+    if r is None or not r.draws or r.draws[-1].at < since.replace(second=0, microsecond=0):   # a draw is stamped by minute
         return "за круг не было вопросов сессиям: ctl.py round-draw, задать дословно, ctl.py round …"
     if rounds.open_draw(r):
         return f"круг не закрыт: не спрошены {', '.join(rounds.not_asked(r, r.draws[-1]))} — ctl.py round … или round-skip"
@@ -2497,7 +2505,8 @@ def c_behind(st: Raw, a: argparse.Namespace) -> None:
         p = code.path
         repo = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         if not repo:
-            raise Refused(f"{name}: {p} — не рабочая папка git")
+            print(f"‼ {name}: {p} — не рабочая папка git; поправь карточку (ctl.py session {name} --code … или --no-code …)")
+            continue
         last = fetched.get(repo)
         if last is None or now - datetime.fromisoformat(last) > timedelta(minutes=10):
             if git(p, "fetch", "-q", "origin", "main").returncode == 0:
@@ -2507,7 +2516,8 @@ def c_behind(st: Raw, a: argparse.Namespace) -> None:
         main = git(p, "rev-parse", "origin/main").stdout.strip()
         base = git(p, "merge-base", "HEAD", "origin/main").stdout.strip()
         if not main or not base:
-            raise Refused(f"{name}: в {p} нет origin/main или общей точки с ней")
+            print(f"‼ {name}: в {p} нет origin/main или общей точки с ней")
+            continue
         commits = int(git(p, "rev-list", "--count", "HEAD..origin/main").stdout.strip() or 0)
         trial = git(p, "merge-tree", "--write-tree", "--name-only", "HEAD", "origin/main")
         clean = trial.returncode == 0
@@ -3581,6 +3591,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--decision", help="id решения, которым оно записано")
     s.add_argument("--none", action="store_true", help="не решение: вопрос, пересылка, объявление")
     s.add_argument("--why", help="с --none: почему записывать нечего, своя причина у каждого сообщения")
+    s.add_argument("--slip", help="S-N: сообщение нарушило охрану сообщений сессиям, промах о нём записан")
     s.add_argument("--start", help="с какого времени спрашивать (ЧЧ:ММ или ISO); первый запуск")
     s = cmd("owner-cleared", "для Stop-хука: этот текст владельцу проверен owner-say только что; иначе отказ")
     s.add_argument("--file", required=True, help="путь к тексту; /dev/stdin — со входа")
