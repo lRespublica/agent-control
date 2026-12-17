@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 QUESTION_ID = re.compile(r"Q-[1-9][0-9]*")
 ACT_REF = re.compile(r"[DTW]-[1-9][0-9]*")
@@ -1193,6 +1193,11 @@ class TickBypass:   # taken with something still unentered: the reason and the s
     slip: str
 
 
+ReadCmd = Literal["red", "behind"]   # their output is read before the hourly tick is taken
+READ_CMDS: tuple[ReadCmd, ...] = get_args(ReadCmd)
+READ_CODE = re.compile(r"[а-я]\d{3}")   # one letter and three digits, as ctl's read_code makes it
+
+
 @dataclass(frozen=True)
 class Tick:
     at: datetime
@@ -1200,7 +1205,7 @@ class Tick:
     bypasses: tuple[PastBypass, ...] = ()   # the last week's bypasses, carried from tick to tick, oldest first
     clean_at: datetime | None = None        # the last clean acceptance, carried from tick to tick; a bypass is not one
     limit: TickLimit | None = None          # opened with the weekly limit at the owner's cap
-    read: Mapping[str, str] = MappingProxyType({})   # red/behind → the code their output printed in this tick
+    read: Mapping[ReadCmd, str] = MappingProxyType({})   # red/behind → the code their output printed in this tick
 
 
 @dataclass(frozen=True)
@@ -1258,10 +1263,7 @@ def _tick(x: object) -> Tick:
         raise ParseError("tick: принят, а остановленные по пределу сессии не записаны")
     rd = _obj(d.get("read", {}), "tick.read", set(), set(READ_CMDS))
     return Tick(_time(d["at"], "tick.at"), acc, tuple(past), clean, lim,
-                MappingProxyType({k: _str(v, f"tick.read.{k}") for k, v in rd.items()}))
-
-
-READ_CMDS: tuple[str, ...] = ("red", "behind")   # their output is read before the hourly tick is taken
+                MappingProxyType({_lit(k, "tick.read", READ_CMDS): _id(v, f"tick.read.{k}", READ_CODE) for k, v in rd.items()}))
 
 
 @dataclass(frozen=True)

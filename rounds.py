@@ -14,7 +14,7 @@ DRAW_OPEN_MAX = timedelta(minutes=45)
 RECENT = timedelta(hours=1)   # a task that started, ended or closed a step this recently still counts as work
 
 
-def to_ask(st: State, now: datetime, wrote: Iterable[tuple[str, datetime]] = ()) -> list[str]:
+def to_ask(st: State, now: datetime, *, wrote: Iterable[tuple[str, datetime]]) -> list[str]:
     """Every session with a card and an open task, a task that moved, or a message to the dispatcher within the last hour."""
     names = {s.name for s in st.sessions}
     who: set[str] = {n for n, at in wrote if timedelta(0) <= now - at <= RECENT}

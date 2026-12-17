@@ -278,13 +278,14 @@ STOP_WORDS = re.compile(r"предел|лимит|останов|стоп", re.I
 SPARE = re.compile(r"(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
 
 
-def to_session_gate(s: State, text: str, at: datetime) -> None:
+def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
     """Owner 17 Dec: no resuming after a stop without his word recorded later; no stop threshold below the cap, no thrift."""
-    stops = [x for x in (s.work_stopped, *(p.at for p in (s.later.pause if s.later else ()) if p.on)) if x and x < at]
-    if stops and RESUME.search(text) and not any(r.at > max(stops) for r in s.rulings):
+    pauses = s.later.pause if s.later else ()
+    stops = [x for x in (s.work_stopped, *(p.at for p in pauses if p.on)) if x and x < at]
+    words = [*(r.at for r in s.rulings), *(p.at for p in pauses if not p.on)]   # a ruling, or his lift of the pause
+    if stops and RESUME.search(text) and not any(w > max(stops) for w in words):
         raise Refused(f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
                       "прямому слову, записанному позже (ctl.py ruling …)")
-    cap = SETTINGS.limit_cap
     if cap is not None and STOP_WORDS.search(text) and (low := [int(m.group(1)) for m in THRESHOLD.finditer(text) if int(m.group(1)) < cap]):
         raise Refused(f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера")
     if SPARE.search(text):
@@ -498,7 +499,7 @@ def c_red_cause(st: Raw, a: argparse.Namespace) -> None:
     if a.server == a.tests_only:
         raise Refused("одно из двух: --server (падает сервер на этом пути) или --tests-only (падают только тесты)")
     heard = messages(st)[1]
-    hit = [h for h in heard if a.msg in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]
+    hit = [h for h in heard if at_ref(a.msg, h.at)]
     if len(hit) != 1:
         raise Refused(f"--msg {a.msg}: сообщений сессий в это время {len(hit)}, нужно ровно одно (ЧЧ:ММ:СС из ctl.py untracked)")
     h = hit[0]
@@ -851,17 +852,33 @@ def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
 
 
 SLIPS_READ = STATE.with_name("slips-read")   # touched by slips and handover
+HANDOVER_READ = STATE.with_name("handover-read")   # touched by handover
+
+
+def compacted_at(st: Raw) -> datetime | None:
+    """The last compaction: from the record, or the time the after-compaction hook wrote, whichever is later."""
+    try:
+        seen = list(dispatcher_found(st).compacts)
+    except Refused:   # no readable record
+        seen = []
+    f = SETTINGS.compacted_at
+    if f is not None and f.exists():
+        try:
+            seen.append(datetime.fromisoformat(f.read_text(encoding="utf-8").strip()).astimezone())
+        except ValueError:   # an unreadable stamp still says it happened: its file time
+            seen.append(datetime.fromtimestamp(f.stat().st_mtime).astimezone())
+    return max(seen, default=None)
 
 
 def slips_read_gate(st: Raw) -> None:
-    """11 Dec: «сверяйся с ним после каждой компактификации» — after the last compaction the slips are read first."""
-    try:
-        last = max(dispatcher_found(st).compacts, default=None)
-    except Refused:   # no readable record: nothing to say when it was compacted
+    """11 Dec, 17 Dec: after the last compaction handover and the slips are read before anything is decided or sent."""
+    last = compacted_at(st)
+    if last is None:
         return
-    if last is not None and (not SLIPS_READ.exists() or SLIPS_READ.stat().st_mtime < last.timestamp()):
-        raise Refused(f"разговор сжат в {last.astimezone():%H:%M}, реестр промахов после этого не читан: ctl.py handover "
-                      "или ctl.py slips")
+    if unread := [c for c, m in (("handover", HANDOVER_READ), ("slips", SLIPS_READ))
+                  if not m.exists() or m.stat().st_mtime < last.timestamp()]:
+        raise Refused(f"разговор сжат в {last.astimezone():%H:%M}, после этого не прочитано: "
+                      + ", ".join(f"ctl.py {c}" for c in unread))
 
 
 def slips_block(s: State, now: datetime) -> str:
@@ -1000,7 +1017,7 @@ def c_owner_reconcile(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"номера {n} нет: без отметки {len(todo)}")
         hit = [todo[n - 1]]
     else:
-        hit = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+        hit = [s for s in todo if at_ref(a.ref, s.at)]
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} сообщений без отметки; назови номер из ctl.py unanswered")
     handled: Raw = {"kind": "none"}
@@ -1174,6 +1191,7 @@ def c_batch(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
+    slips_read_gate(st)
     if a.start:
         st.setdefault("reconciled", {"since": when(a.start), "items": []})
         cast(Raw, st["reconciled"])["since"] = when(a.start)
@@ -1183,9 +1201,8 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
     sent, done = sent_since(st)
     todo = reconcile.pending(sent, done)
     rec_items = lst(cast(Raw, st["reconciled"]), "items")
-    marked = [x for x in rec_items if a.ref in (f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M}",
-                                                f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M:%S}")]
-    pend = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+    marked = [x for x in rec_items if at_ref(a.ref, datetime.fromisoformat(cast(str, x['at'])))]
+    pend = [s for s in todo if at_ref(a.ref, s.at)]
     if not a.ref.isdigit() and not pend and len(marked) == 1:  # correcting a mark: only if no unreconciled one has that time
         if a.decision:
             decision_before(st, a.decision, datetime.fromisoformat(cast(str, marked[0]["at"])))
@@ -1204,7 +1221,7 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
     s = hit[0]
-    to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at)
+    to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at, SETTINGS.limit_cap)
     none_gate(st, f"{s.summary} {s.text}", a.decision, a.why)
     if a.decision:
         decision_before(st, a.decision, s.at)
@@ -1299,7 +1316,7 @@ def pick(todo: list[Pending], ref: str) -> Pending:
         if not 1 <= n <= len(todo):
             raise Refused(f"номера {n} нет: без отметки {len(todo)}")
         return todo[n - 1]
-    hit = [m for m in todo if ref in (f"{m.at.astimezone():%H:%M}", f"{m.at.astimezone():%H:%M:%S}")]
+    hit = [m for m in todo if at_ref(ref, m.at)]
     if len(hit) != 1:
         raise Refused(f"{ref}: подходит {len(hit)} сообщений без отметки; назови номер из ctl.py untracked")
     return hit[0]
@@ -1423,6 +1440,11 @@ def told_holes(st: Raw, s: State) -> list[str]:
             for x in untold(st, s) if now - x.at > reconcile.GRACE]
 
 
+def at_ref(ref: str, at: datetime) -> bool:
+    """A time reference names this moment: its minute or its second, on the local clock."""
+    return ref in (f"{at.astimezone():%H:%M}", f"{at.astimezone():%H:%M:%S}")
+
+
 def one_line(text: str, n: int = 80) -> str:
     t = " ".join(text.split())
     return t if len(t) <= n else t[:n - 1] + "…"
@@ -1467,7 +1489,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 if " ".join(ob.caveat.split()) not in " ".join(text.split()):
                     raise Refused(f"{a.ask} наблюдалось {state_model.OBSERVED[ob.where]}: в тексте нет оговорки дословно — «{ob.caveat}»")
         case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
-            if not owner_turn(st, t.since, at):   # a cleared, unsent answer is rewritable
+            if not owner_turn(dispatcher_found(st), t.since, at):   # a cleared, unsent answer is rewritable
                 raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
         case "silence":
             if size > SILENCE_MAX:
@@ -1509,7 +1531,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 raise Refused("--version — только у риска о поломке")
     if text is not None and (again := asked_again(s, text, a.ask if kind == "new_ask" else None)):
         raise Refused(f"в тексте снова вопрос открытого запроса {again[0]} — он открыт на странице, повтор в чате не принимается")
-    if text is not None and kind not in OTHERS_TURN and not owner_turn(st, t.since, at):
+    if text is not None and kind not in OTHERS_TURN and not owner_turn(dispatcher_found(st), t.since, at):
         raise Refused(f"ход начат не его сообщением (сессия, уведомление, таймер): «{a.kind}» в таком ходе не пишут — только "
                       + ", ".join(k for k, v in TOLD_FLAGS.items() if v in OTHERS_TURN))
     return fact
@@ -1527,9 +1549,8 @@ def asked_again(s: State, text: str, asking: str | None) -> list[str]:
 OTHERS_TURN: frozenset[state_model.ToldKind] = frozenset({"merged", "stopped", "new_ask", "round"})   # owner 17 Dec
 
 
-def owner_turn(st: Raw, since: datetime, at: datetime) -> bool:
+def owner_turn(f: reconcile.Found, since: datetime, at: datetime) -> bool:
     """He wrote after the last message to him: the turn answers him."""
-    f = dispatcher_found(st)
     last = max([since, *(x.at for x in f.spoke if x.at < at)])
     return any(last < x.at <= at for x in f.said)
 
@@ -1786,16 +1807,18 @@ def c_limit_stopped(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
+    slips_read_gate(st)
     t = parse_state(st).tick
     if t is None or t.accept is not None:
         raise Refused("нечего принимать: тик не открыт или уже принят")
     if rf := run_findings(st, parse_state(st)):   # never taken around: a run on code found wrong is ruled on first
         raise Refused(f"находок во время прогона без решения: {len(rf)} — ctl.py run-check {rf[0][0].task} --msg … "
                       "--still-valid «почему» | --stopped")
-    if unread := [n for n in state_model.READ_CMDS if not t.read.get(n) or getattr(a, f"{n}_seen") != t.read[n]]:
+    given: Mapping[state_model.ReadCmd, str | None] = {"red": a.red_seen, "behind": a.behind_seen}
+    if unread := [n for n in state_model.READ_CMDS if not t.read.get(n) or given[n] != t.read[n]]:
         raise Refused(f"вывод не прочитан в этом тике: {', '.join(unread)} — запусти и прочти, код с первой строки: "
                       + " ".join(f"--{n}-seen КОД" for n in unread))
-    if (rh := round_hole(st, parse_state(st), t)) is not None:
+    if (rh := round_hole(parse_state(st), t, wrote(st))) is not None:
         raise Refused(rh)
     if t.limit is not None and t.limit.stopped is None:
         raise Refused(f"недельный лимит {t.limit.pct} % при пределе {t.limit.cap} %: тик не принимается, пока не записано, "
@@ -1831,10 +1854,10 @@ def wrote(st: Raw) -> list[tuple[str, datetime]]:
     return [(h.who, h.at) for h in dispatcher_found(st).heard]
 
 
-def round_hole(st: Raw, s: State, t: state_model.Tick) -> str | None:
-    """Working sessions and no closed round of three questions since the last acceptance: the tick is not taken."""
-    since = max([x for x in (t.clean_at, *(b.at for b in t.bypasses)) if x], default=t.at - timedelta(hours=1))
-    if not rounds.to_ask(s, t.at, wrote(st)):
+def round_hole(s: State, t: state_model.Tick, wrote_: Sequence[tuple[str, datetime]]) -> str | None:
+    """Working sessions and no closed round of three questions since the last acceptance (clean or bypass): not taken."""
+    since = max([x for x in (t.clean_at, *(b.at for b in t.bypasses)) if x], default=t.at - rounds.RECENT)
+    if not rounds.to_ask(s, t.at, wrote=wrote_):
         return None
     r = s.rounds
     if r is None or not r.draws or r.draws[-1].at <= since:
@@ -2195,7 +2218,7 @@ def c_checkin(st: Raw, a: argparse.Namespace) -> None:
     else:  # by time: a message of the session already marked counts too (steps marked at once, one message for all)
         _, heard, _ = messages(st)
         hit = [h for h in heard if h.who == x["session"]
-               and a.msg in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]
+               and at_ref(a.msg, h.at)]
         if len(hit) != 1:
             raise Refused(f"{a.msg}: сообщений сессии {x['session']} с таким временем — {len(hit)}")
         m = hit[0]
@@ -2339,7 +2362,7 @@ def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"прошлый жребий ({', '.join(d.questions)}) не закрыт; не спрошены: {', '.join(rounds.not_asked(parsed.rounds, d))}")
     live = [q for q in parsed.questions if q.retired is None and not q.not_in_rounds]
     at = when(a.at)
-    who = rounds.to_ask(parsed, datetime.fromisoformat(at), wrote(st))
+    who = rounds.to_ask(parsed, datetime.fromisoformat(at), wrote=wrote(st))
     if not live or not who:
         raise Refused("тянуть не из чего или некого спрашивать: нужен действующий вопрос и работающая сессия (с карточкой, "
                       "и задача открыта или двигалась, или писала тебе за последний час)")
@@ -2652,7 +2675,7 @@ def c_seen(st: Raw, a: argparse.Namespace) -> None:
 RED_WORKERS = 4   # parallel watcher calls in red: GitHub's rate, not the host, is the limit
 
 
-def read_code(st: Raw, name: str) -> None:
+def read_code(st: Raw, name: state_model.ReadCmd) -> None:
     """In an open tick: a fresh code on the output's first line; the tick is taken only with it (owner 17 Dec)."""
     t = parse_state(st).tick
     if t is None or t.accept is not None:
@@ -2713,7 +2736,7 @@ def told_message(st: Raw, name: str, msg: str) -> reconcile.Sent:
         if not isinstance(m, reconcile.Sent) or m.to != name:
             raise Refused(f"нужно твоё сообщение сессии {name}, а {msg} — не оно")
         return m
-    hit = [m for m in sent if m.to == name and msg in (f"{m.at.astimezone():%H:%M}", f"{m.at.astimezone():%H:%M:%S}")]
+    hit = [m for m in sent if m.to == name and at_ref(msg, m.at)]
     if len(hit) != 1:
         raise Refused(f"{msg}: твоих сообщений сессии {name} с таким временем — {len(hit)}")
     return hit[0]
@@ -3156,7 +3179,7 @@ def task_premise(st: Raw, a: argparse.Namespace) -> Raw:
     if m is None or not m.group(2).strip():
         raise Refused("--source: msg:ЧЧ:ММ (сообщение сессии), path:/путь (файл или папка) или run:номер (прогон)")
     kind, ref = m.group(1), m.group(2).strip()
-    if kind == "msg" and len([h for h in messages(st)[1] if ref in (f"{h.at.astimezone():%H:%M}", f"{h.at.astimezone():%H:%M:%S}")]) != 1:
+    if kind == "msg" and len([h for h in messages(st)[1] if at_ref(ref, h.at)]) != 1:
         raise Refused(f"--source msg:{ref}: нужно ровно одно сообщение сессии в это время (ctl.py untracked)")
     if kind == "path" and not Path(ref).exists():
         raise Refused(f"--source path:{ref}: такого пути нет")
@@ -4234,6 +4257,7 @@ def main(argv: list[str]) -> int:
                     except Refused:   # the reconciliation of his messages was never started: nothing to list
                         left = []
                     SLIPS_READ.touch()
+                    HANDOVER_READ.touch()
                     print(slips_block(parse_state(st), datetime.now().astimezone()) + "\n")
                     print(handover.render(parse_state(st), datetime.now().astimezone(),
                                           [f"{s.at.astimezone():%d.%m %H:%M}: {s.head}" for s in left], later_holes(st)))

@@ -26,7 +26,7 @@ def ctl_env(tmp: Path) -> dict[str, str]:
            "CONTROL_GH": str(tmp / "gh") if (tmp / "gh").exists() else "false",
            "CONTROL_VM_TOOL": str(tmp / "vmtool") if (tmp / "vmtool").exists() else "false",
            "CONTROL_PROJECTS": str(tmp / "projects"), "CONTROL_USAGE_LOG": str(tmp / "usage.jsonl"),
-           "CONTROL_SEED": "7"}   # the lot is drawn with a fixed seed: a test gets the same questions every run   # never the real code host from a test
+           "CONTROL_COMPACTED_AT": str(tmp / "compacted-at"), "CONTROL_SEED": "7"}   # the lot is drawn with a fixed seed: a test gets the same questions every run   # never the real code host from a test
 
 
 def state(tmp: Path) -> dict:
@@ -3259,3 +3259,19 @@ def test_a_session_that_wrote_within_the_hour_is_asked_and_a_round_drawn_by_hand
     assert "Q-9" in refused(tmp_path, "round-draw", "--questions", "Q-1", "Q-2", "Q-9")
     out = run(tmp_path, "round-draw", "--questions", "Q-1", "Q-2", "Q-4").stdout
     assert out.splitlines()[:2] == ["Q-1 Q-2 Q-4", "спросить: alpha"]
+
+
+def test_after_the_hooks_compaction_stamp_handover_and_slips_are_both_read_first(tmp_path: Path) -> None:
+    """Owner to the dispatcher 17 Dec: «Как заставить тебя перечитывать свои правила и реестр промахов после сжатия?»"""
+    owner_ready(tmp_path)
+    ok(tmp_path, "tick-open")
+    from datetime import datetime
+    (tmp_path / "compacted-at").write_text(datetime.now().isoformat(timespec="seconds") + "\n")
+    dec = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "y", "--undo", "yes")
+    for cmd in (dec, ("reconcile", "--start", "2000-01-01T00:00+00:00"), ("tick-accept", "--why", "в обход")):
+        assert "ctl.py handover, ctl.py slips" in refused(tmp_path, *cmd)
+    run(tmp_path, "slips")
+    assert "ctl.py handover" in (err := refused(tmp_path, *dec)) and "ctl.py slips" not in err
+    run(tmp_path, "handover")
+    ok(tmp_path, *dec)
+    ok(tmp_path, "reconcile", "--start", "2000-01-01T00:00+00:00")

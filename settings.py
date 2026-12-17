@@ -38,6 +38,7 @@ _PATHS: dict[str, tuple[str, str | None]] = {
     "product_repo": ("CONTROL_REPO", None),
     "memory_index": ("CONTROL_MEMORY_INDEX", None),
     "vm_tool": ("CONTROL_VM_TOOL", None),
+    "compacted_at": ("CONTROL_COMPACTED_AT", None),
 }
 _TEXTS: dict[str, tuple[str, str]] = {
     "dispatcher_name": ("CONTROL_DISPATCHER_NAME", "dispatcher"),
@@ -73,6 +74,7 @@ class Settings:
     dispatcher_name: str          # the dispatcher session's title: how a newer transcript of it is recognised
     session_prefix: str           # stripped from session names on the page
     vm_tool: Path | None          # prints the VM list as JSON (`<tool> list --json`); None: the stand is never seen free
+    compacted_at: Path | None     # the dispatcher's after-compaction hook writes the time here; None or missing: no gate
     gh: str
     pr_watch: str
     junit_prefix: str             # CI artifacts holding JUnit results start with this
@@ -146,7 +148,7 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
     return Settings(state_dir=base, state=path("state"), usage_log=path("usage_log"), hamster_dir=path("hamster_dir"),
                     published_dir=path("published_dir"), tracker=path("tracker"), questions=path("questions"),
                     digest=path("digest"), chronicle=path("chronicle"), evidence_dir=path("evidence_dir"), dispatcher_log=paths["dispatcher_log"],
-                    product_repo=paths["product_repo"], memory_index=paths["memory_index"], vm_tool=paths["vm_tool"],
+                    product_repo=paths["product_repo"], memory_index=paths["memory_index"], vm_tool=paths["vm_tool"], compacted_at=paths["compacted_at"],
                     dispatcher_name=word("dispatcher_name"), session_prefix=word("session_prefix"), gh=word("gh"),
                     pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"),
                     publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]),
