@@ -21,6 +21,14 @@ REFUSED = [
     "cat ../a/webapp/.env | tee webapp/.env",
     "sed 's/a/b/' ../a/webapp/.env > webapp/.env",
     "ln -s ../a/webapp/.env webapp/.env",
+    "cp webapp/.env.example webapp/.env",
+    "cd webapp && cp .env.example .env",
+    "sed 's/a/b/' webapp/.env.example > webapp/.env",
+    "sed 's/POSTGRES_DB/POSTGRES_DB/' webapp/.env.example > webapp/.env",
+    "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=/' webapp/.env.example > webapp/.env",
+    "sed 's/a/b/' webapp/.env.example > webapp/.env  # POSTGRES_DB",
+    "sed '/^POSTGRES_DB/d' webapp/.env.example > webapp/.env",
+    "sed 's/^POSTGRES_DB=.*/&/' webapp/.env.example > webapp/.env",
     'cat ../a/webapp/.env > "webapp/.env"',
     "cd webapp && cp ../../a/webapp/.env .env",
     "sudo cp ../a/webapp/.env webapp/.env",
@@ -31,17 +39,15 @@ REFUSED = [
     "cp ../a/webapp/.env webapp/.env 2>/dev/null",
 ]
 ALLOWED = [
-    "sed 's/^DB_NAME=.*/DB_NAME=wt1/' webapp/.env.example > webapp/.env",
+    "sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt1/' webapp/.env.example > webapp/.env",
     "sed -i 's/a/b/' webapp/.env",
-    "sed 's|^DB=.*|DB=wt1|; s|x|y|' webapp/.env.example > webapp/.env",
-    "cd webapp && sed 's/a/b/' .env.example > .env",
+    "sed 's|^POSTGRES_DB=.*|POSTGRES_DB=wt1|; s|x|y|' webapp/.env.example > webapp/.env",
+    "cd webapp && sed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt2/' .env.example > .env",
     "ls webapp 2>&1 > /tmp/list",
     "cat webapp/.env",
     "grep DB_NAME ../a/webapp/.env",
     "cp webapp/.env.example /tmp/x",
     "cp webapp/.env.example webapp/.env.example.bak",
-    "cp webapp/.env.example webapp/.env",
-    "cd webapp && cp .env.example .env",
     "git status",
 ]
 
@@ -54,7 +60,7 @@ def run(command: str, cwd: str = "/w") -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize("command", REFUSED)
 def test_a_webapp_env_copied_from_elsewhere_is_refused(command: str) -> None:
     r = run(command)
-    assert r.returncode == 2 and ".env.example" in r.stderr
+    assert r.returncode == 2 and "своя база" in r.stderr
 
 
 @pytest.mark.parametrize("command", ALLOWED)
