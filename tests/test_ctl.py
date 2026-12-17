@@ -3233,3 +3233,17 @@ def test_a_tick_is_taken_only_with_red_and_behind_read_and_a_round_asked(tmp_pat
        "--cost", "одно сообщение")
     err = run(tmp_path, "tick-accept", *codes).stderr                                     # older holes may still hold it
     assert "вывод не прочитан" not in err and "за круг не было" not in err and "не закрыт" not in err
+
+
+def test_a_question_of_an_open_request_is_not_asked_again_under_another_kind(tmp_path: Path) -> None:
+    """Owner 17 Dec: only new-ask caught a repeat; the open request's question inside an answer is refused too."""
+    owner_ready(tmp_path)                                         # A-1 «Можно?» is open
+    ok(tmp_path, "ask", "--observed", "none", "A-2", "--urgency", "soon", "--blocks", "стенд", "--from", "proj-96",
+       "--what", "Отдать стенд сессии форм на ночь?", "--action", "Ответить да или нет", "--at", ago(120))
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 5))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "a.txt").write_text("Всё идёт. И ещё: отдаём стенд сессии форм на ночь?")
+    assert "A-2" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
+    (tmp_path / "b.txt").write_text("Всё идёт. Стенд сессии форм ждёт твоего ответа на странице.")
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "b.txt"))

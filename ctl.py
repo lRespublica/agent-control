@@ -1507,10 +1507,21 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                     raise Refused(f"в тексте нет строки о версии дословно — «{a.version}»")
             elif a.version:
                 raise Refused("--version — только у риска о поломке")
+    if text is not None and (again := asked_again(s, text, a.ask if kind == "new_ask" else None)):
+        raise Refused(f"в тексте снова вопрос открытого запроса {again[0]} — он открыт на странице, повтор в чате не принимается")
     if text is not None and kind not in OTHERS_TURN and not owner_turn(st, t.since, at):
         raise Refused(f"ход начат не его сообщением (сессия, уведомление, таймер): «{a.kind}» в таком ходе не пишут — только "
                       + ", ".join(k for k, v in TOLD_FLAGS.items() if v in OTHERS_TURN))
     return fact
+
+
+QUESTION = re.compile(r"[^.!?\n]*\?")
+
+
+def asked_again(s: State, text: str, asking: str | None) -> list[str]:
+    """Open requests whose question a question sentence of the text repeats; the request being asked now is not a repeat."""
+    qs = [(str(n), q.group(0)) for n, q in enumerate(QUESTION.finditer(text))]
+    return [x.id for x in s.owner_asks if isinstance(x.status, state_model.AskOpen) and x.id != asking and qs and similar.similar(x.what, qs)]
 
 
 OTHERS_TURN: frozenset[state_model.ToldKind] = frozenset({"merged", "stopped", "new_ask", "round"})   # owner 17 Dec
