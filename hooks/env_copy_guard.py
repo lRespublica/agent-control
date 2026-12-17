@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (Bash): a */webapp/.env is made only by sed from .env.example, never copied from another .env.
+"""PreToolUse hook (Bash): a */webapp/.env is made only from .env.example (sed or a copy), never from another .env.
 
 17 Dec: a session copied webapp/.env out of another session's worktree, so it ran on that worktree's database.
 Exit 2 with the reason on stderr refuses the command; an unreadable event passes (the hook never breaks Bash).
@@ -21,7 +21,7 @@ SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;"})
 WRITES = frozenset({">", ">>", "&>", "&>>", ">|"})
 DUPS = frozenset({">&", "<&", "<", "<<", "<<<"})
 REASON = ("webapp/.env не копируют из другой рабочей копии: у каждой своя тестовая база. "
-          "Делай его из образца: sed '…' webapp/.env.example > webapp/.env")
+          "Делай его из образца: cp webapp/.env.example webapp/.env или sed '…' webapp/.env.example > webapp/.env")
 
 
 def _tokens(command: str) -> list[str]:
@@ -45,6 +45,10 @@ def _commands(tokens: Sequence[str]) -> list[list[str]]:
 
 def _is_env(path: str, in_webapp: bool) -> bool:
     return bool(ENV.search(path)) or (in_webapp and path in {".env", "./.env"})
+
+
+def _is_template(path: str) -> bool:
+    return path.endswith(".env.example")
 
 
 def _is_webapp_dir(path: str, in_webapp: bool) -> bool:
@@ -82,12 +86,13 @@ def refusal(command: str, cwd: str = "") -> str | None:
             if inner:
                 return inner
         if any(_is_env(t, in_webapp) for t in targets) and not (
-                verb == "sed" and any(w.endswith(".env.example") for w in args)
+                verb == "sed" and any(_is_template(w) for w in args)
                 and not any(_is_env(w, in_webapp) for w in args)):
             return REASON
         if verb in COPIERS and args:
             dest, sources = args[-1], args[:-1]
-            if _is_env(dest, in_webapp) or (_is_webapp_dir(dest, in_webapp)
+            from_example = all(_is_template(src) for src in sources)   # the template itself: no other worktree's db
+            if (_is_env(dest, in_webapp) and not from_example) or (_is_webapp_dir(dest, in_webapp)
                                             and any(s.rsplit("/", 1)[-1] == ".env" for s in sources)):
                 return REASON
         if verb == "tee" and any(_is_env(a, in_webapp) for a in args):
