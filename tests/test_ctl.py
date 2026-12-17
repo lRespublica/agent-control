@@ -2018,7 +2018,7 @@ def test_at_the_cap_and_not_before_the_tick_says_stop_and_waits_for_who_stopped(
     assert "какие сессии остановлены" in refused(tmp_path, "tick-accept", "--why", "в обход")    # not bypassable
     refused(tmp_path, "limit-stopped")
     ok(tmp_path, "limit-stopped", "--session", "alpha", "--session", "beta")
-    assert state(tmp_path)["tick"]["limit"]["stopped"] == ["alpha", "beta"]
+    assert state(tmp_path)["tick"]["limit"]["stopped"] == ["alpha", "beta"] and state(tmp_path)["work_stopped"]
     ok(tmp_path, "tick-accept")
     monkeypatch.delenv("CONTROL_LIMIT_CAP")
     monkeypatch.setenv("CONTROL_USAGE_CMD", "echo 'Current week (all models): 99% used'")
@@ -2763,7 +2763,8 @@ def test_round_results_go_to_the_owner_once_per_recorded_round(tmp_path: Path) -
     told_log(tmp_path, ("spoke", fixed.read_text(), 0))
     assert "уже" in refused(tmp_path, *say, str(full))                        # sent: the round is told
     (tmp_path / "risk.txt").write_text("Риск: недельный лимит у предела.")
-    ok(tmp_path, "owner-say", "--kind", "risk", "--file", str(tmp_path / "risk.txt"), "--observed", "none")
+    assert "ход начат не его" in refused(tmp_path, "owner-say", "--kind", "risk", "--file", str(tmp_path / "risk.txt"),
+                                         "--observed", "none")
     ok(tmp_path, "round-draw")
     assert "не записан" in refused(tmp_path, *say, str(full))                    # a new lot: its round first
 
@@ -3011,7 +3012,7 @@ def test_a_silence_line_follows_another_only_with_news_and_after_a_pause(tmp_pat
     setup(b := tmp_path / "b", 10, ("heard", "alpha|НАХОДКА | формы | поле не заполнено", 5))
     assert "15 мин" in refused(b, *say, str(b / "s.txt"))
     setup(c := tmp_path / "c", 40, ("heard", "alpha|НАХОДКА | формы | поле не заполнено", 20))
-    ok(c, *say, str(c / "s.txt"))
+    assert "ход начат не его" in refused(c, *say, str(c / "s.txt"))                       # owner 17 Dec: not in a session's turn
 
 
 def test_a_stand_window_is_closed_with_its_passes_saved_whole(tmp_path: Path) -> None:
@@ -3155,8 +3156,48 @@ def test_a_refused_owner_message_names_the_kind_it_would_pass_as(tmp_path: Path)
     ok(tmp_path, "owner-say", "--start", ago(60))
     (tmp_path / "m.txt").write_text("Нового нет.")
     err = refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "m.txt"))
-    assert "ничего не писал" in err and "пройдёт как: --kind silence" in err
+    assert "ничего не писал" in err and "ни один вид" in err
     before = state(tmp_path)
     out = run(tmp_path, "owner-say", "--try-kinds", "--file", str(tmp_path / "m.txt")).stdout
-    assert "silence: пройдёт" in out and "answer: нет — " in out
+    assert "silence: нет — ход начат не его" in out and "answer: нет — " in out
     assert state(tmp_path).get("owner_told") == before.get("owner_told")             # nothing written
+
+
+def test_a_minute_names_todays_unreconciled_message_before_yesterdays_mark(tmp_path: Path) -> None:
+    """W-99: yesterday's mark and today's message in the same minute; the minute reconciles today's, not the old mark."""
+    owner_ready(tmp_path)
+    sent(tmp_path, ("вчерашнее", 24 * 60), ("сегодняшнее", 0))
+    ok(tmp_path, "reconcile", "1", "--none", "--why", "без решения")
+    hm = run(tmp_path, "unrecorded").stdout.split()[1][:5]
+    ok(tmp_path, "reconcile", hm, "--none", "--why", "без решения")
+    assert "сегодняшнее" not in run(tmp_path, "unrecorded").stdout
+
+
+def test_a_turn_a_session_started_takes_only_merged_stopped_new_ask_and_round(tmp_path: Path) -> None:
+    """W-97, owner 17 Dec: a retelling marked risk or silence in a session's turn is refused; his unanswered message opens
+    a turn where risk passes, even with a session's message after it."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    told_log(tmp_path, ("said", "как там?", 50), ("spoke", "Идёт.", 40), ("heard", "alpha|ГОТОВО | формы | сделано", 5))
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    (tmp_path / "r.txt").write_text("Риск: недельный лимит у предела.")
+    say = ("owner-say", "--kind", "risk", "--observed", "none", "--file", str(tmp_path / "r.txt"))
+    assert "ход начат не его" in refused(tmp_path, *say)
+    told_log(tmp_path, ("said", "как там?", 50), ("spoke", "Идёт.", 40), ("said", "а лимит?", 10),
+             ("heard", "alpha|ГОТОВО | формы | сделано", 5))
+    ok(tmp_path, *say)
+
+
+def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_later_word(tmp_path: Path, monkeypatch) -> None:
+    """Owner 17 Dec: after a stop «продолжай» to a session counts only with his word recorded later; no threshold below
+    his cap and no request to spare the limit (W-98)."""
+    monkeypatch.setenv("CONTROL_LIMIT_CAP", "40")
+    owner_ready(tmp_path)
+    ok(tmp_path, "pause", "on", "--said", "стой", "--at", ago(60))
+    sent(tmp_path, ("Продолжай работу", 10), ("Остановись на 35 % лимита", 9), ("Береги расход лимита", 8), ("Остановись на 40 %", 7))
+    assert "прямому слову" in refused(tmp_path, "reconcile", "1", "--none", "--why", "возобновление")
+    assert "35 %" in refused(tmp_path, "reconcile", "2", "--none", "--why", "порог")
+    assert "беречь" in refused(tmp_path, "reconcile", "3", "--none", "--why", "расход")
+    ok(tmp_path, "reconcile", "4", "--none", "--why", "ровно на пределе")
+    ok(tmp_path, "ruling", "Продолжайте", "--area", "agents", "--about", ABOUT, "--at", ago(20))
+    ok(tmp_path, "reconcile", "1", "--none", "--why", "возобновление по его слову")

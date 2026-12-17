@@ -272,6 +272,25 @@ NO_RAISE = ("владелец, 14.12: «Никогда не спрашивай �
             "пользоваться» — назови замер (процент, ход, когда остановка) и что успеет до неё, без просьбы о пределе")
 
 
+RESUME = re.compile(r"продолж|возобнов|\bснят[оаы]?\b", re.IGNORECASE)
+THRESHOLD = re.compile(r"(\d{1,3})\s*%", re.IGNORECASE)
+STOP_WORDS = re.compile(r"предел|лимит|останов|стоп", re.IGNORECASE)
+SPARE = re.compile(r"(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
+
+
+def to_session_gate(s: State, text: str, at: datetime) -> None:
+    """Owner 17 Dec: no resuming after a stop without his word recorded later; no stop threshold below the cap, no thrift."""
+    stops = [x for x in (s.work_stopped, *(p.at for p in (s.later.pause if s.later else ()) if p.on)) if x and x < at]
+    if stops and RESUME.search(text) and not any(r.at > max(stops) for r in s.rulings):
+        raise Refused(f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
+                      "прямому слову, записанному позже (ctl.py ruling …)")
+    cap = SETTINGS.limit_cap
+    if cap is not None and STOP_WORDS.search(text) and (low := [int(m.group(1)) for m in THRESHOLD.finditer(text) if int(m.group(1)) < cap]):
+        raise Refused(f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера")
+    if SPARE.search(text):
+        raise Refused("просьба беречь расход: владелец не велел экономить — единственная остановка на его пределе")
+
+
 def no_limit_raise(*texts: str | None) -> None:
     if any(t and LIMIT_RAISE.search(t) for t in texts):
         raise Refused(NO_RAISE)
@@ -1166,7 +1185,8 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
     rec_items = lst(cast(Raw, st["reconciled"]), "items")
     marked = [x for x in rec_items if a.ref in (f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M}",
                                                 f"{datetime.fromisoformat(cast(str, x['at'])).astimezone():%H:%M:%S}")]
-    if not a.ref.isdigit() and len(marked) == 1:  # correcting an earlier mark: kept, with when it changed
+    pend = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+    if not a.ref.isdigit() and not pend and len(marked) == 1:  # correcting a mark: only if no unreconciled one has that time
         if a.decision:
             decision_before(st, a.decision, datetime.fromisoformat(cast(str, marked[0]["at"])))
             marked[0]["decision"] = a.decision
@@ -1180,10 +1200,11 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"номера {n} нет: несверенных {len(todo)}")
         hit = [todo[n - 1]]
     else:
-        hit = [s for s in todo if a.ref in (f"{s.at.astimezone():%H:%M}", f"{s.at.astimezone():%H:%M:%S}")]
+        hit = pend
         if len(hit) != 1:
             raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
     s = hit[0]
+    to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at)
     none_gate(st, f"{s.summary} {s.text}", a.decision, a.why)
     if a.decision:
         decision_before(st, a.decision, s.at)
@@ -1446,8 +1467,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 if " ".join(ob.caveat.split()) not in " ".join(text.split()):
                     raise Refused(f"{a.ask} наблюдалось {state_model.OBSERVED[ob.where]}: в тексте нет оговорки дословно — «{ob.caveat}»")
         case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
-            since = max([t.since, *(x.at for x in dispatcher_found(st).spoke if x.at < at)])   # cleared, unsent: rewritable
-            if not [x for x in dispatcher_found(st).said if since < x.at <= at]:
+            if not owner_turn(st, t.since, at):   # a cleared, unsent answer is rewritable
                 raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
         case "silence":
             if size > SILENCE_MAX:
@@ -1487,7 +1507,20 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                     raise Refused(f"в тексте нет строки о версии дословно — «{a.version}»")
             elif a.version:
                 raise Refused("--version — только у риска о поломке")
+    if text is not None and kind not in OTHERS_TURN and not owner_turn(st, t.since, at):
+        raise Refused(f"ход начат не его сообщением (сессия, уведомление, таймер): «{a.kind}» в таком ходе не пишут — только "
+                      + ", ".join(k for k, v in TOLD_FLAGS.items() if v in OTHERS_TURN))
     return fact
+
+
+OTHERS_TURN: frozenset[state_model.ToldKind] = frozenset({"merged", "stopped", "new_ask", "round"})   # owner 17 Dec
+
+
+def owner_turn(st: Raw, since: datetime, at: datetime) -> bool:
+    """He wrote after the last message to him: the turn answers him."""
+    f = dispatcher_found(st)
+    last = max([since, *(x.at for x in f.spoke if x.at < at)])
+    return any(last < x.at <= at for x in f.said)
 
 
 def told_round(s: State, items: Sequence[state_model.Told], text: str | None) -> int:
@@ -1738,6 +1771,7 @@ def c_limit_stopped(st: Raw, a: argparse.Namespace) -> None:
     if t is None or t.limit is None or t.accept is not None:
         raise Refused("открытого тика с приказом о пределе нет")
     cast(Raw, cast(Raw, st["tick"])["limit"])["stopped"] = list(a.session)
+    st["work_stopped"] = now_iso()
 
 
 def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:

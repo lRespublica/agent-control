@@ -978,6 +978,7 @@ class State:
     nones: tuple[datetime, ...] = ()
     key_budget: KeyBudget | None = None   # times of «nothing to record» marks in a row; a mark with a record empties it
     tips: tuple[TipMove, ...] = ()        # the reference tip moved: counts from runs before it are stale
+    work_stopped: datetime | None = None  # the last stop at the weekly cap: resuming needs his word recorded after it
 
 
 @dataclass(frozen=True)
@@ -1422,7 +1423,7 @@ SECTIONS = ("owner_asks", "decisions", "sessions", "milestones", "rulings")
 
 
 def parse_state(raw: object) -> State:
-    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs", "nones", "key_budget", "tips"})
+    d = _obj(raw, "state", {"version", *SECTIONS}, {"checked", "reconciled", "owner_reconciled", "timing", "later", "reports", "corrections", "questions", "rounds", "behind", "slips", "watchers", "red", "page_accepted", "board", "dispatcher_logs", "tick", "stand_windows", "full_runs", "owner_told", "red_causes", "stand_waits", "priority", "runs", "nones", "key_budget", "tips", "work_stopped"})
     if d["version"] != VERSION:
         raise ParseError(f"state.version: ожидалась {VERSION}")
     sess = d["sessions"]
@@ -1476,7 +1477,8 @@ def parse_state(raw: object) -> State:
                tuple(_time(x, "nones") for x in _list(d["nones"], "nones")) if "nones" in d else (),
                key_budget(d["key_budget"]) if "key_budget" in d else None,
                tuple(TipMove(_time(t["at"], "tips.at"), _str(t["tip"], "tips.tip"), _str(t["why"], "tips.why"))
-                     for t in (_obj(x, "tips", {"at", "tip", "why"}) for x in _list(d["tips"], "tips"))) if "tips" in d else ())
+                     for t in (_obj(x, "tips", {"at", "tip", "why"}) for x in _list(d["tips"], "tips"))) if "tips" in d else (),
+               _time(d["work_stopped"], "work_stopped") if "work_stopped" in d else None)
     _unique(list(st.dispatcher_logs), "dispatcher_logs")
     _unique([b.id for b in st.board], "board.id")
     _unique([w.name for w in st.watchers], "watchers.name")
