@@ -2949,9 +2949,16 @@ def test_a_product_decision_on_what_a_page_means_names_who_answers_it(tmp_path: 
     assert "--owner-of-question" in refused(tmp_path, *base, "--page-meaning", "yes")
     assert "--owner-why" in refused(tmp_path, *base, "--page-meaning", "yes", "--owner-of-question", "model")
     code = (*base, "--page-meaning", "yes", "--owner-of-question", "code", "--owner-why", "строение страницы — у DOM (AC-9)")
-    assert "--structural-only" in refused(tmp_path, *code)
-    ok(tmp_path, *code, "--structural-only", "тег и тип поля")
-    ok(tmp_path, *base, "--page-meaning", "yes", "--owner-of-question", "model", "--owner-why", "назначение поля — у модели (AC-11)")
+    seen = ("--reproduced", "причина воспроизведена на сохранённом шаге: проход 12.12, шаг 4, поле пусто")
+    assert "--structural-only" in refused(tmp_path, *code, *seen)
+    ok(tmp_path, *code, *seen, "--structural-only", "тег и тип поля")
+    model = (*base, "--page-meaning", "yes", "--owner-of-question", "model", "--owner-why", "назначение поля — у модели (AC-11)")
+    assert "--reproduced" in refused(tmp_path, *model)                      # 17 Dec: cause named before it was checked
+    assert "--reproduced" in refused(tmp_path, *model, "--reproduced", "думаю, дело в поле")
+    assert "--reproduced" in refused(tmp_path, *model, "--reproduced", "причина воспроизведена на сохранённом шаге: ")
+    assert "--reproduced" in refused(tmp_path, *model, "--at", "2026-12-16T10:00:00+04:00")   # no backdating past it
+    ok(tmp_path, *model, *seen)
+    assert "--reproduced" in refused(tmp_path, *base, "--page-meaning", "no", *seen)    # only page-meaning decisions carry it
     assert "--page-meaning" in refused(tmp_path, "decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "b",
                                        "--undo", "no", "--page-meaning", "no")          # only product decisions carry it
 

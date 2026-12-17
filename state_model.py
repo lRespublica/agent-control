@@ -317,6 +317,11 @@ class PageOwner:
     owner: PageAnswerer
     why: str
     structural: str | None   # for code only, and required there: the structural facts it reads
+    reproduced: str | None   # where the cause was replayed on a saved step, text after REPRODUCED; None only before the rule
+
+
+REPRODUCED = "причина воспроизведена на сохранённом шаге: "
+REPRODUCED_SINCE = datetime.fromisoformat("2026-12-17T15:00:00+04:00")
 
 
 @dataclass(frozen=True)
@@ -1366,18 +1371,22 @@ def _decision(v: object, w: str) -> Decision:
                     _opt_str(d, "by", w), _opt_str(d, "superseded_by", w),
                     _answers(d["answers"], f"{w}.answers") if "answers" in d else None, None,
                     *_ending(d, w), pr=_int(d["pr"], f"{w}.pr", 1) if "pr" in d else None,
-                    page=page_meaning(d["page_meaning"], f"{w}.page_meaning") if "page_meaning" in d else None)
+                    page=page_meaning(d["page_meaning"], f"{w}.page_meaning", _time(d["at"], f"{w}.at")) if "page_meaning" in d else None)
 
 
-def page_meaning(v: object, w: str) -> Literal["no"] | PageOwner:
+def page_meaning(v: object, w: str, at: datetime) -> Literal["no"] | PageOwner:
     if v == "no":
         return "no"
-    d = _obj(v, w, {"owner", "why"}, {"structural"})
+    d = _obj(v, w, {"owner", "why"}, {"structural", "reproduced"})
     owner = _lit(d["owner"], f"{w}.owner", PAGE_ANSWERERS)
     if (owner == "code") != ("structural" in d):
         raise ParseError(f"{w}: при ответчике code нужны --structural-only «какие структурные факты, без положения, порядка "
                          "и порогов»; у model и route их нет")
-    return PageOwner(owner, _str(d["why"], f"{w}.why"), _opt_str(d, "structural", w))
+    seen = _opt_str(d, "reproduced", w)
+    if (seen is None and at >= REPRODUCED_SINCE) or (seen is not None and not seen.strip()):
+        raise ParseError(f"{w}: о смысле страницы нужно --reproduced «{REPRODUCED}где и что видели» — "
+                         "сначала воспроизведи причину на сохранённом шаге")
+    return PageOwner(owner, _str(d["why"], f"{w}.why"), _opt_str(d, "structural", w), seen)
 
 
 def _ending(d: Mapping[str, object], w: str) -> tuple[str | None, datetime | None]:

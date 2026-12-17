@@ -381,15 +381,21 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
             if a.owner_of_question is None or not a.owner_why:
                 raise Refused("о смысле страницы: --owner-of-question code|model|route и --owner-why «почему по правилам "
                               "проекта (AC-9..12, без антенн) на это отвечает он»")
-            raw: Raw = {"owner": a.owner_of_question, "why": a.owner_why,
+            seen = (a.reproduced or "").removeprefix(state_model.REPRODUCED).strip()
+            if a.reproduced is None or seen == a.reproduced.strip() or not seen:   # 17 Dec: cause named before checked
+                raise Refused(f"о смысле страницы: --reproduced «{state_model.REPRODUCED}где и что видели» — сначала "
+                              "воспроизведи причину на сохранённом шаге")
+            raw: Raw = {"owner": a.owner_of_question, "why": a.owner_why, "reproduced": seen,
                         **({"structural": a.structural_only} if a.structural_only else {})}
             try:
-                state_model.page_meaning(raw, "решение")
+                state_model.page_meaning(raw, "решение", datetime.fromisoformat(str(item["at"])))
             except state_model.ParseError as e:
                 raise Refused(str(e)) from e
             item["page_meaning"] = raw
     elif a.page_meaning is not None:
         raise Refused("--page-meaning — только у решений --area product")
+    if a.reproduced is not None and item.get("page_meaning") in (None, "no"):
+        raise Refused("--reproduced — только у решений --page-meaning yes")
     if a.area == "product":   # 11 Dec: compare with the version that worked before changing behaviour
         if bool(a.last_good) == bool(a.no_last_good):
             raise Refused("решение о продукте: --last-good «версия, которая дошла до конца на настоящей вакансии, и где это "
@@ -3713,6 +3719,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ себе на вопрос из списка")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"))
     s.add_argument("--page-meaning", choices=("yes", "no"), help="для --area product: решение о том, что значит страница")
+    s.add_argument("--reproduced", help="для --page-meaning yes: «причина воспроизведена на сохранённом шаге: …»")
     s.add_argument("--owner-of-question", choices=state_model.PAGE_ANSWERERS, help="кто по правилам отвечает на вопрос о странице")
     s.add_argument("--owner-why", help="почему по правилам проекта (AC-9..12, без антенн) отвечает он")
     s.add_argument("--structural-only", help="для code: какие структурные факты, без положения, порядка и порогов")
