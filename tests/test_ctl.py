@@ -3247,3 +3247,15 @@ def test_a_question_of_an_open_request_is_not_asked_again_under_another_kind(tmp
     assert "A-2" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))
     (tmp_path / "b.txt").write_text("Всё идёт. Стенд сессии форм ждёт твоего ответа на странице.")
     ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "b.txt"))
+
+
+def test_a_session_that_wrote_within_the_hour_is_asked_and_a_round_drawn_by_hand_is_recorded(tmp_path: Path) -> None:
+    """17 Dec: five sessions worked, the tool saw none (no tasks entered) and the dispatcher drew by hand."""
+    questions_ready(tmp_path)
+    ok(tmp_path, "session", "alpha", "--about", "x", "--where", "y", "--no-code", "тест")
+    told_log(tmp_path, ("heard", "alpha|ГОТОВО | формы | сделано", 90))
+    assert "некого спрашивать" in refused(tmp_path, "round-draw")                          # wrote, but long ago
+    told_log(tmp_path, ("heard", "alpha|ГОТОВО | формы | сделано", 20), ("heard", "scout|без карточки", 10))
+    assert "Q-9" in refused(tmp_path, "round-draw", "--questions", "Q-1", "Q-2", "Q-9")
+    out = run(tmp_path, "round-draw", "--questions", "Q-1", "Q-2", "Q-4").stdout
+    assert out.splitlines()[:2] == ["Q-1 Q-2 Q-4", "спросить: alpha"]

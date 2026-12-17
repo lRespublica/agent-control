@@ -1795,7 +1795,7 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     if unread := [n for n in state_model.READ_CMDS if not t.read.get(n) or getattr(a, f"{n}_seen") != t.read[n]]:
         raise Refused(f"вывод не прочитан в этом тике: {', '.join(unread)} — запусти и прочти, код с первой строки: "
                       + " ".join(f"--{n}-seen КОД" for n in unread))
-    if (rh := round_hole(parse_state(st), t)) is not None:
+    if (rh := round_hole(st, parse_state(st), t)) is not None:
         raise Refused(rh)
     if t.limit is not None and t.limit.stopped is None:
         raise Refused(f"недельный лимит {t.limit.pct} % при пределе {t.limit.cap} %: тик не принимается, пока не записано, "
@@ -1826,10 +1826,15 @@ def c_tick_accept(st: Raw, a: argparse.Namespace) -> None:
     print(sid)
 
 
-def round_hole(s: State, t: state_model.Tick) -> str | None:
+def wrote(st: Raw) -> list[tuple[str, datetime]]:
+    """Who wrote the dispatcher and when: a session that wrote within the hour is working."""
+    return [(h.who, h.at) for h in dispatcher_found(st).heard]
+
+
+def round_hole(st: Raw, s: State, t: state_model.Tick) -> str | None:
     """Working sessions and no closed round of three questions since the last acceptance: the tick is not taken."""
     since = max([x for x in (t.clean_at, *(b.at for b in t.bypasses)) if x], default=t.at - timedelta(hours=1))
-    if not rounds.to_ask(s, t.at):
+    if not rounds.to_ask(s, t.at, wrote(st)):
         return None
     r = s.rounds
     if r is None or not r.draws or r.draws[-1].at <= since:
@@ -2334,13 +2339,20 @@ def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"прошлый жребий ({', '.join(d.questions)}) не закрыт; не спрошены: {', '.join(rounds.not_asked(parsed.rounds, d))}")
     live = [q for q in parsed.questions if q.retired is None and not q.not_in_rounds]
     at = when(a.at)
-    who = rounds.to_ask(parsed, datetime.fromisoformat(at))
+    who = rounds.to_ask(parsed, datetime.fromisoformat(at), wrote(st))
     if not live or not who:
-        raise Refused("тянуть не из чего или некого спрашивать: нужен действующий вопрос и работающая сессия")
+        raise Refused("тянуть не из чего или некого спрашивать: нужен действующий вопрос и работающая сессия (с карточкой, "
+                      "и задача открыта или двигалась, или писала тебе за последний час)")
     last = max([d.at for d in parsed.rounds.draws] + [x.at for x in parsed.rounds.items] if parsed.rounds else [], default=None)
     if last is not None and datetime.fromisoformat(at) < last:
         raise Refused(f"жребий раньше последнего жребия или круга ({last.astimezone():%d.%m %H:%M}): прошлый круг закрыл бы его")
-    picked = rounds.draw(live, RNG)
+    if a.questions:   # a round drawn by hand: the questions named, every one in force
+        by_id = {q.id: q for q in live}
+        if bad := [x for x in a.questions if x not in by_id]:
+            raise Refused(f"не действующие в кругах вопросы: {', '.join(bad)} — ctl.py questions")
+        picked = [by_id[x] for x in a.questions]
+    else:
+        picked = rounds.draw(live, RNG)
     cast(list[Raw], rounds_raw(st).setdefault("draws", [])).append(
         {"at": at, "questions": [q.id for q in picked], "sessions": who, "skips": [], "texts": [q.text for q in picked]})
     print(" ".join(q.id for q in picked))
@@ -3959,7 +3971,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("q", metavar="Q-N")
     s.add_argument("--ref", help="D-N, T-N или W-N")
     s.add_argument("--why", help="почему действия нет")
-    cmd("round-draw", "вытянуть три вопроса для круга: печатает их и кого спросить", at=True)
+    s = cmd("round-draw", "вытянуть три вопроса для круга: печатает их и кого спросить", at=True)
+    s.add_argument("--questions", nargs=3, metavar="Q-N", help="круг, вытянутый руками: его три вопроса (с --at — когда)")
     s = cmd("round-skip", "сессию из жребия в этом круге не спрашивали: почему")
     s.add_argument("session")
     s.add_argument("--why", dest="reason", required=True)
