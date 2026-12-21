@@ -5,9 +5,10 @@ from __future__ import annotations
 import random
 
 import difflib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from datetime import datetime, timedelta
 
+from reconcile import GRACE, Heard, Sent
 from state_model import Cut, Draw, Finished, Rounds, Running, State, Waiting
 
 DRAW_OPEN_MAX = timedelta(minutes=45)
@@ -114,8 +115,43 @@ def _flat(s: str) -> str:
     return " ".join(s.split())
 
 
+def _missing(texts: Sequence[str], sent: str) -> list[str]:
+    """Questions that are not in the sent message word for word."""
+    flat = _flat(sent)
+    return [t for t in texts if _flat(t) not in flat]
+
+
+def _asked(d: Draw, s: Sent) -> bool:
+    """Whether this message put the draw's questions to a session."""
+    return bool(d.texts) and s.at >= d.at and not _missing(d.texts, s.text)
+
+
+def replied(heard: Sequence[Heard], sent: Sequence[Sent], reconciled: Set[str], rs: Rounds | None) -> set[str]:
+    """Messages answered in time: a reconciled message went back to that session within the grace, and it is no round of questions."""
+    draws = rs.draws if rs is not None else ()
+    return {h.id for h in heard if any(
+        s.to == h.who and h.at < s.at <= h.at + GRACE and s.id in reconciled and not any(_asked(d, s) for d in draws)
+        for s in sent)}
+
+
+def round_answers(heard: Sequence[Heard], sent: Sequence[Sent], rs: Rounds | None) -> set[str]:
+    """For each recorded round, each asked session's first message between the questions and the record of the round."""
+    out: set[str] = set()
+    for r in rs.items if rs is not None else ():
+        if rs is None or r.draw is None:
+            continue
+        for who in r.sessions:
+            asked = min((s.at for s in sent if s.to == who and _asked(rs.draws[r.draw], s)), default=None)
+            if asked is None:
+                continue
+            after = min((h for h in heard if h.who == who and h.at > asked), key=lambda h: h.at, default=None)
+            if after is not None and after.at < r.at + timedelta(minutes=1):   # the record keeps the minute
+                out.add(after.id)
+    return out
+
+
 def reworded(texts: Sequence[str], sent: str) -> list[tuple[str, str]]:
     """Questions that are not in the sent message word for word,
     each with the message line closest to it."""
     lines = [_flat(x) for x in sent.splitlines() if x.strip()]
-    return [(t, (difflib.get_close_matches(_flat(t), lines, 1, 0.0) or ["—"])[0]) for t in texts if _flat(t) not in _flat(sent)]
+    return [(t, (difflib.get_close_matches(_flat(t), lines, 1, 0.0) or ["—"])[0]) for t in _missing(texts, sent)]

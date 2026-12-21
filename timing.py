@@ -100,12 +100,6 @@ def no_checkin(tm: Timing, now: datetime) -> list[tuple[Task, int]]:
     return out
 
 
-def unheard(heard: Sequence[Heard], tm: Timing) -> list[Heard]:
-    """Every message a session sends needs its own mark: a task touch does not answer it."""
-    done = {m.id for m in tm.marks}
-    return [h for h in heard if h.id not in done]
-
-
 def _hm(t: datetime | None) -> str:
     return f"{t.astimezone():%d.%m %H:%M}" if t else ""
 

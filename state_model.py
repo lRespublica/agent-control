@@ -621,6 +621,16 @@ PROTOS: Mapping[Proto, str] = {"decision": "решение", "stand": "стен�
 
 
 @dataclass(frozen=True)
+class Closed:
+    """What the previous dispatcher left unmarked before the stop, closed at once by the next one; the messages stay listed."""
+    log: str                      # the new dispatcher's record: one closing per change
+    at: datetime
+    until: datetime               # the stop: nothing later is closed
+    why: str
+    items: tuple[Mark, ...]
+
+
+@dataclass(frozen=True)
 class Timing:
     since: datetime               # messages before this are not asked about
     threshold: float              # a miss counts past this share of the estimate, either way
@@ -629,6 +639,7 @@ class Timing:
     measures: tuple[Measure, ...]
     marks: tuple[Mark, ...]
     reviews: tuple[Review, ...] = ()
+    closed: tuple[Closed, ...] = ()
     review_after: timedelta = timedelta(hours=24)
     split_over: timedelta = timedelta(minutes=45)    # a task estimated longer is set only in steps
     checkin_every: int = 2                            # a check-in at least every N steps, and always before the last  # a missed task wants a review of the session's order within this
@@ -1690,7 +1701,7 @@ def _slow(v: object, w: str) -> SlowNamed | SlowNotAsked:
 
 
 def _timing(v: object) -> Timing:
-    d = _obj(v, "timing", {"since", "threshold", "tasks", "causes", "measures", "marks"}, {"reviews", "review_hours", "split_minutes", "checkin_every"})
+    d = _obj(v, "timing", {"since", "threshold", "tasks", "causes", "measures", "marks"}, {"reviews", "closed", "review_hours", "split_minutes", "checkin_every"})
     th = d["threshold"]
     if isinstance(th, bool) or not isinstance(th, (int, float)) or not 0 < th < 1:
         raise ParseError("timing.threshold: доля оценки, больше 0 и меньше 1")
@@ -1719,6 +1730,18 @@ def _timing(v: object) -> Timing:
                     _id(m["task"], f"{w}.task", TASK_ID) if "task" in m else None,
                     _lit(m["proto"], f"{w}.proto", PROTO_KEYS) if "proto" in m else None,
                     _id(m["decision"], f"{w}.decision", DECISION_ID) if "decision" in m else None)
+
+    def closed(x: object, w: str) -> Closed:
+        c = _obj(x, w, {"log", "at", "until", "why", "items"})
+        raw = c["items"]
+        if not isinstance(raw, list) or not raw:
+            raise ParseError(f"{w}.items: непустой список сообщений")
+        got = Closed(_str(c["log"], f"{w}.log"), _time(c["at"], f"{w}.at"), _time(c["until"], f"{w}.until"),
+                     _str(c["why"], f"{w}.why"), tuple(mark(m, f"{w}.items[{n}]") for n, m in enumerate(cast("list[object]", raw))))
+        if any(m.at > got.until or m.task or m.decision or m.proto for m in got.items):
+            raise ParseError(f"{w}.items: закрываются только сообщения без отметок и до остановки")
+        return got
+
     def review(x: object, w: str) -> Review:
         r = _obj(x, w, {"at", "session", "found", "taken"}, {"decision", "detail"})
         return Review(_time(r["at"], f"{w}.at"), _str(r["session"], f"{w}.session"), _str(r["found"], f"{w}.found"),
@@ -1728,6 +1751,7 @@ def _timing(v: object) -> Timing:
     t = Timing(_time(d["since"], "timing.since"), float(th), items("tasks", _detailed(_task)), items("causes", cause),
                items("measures", measure), items("marks", mark),
                items("reviews", review) if "reviews" in d else (),
+               items("closed", closed) if "closed" in d else (),
                timedelta(hours=_int(d["review_hours"], "timing.review_hours", 1)) if "review_hours" in d
                else timedelta(hours=24),
                timedelta(minutes=_int(d["split_minutes"], "timing.split_minutes", 1)) if "split_minutes" in d
@@ -1736,6 +1760,7 @@ def _timing(v: object) -> Timing:
     _unique([x.id for x in t.tasks], "timing.tasks.id")
     _unique([x.id for x in t.causes], "timing.causes.id")
     _unique([x.id for x in t.marks], "timing.marks.id")
+    _unique([x.log for x in t.closed], "timing.closed.log")
     _unique([f"{x.session}/{x.work}" for x in t.measures], "timing.measures")
     ids = {x.id for x in t.tasks}
     for m in t.marks:
@@ -1937,7 +1962,7 @@ def _rounds(v: object) -> Rounds:
                       tuple(_round_act(y, f"{w}.acts") for y in _list(r["acts"], f"{w}.acts")) if "acts" in r else None)
     if ("result" in d) != ("result_at" in d):
         raise ParseError("rounds: итогу нужны и текст, и время")
-    return Rounds(tuple(item(x, f"rounds.items[{n}]") for n, x in enumerate(_list(d["items"], "rounds.items"))),
+    got = Rounds(tuple(item(x, f"rounds.items[{n}]") for n, x in enumerate(_list(d["items"], "rounds.items"))),
                   _int(d["goal"], "rounds.goal", 1) if "goal" in d else 40,
                   (_time(d["result_at"], "rounds.result_at"), _str(d["result"], "rounds.result")) if "result" in d else None,
                   tuple(Draw(_time(x["at"], f"{w}.at"), strs(x["questions"], f"{w}.questions"), strs(x["sessions"], f"{w}.sessions"),
@@ -1947,6 +1972,9 @@ def _rounds(v: object) -> Rounds:
                         for n, raw in enumerate(_list(d["draws"], "rounds.draws"))
                         for w in [f"rounds.draws[{n}]"] for x in [_obj(raw, w, {"at", "questions", "sessions", "skips"}, {"texts"})])
                   if "draws" in d else ())
+    if any(r.draw is not None and r.draw >= len(got.draws) for r in got.items):
+        raise ParseError("rounds.items: круг по жребию, которого нет")
+    return got
 
 
 def _behind(v: object) -> Mapping[str, Behind]:

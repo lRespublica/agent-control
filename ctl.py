@@ -976,7 +976,7 @@ def sent_since(st: Raw) -> tuple[list[reconcile.Sent], set[str]]:
     if not isinstance(r, dict):
         raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
     sent = reconcile.sent_since(dispatcher_found(st).sent, datetime.fromisoformat(cast(str, r["since"])))
-    return sent, {cast(str, x["id"]) for x in cast(list[Raw], r["items"])}
+    return sent, reconciled_ids(st) | closed_ids(st)
 
 
 def no_overdue(st: Raw) -> None:
@@ -1205,6 +1205,7 @@ def c_batch(st: Raw, a: argparse.Namespace) -> None:
     if not lines:
         raise Refused("пакет пуст")
     p = parser()
+    reconciling = False
     for i, line in enumerate(lines, 1):
         try:
             sa = p.parse_args(shlex.split(line))
@@ -1212,6 +1213,9 @@ def c_batch(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"строка {i}: команда не разобрана — {line}") from None
         if sa.cmd not in BATCHABLE:
             raise Refused(f"строка {i}: в пакете только {', '.join(sorted(BATCHABLE))}, а не {sa.cmd}")
+        reconciling = reconciling or sa.cmd == "reconcile"
+        if reconciling and sa.cmd == "track" and sa.ref.isdigit():   # reconciling takes messages off the list track counts by
+            raise Refused(f"строка {i}: после reconcile номера untracked сдвинуты — track по времени ЧЧ:ММ:СС или отдельным пакетом")
         try:
             write_one(st, sa)
         except Refused as e:
@@ -1327,13 +1331,29 @@ def messages(st: Raw) -> tuple[list[reconcile.Sent], list[reconcile.Heard], set[
 Pending = reconcile.Sent | reconcile.Heard
 
 
+def reconciled_ids(st: Raw) -> set[str]:
+    r = st.get("reconciled")
+    return {cast(str, x["id"]) for x in lst(cast(Raw, r), "items")} if isinstance(r, dict) else set()
+
+
+def closed_ids(st: Raw) -> set[str]:
+    """What was closed with the previous dispatcher's rest."""
+    tm = parse_state(st).timing
+    return {m.id for c in tm.closed for m in c.items} if tm is not None else set()
+
+
 def untracked(st: Raw) -> list[Pending]:
-    """Sent messages not marked, and sessions' messages after their running task's last touch; oldest first."""
+    """Messages nothing in the records accounts for, oldest first. Accounted (22 Dec): marked, by hand or by auto_track;
+    sent and reconciled, unless it names a task still open; closed with the previous dispatcher's rest."""
     auto_track(st)
     sent, heard, done = messages(st)
     tm = parse_state(st).timing
     assert tm is not None
-    out: list[Pending] = [s for s in sent if s.id not in done] + timing.unheard(heard, tm)
+    tasks = {t.id for t in tm.tasks if isinstance(t.phase, timing.Waiting | timing.Running)}
+    reconciled = reconciled_ids(st)
+    done |= closed_ids(st) | {m.id for m in sent if m.id in reconciled
+                              and tasks.isdisjoint(re.findall(rf"\b{state_model.TASK_ID.pattern}\b", f"{m.summary} {m.text}"))}
+    out: list[Pending] = [m for m in (*sent, *heard) if m.id not in done]
     return sorted(out, key=lambda m: m.at)
 
 
@@ -1343,28 +1363,69 @@ def describe(m: Pending) -> str:
     return f"{m.at.astimezone():%H:%M:%S} ← {m.who}: {m.head}"
 
 
-def pick(todo: list[Pending], ref: str) -> Pending:
+def pick(st: Raw, ref: str) -> Pending:
+    """By its number in `untracked`, or by its time: a listed one, or one of the last day not yet tied to a task."""
+    todo = untracked(st)
     if ref.isdigit():
         n = int(ref)
         if not 1 <= n <= len(todo):
             raise Refused(f"номера {n} нет: без отметки {len(todo)}")
         return todo[n - 1]
-    hit = [m for m in todo if at_ref(ref, m.at)]
+    sent, heard, _ = messages(st)
+    tied = {cast(str, x["id"]) for x in lst(timing_raw(st), "marks") if "task" in x}
+    listed, day = {m.id for m in todo}, datetime.now().astimezone() - timedelta(days=1)   # a time has no date
+    hit = [m for m in (*sent, *heard) if (m.id in listed or m.at > day and m.id not in tied) and at_ref(ref, m.at)]
     if len(hit) != 1:
-        raise Refused(f"{ref}: подходит {len(hit)} сообщений без отметки; назови номер из ctl.py untracked")
+        raise Refused(f"{ref}: подходит {len(hit)} сообщений без задачи; назови номер из ctl.py untracked или время с секундами")
     return hit[0]
 
 
-def mark(st: Raw, m: Pending, task: str | None) -> None:
+def mark_item(m: Pending) -> Raw:
     item: Raw = {"id": m.id, "at": m.at.isoformat(timespec="seconds")}
     if isinstance(m, reconcile.Sent):
-        item |= {"kind": "sent", "who": m.to, "summary": m.summary}
-    else:
-        item |= {"kind": "heard", "who": m.who, "summary": m.head}
+        return item | {"kind": "sent", "who": m.to, "summary": m.summary}
+    return item | {"kind": "heard", "who": m.who, "summary": m.head}
+
+
+def c_close_backlog(st: Raw, a: argparse.Namespace) -> None:
+    """22 Dec: what the previous dispatcher left unmarked before the stop is closed by one record, once per change."""
+    s = parse_state(st)
+    stop = s.work_stopped
+    if stop is None or s.timing is None:
+        raise Refused("остановки по пределу в записях нет: остаток закрывается только до неё")
+    files = dispatcher_files(st)
+    if not files:
+        raise Refused("журнал диспетчера не назван: ctl.py dispatcher-log ФАЙЛ")
+    log = files[-1]
+    if any(c.log == str(log) for c in s.timing.closed):
+        raise Refused("остаток по этой смене диспетчера уже закрыт: ctl.py untracked --closed")
+    new = record_found(log, {})
+    if (first := min((m.at for m in (*new.sent, *new.heard)), default=None)) is None or first <= stop:
+        raise Refused(f"после последней остановки {stop.astimezone():%d.%m %H:%M} диспетчер не менялся: {log.name} начат раньше неё или пуст")
+    left = [m for m in untracked(st) if m.at <= stop]
+    if not left:
+        raise Refused(f"сообщений без отметки до остановки {stop.astimezone():%d.%m %H:%M} нет")
+    cast(list[Raw], timing_raw(st).setdefault("closed", [])).append(
+        {"log": str(log), "at": now_iso(), "until": stop.isoformat(), "why": a.why, "items": [mark_item(m) for m in left]})
+
+
+def closed_line(c: state_model.Closed) -> str:
+    return (f"закрыто при смене диспетчера {c.at.astimezone():%d.%m %H:%M}: сообщений {len(c.items)}, "
+            f"с {c.items[0].at.astimezone():%d.%m %H:%M} по {c.items[-1].at.astimezone():%d.%m %H:%M} — {c.why}")
+
+
+def mark(st: Raw, m: Pending, task: str | None) -> Raw:
+    """The message's mark: a new one, or the one it has, now tied to the task."""
+    marks = lst(timing_raw(st), "marks")
+    item = next((x for x in marks if x["id"] == m.id), None)
+    if item is None:
+        item = mark_item(m)
+        marks.append(item)
     if task:
         task_raw(st, task)
         item["task"] = task
-    lst(timing_raw(st), "marks").append(item)
+        item.pop("decision", None)   # a decision is kept only on a message with no task
+    return item
 
 
 def timing_holes(st: Raw) -> list[str]:
@@ -2252,7 +2313,7 @@ def c_checkin(st: Raw, a: argparse.Namespace) -> None:
                           f"ctl.py incoming {x['session']} --kind круг")
         m = max(hit, key=lambda h: h.at)
     elif a.msg.isdigit():
-        m = pick(untracked(st), a.msg)
+        m = pick(st, a.msg)
     else:  # by time: a message of the session already marked counts too (steps marked at once, one message for all)
         _, heard, _ = messages(st)
         hit = [h for h in heard if h.who == x["session"]
@@ -2371,7 +2432,7 @@ def c_task_accept(st: Raw, a: argparse.Namespace) -> None:
         item["feature"] = a.feature
     x["accepted"] = item
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def rounds_raw(st: Raw) -> Raw:
@@ -2772,7 +2833,7 @@ def told_message(st: Raw, name: str, msg: str) -> reconcile.Sent:
     """The dispatcher's message to this session, by its number in `untracked` or by its time."""
     sent, _, _ = messages(st)
     if msg.isdigit():
-        m = pick(untracked(st), msg)
+        m = pick(st, msg)
         if not isinstance(m, reconcile.Sent) or m.to != name:
             raise Refused(f"нужно твоё сообщение сессии {name}, а {msg} — не оно")
         return m
@@ -3165,7 +3226,7 @@ def c_task(st: Raw, a: argparse.Namespace) -> None:
         item["side"] = a.not_a_side_work
     lst(t, "tasks").append(with_detail(item, a))
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), tid)
+        mark(st, pick(st, a.msg), tid)
     print(tid)
     pr = parse_state(st).priority
     assert pr is not None   # task_premise refused otherwise
@@ -3266,7 +3327,7 @@ def c_task_start(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"{a.id} уже начата")
     x["started"] = when(a.at)
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def c_task_done(st: Raw, a: argparse.Namespace) -> None:
@@ -3279,7 +3340,7 @@ def c_task_done(st: Raw, a: argparse.Namespace) -> None:
     if a.cut:
         x["cut"] = a.cut
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def c_task_step(st: Raw, a: argparse.Namespace) -> None:
@@ -3296,7 +3357,7 @@ def c_task_step(st: Raw, a: argparse.Namespace) -> None:
         raise Refused(f"{a.id}: сначала отметь предыдущие шаги")
     steps[a.k - 1]["done"] = when(None)
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def c_task_more(st: Raw, a: argparse.Namespace) -> None:
@@ -3313,7 +3374,7 @@ def c_task_more(st: Raw, a: argparse.Namespace) -> None:
     order = {"ruling": a.ruling} if a.ruling else {"time_only": a.time_only}
     lst(x, "more").append({"at": when(a.at), "minutes": a.minutes, "why": a.why, "order": order})
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def c_task_cause(st: Raw, a: argparse.Namespace) -> None:
@@ -3332,7 +3393,7 @@ def c_task_cause(st: Raw, a: argparse.Namespace) -> None:
         causes.append({"id": cid, "session": x["session"], "text": a.new_cause, "times": 1, "last": now_iso()})
         print(cid)
     if a.msg:
-        mark(st, pick(untracked(st), a.msg), a.id)
+        mark(st, pick(st, a.msg), a.id)
 
 
 def c_measure(st: Raw, a: argparse.Namespace) -> None:
@@ -3361,6 +3422,7 @@ def heard_kinds(st: Raw) -> dict[str, state_model.Proto]:
 DECIDE: frozenset[state_model.Proto] = frozenset({"decision", "stop", "finding"})   # left to the dispatcher's hand mark
 
 
+ROUND_ANSWER = re.compile(r"^(?!.*(нужн|прошу|решени|стоп|находк|\?\s*$)).*\b(круг|ответ)", re.I)   # names itself an answer and asks for nothing
 ASKS = re.compile(r"решени|стоп|находк|нужн|прошу|\?", re.I)   # a first line with these waits for the dispatcher
 
 
@@ -3415,19 +3477,29 @@ def c_board(st: Raw, a: argparse.Namespace) -> None:
 
 def auto_track(st: Raw) -> None:
     """A session's message marks itself, kind from its first word (none: «вне протокола»), task from «ВИД | T-N | …»
-    when that task exists; a decision, stop, finding, or an unheaded first line that asks waits for a hand mark."""
+    when that task exists; a decision, stop, finding, or an unheaded first line that asks waits for a hand mark, unless
+    a reconciled message went back to the session in time, or the line is its answer to a round (22 Dec)."""
     if not isinstance(st.get("timing"), dict):
         return
-    _, heard, done = messages(st)
+    sent, heard, done = messages(st)
+    done |= closed_ids(st)
     tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
-    for h in heard:
+    waiting = [h for h in heard if h.id not in done]
+    if not waiting:
+        return
+    rs = parse_state(st).rounds
+    replied, answers = rounds.replied(waiting, sent, reconciled_ids(st), rs), rounds.round_answers(heard, sent, rs)
+    for h in waiting:
         kind = head_kind(h.head) or (None if ASKS.search(h.line or h.head) else "off")
-        if h.id in done or kind is None or kind in DECIDE:
+        if kind is None and h.id in answers and ROUND_ANSWER.search(h.line or h.head):
+            kind = "round"
+        elif h.id in replied:
+            kind = kind or "off"
+        elif kind is None or kind in DECIDE:
             continue
         parts = [x.strip() for x in h.head.split("|")]
         named = len(parts) >= 3 and parts[1] in tasks
-        mark(st, h, parts[1] if named else None)
-        lst(timing_raw(st), "marks")[-1]["proto"] = kind
+        mark(st, h, parts[1] if named else None)["proto"] = kind
 
 
 def c_track(st: Raw, a: argparse.Namespace) -> None:
@@ -3435,20 +3507,20 @@ def c_track(st: Raw, a: argparse.Namespace) -> None:
         raise Refused("нужно: track НОМЕР|ЧЧ:ММ --task T-N | --none")
     if a.decision and not a.none:
         raise Refused("--decision — только с --none: сообщение без задачи, записанное решением")
-    m = pick(untracked(st), a.ref)
+    m = pick(st, a.ref)
     if isinstance(m, reconcile.Heard) != (a.kind is not None):
         raise Refused("входящее от сессии отмечается с --kind (вид по протоколу или off); исходящее — без него")
     if a.none:
         none_gate(st, f"{m.summary} {m.text}" if isinstance(m, reconcile.Sent) else m.head, a.decision, a.why)
     else:
         st["nones"] = []
-    mark(st, m, a.task)
+    item = mark(st, m, a.task)
     if a.why:
-        lst(timing_raw(st), "marks")[-1]["why"] = a.why
+        item["why"] = a.why
     if a.decision:
-        lst(timing_raw(st), "marks")[-1]["decision"] = a.decision
+        item["decision"] = a.decision
     if a.kind:
-        lst(timing_raw(st), "marks")[-1]["proto"] = a.kind
+        item["proto"] = a.kind
 
 
 def protocol_report(st: Raw) -> list[str]:
@@ -3459,7 +3531,7 @@ def protocol_report(st: Raw) -> list[str]:
     assert tm is not None
     calls = [x for x in usage.read_answers(dispatcher_files(st), now - protocol.DAY) if not x.sub]
     stale = dispatcher_stale(st)
-    return ([stale] if stale else []) + (["== входящие по протоколу =="] + (protocol.counts(heard, tm.marks, now) or ["за сутки входящих нет"])
+    return ([stale] if stale else []) + (["== входящие по протоколу =="] + (protocol.counts([h for h in heard if h.id not in closed_ids(st)], tm.marks, now) or ["за сутки входящих нет"])
             + [f"обращений диспетчера к модели: за час {sum(now - x.at <= protocol.HOUR for x in calls)}, "
                f"за сутки {len(calls)}", "== давность карточек =="]
             + protocol.card_ages({c.name: c.updated for c in parse_state(st).sessions}, now))
@@ -3554,7 +3626,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "key-budget": c_key_budget, "owner-told": c_owner_told, "owner-say": c_owner_say, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
-    "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
+    "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "close-backlog": c_close_backlog, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
     "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "tip-moved": c_tip_moved, "stand-close": c_stand_close, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
@@ -3860,7 +3932,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("session")
     s.add_argument("--work", required=True)
     s.add_argument("--measure", required=True)
-    cmd("untracked", "что по срокам не внесено: сообщения без отметки, истёкшие оценки, расхождения без причины")
+    s = cmd("untracked", "что по срокам не внесено: сообщения без отметки, истёкшие оценки, расхождения без причины")
+    s.add_argument("--closed", action="store_true", help="сообщения, закрытые при смене диспетчера")
+    s = cmd("close-backlog", "одной записью закрыть неотмеченное прежним диспетчером до остановки; один раз на смену")
+    s.add_argument("--why", required=True, help="причина словами: сменился диспетчер, остановка по пределу")
     s = cmd("batch", "много отметок одной командой: по строке на track, reconcile или owner-reconcile; всё или ничего")
     s.add_argument("--file", required=True, help="файл со строками команд без «ctl.py»")
     s = cmd("track", "отметить сообщение: ставит или касается задачи T-N, или не задача")
@@ -4240,6 +4315,13 @@ def main(argv: list[str]) -> int:
                     print(Path(f"/tmp/claude-{os.getuid()}") / f.parent.name / f.stem / "scratchpad" / "artifact")
                     return 0
                 if a.cmd == "untracked":
+                    tm_ = parse_state(st).timing
+                    for c in tm_.closed if tm_ is not None else ():
+                        print(closed_line(c))
+                        for k in c.items if a.closed else ():
+                            print(f"    {k.at.astimezone():%d.%m %H:%M:%S} {'→' if k.kind == 'sent' else '←'} {k.who}: {k.summary}")
+                    if a.closed:
+                        return 0
                     todo = untracked(st)
                     for n, m in enumerate(todo, 1):
                         print(f"{n:3} {describe(m)}")
