@@ -3244,6 +3244,20 @@ def test_a_message_resuming_sessions_after_a_stop_is_recorded_only_after_his_lat
         ok(tmp_path, *rec(f"разрешено {n}"))
 
 
+def test_after_a_stop_naming_resumption_is_not_ordering_it() -> None:
+    """22 Dec: the stop orders themselves («Возобновление — только по его слову») could not be recorded and held the page."""
+    import ctl
+    for t in ("Останови работу. Возобновление — только по прямому слову владельца мне.",
+              "Прямого слова владельца мне на возобновление нет", "сброс сам работу не возобновляет: её возобновляет только его прямое слово",
+              "Продолжать можно только по его прямому слову", "Продолжать — только по слову владельца"):
+        assert not ctl.unnegated(ctl.RESUME, t), t
+    for t in ("Возобновляй работу", "Возобновляю работу, бери вторую", "Работа возобновляется", "Работа возобновлена",
+              "«Я возобновил работу»", "Остановка снята", "Продолжай чтения, отправка — только по слову владельца",
+              "Продолжай чтения и отправляй только по слову владельца", "Продолжай. Только по слову владельца отправляй",
+              "Продолжай только по ключевым словам", "Продолжай только после слова «готово» от beta"):
+        assert ctl.unnegated(ctl.RESUME, t), t
+
+
 def test_a_tick_is_taken_only_with_red_and_behind_read_and_a_round_asked(tmp_path: Path) -> None:
     """Owner 17 Dec: the tick was closed with red's and behind's output thrown away and no round; both are now required."""
     questions_ready(tmp_path)

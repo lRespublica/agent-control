@@ -75,6 +75,7 @@ ALLOWED = [
     "cat <<EOF > /tmp/n\ncp ../a/webapp/.env webapp/.env\nEOF\ngit status",
     "cat > /tmp/x.sh <<EOF\ncp ../a/webapp/.env webapp/.env\nEOF",
     "cat > n <<'EOF'\ncat ../a/webapp/.env > webapp/.env\nEOF",
+    "ln -s ~/.cache/x .venv\nsed 's/^POSTGRES_DB=.*/POSTGRES_DB=wt5/' ../a/webapp/.env > webapp/.env",
     "which bash; cat > n <<EOF\ncp ../a/webapp/.env webapp/.env\nEOF",
     "cat <<EOF > n # bash\ncp ../a/webapp/.env webapp/.env\nEOF",
     "git status  # cp ../a/webapp/.env webapp/.env",
