@@ -12,3 +12,5 @@ usage-log.jsonl
 private-words.txt
 dispatcher-cache.json
 dispatcher-cache.*.tmp
+handover-read
+slips-read

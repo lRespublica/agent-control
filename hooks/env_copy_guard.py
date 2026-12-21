@@ -17,21 +17,59 @@ ENV = re.compile(r"(^|/)webapp/\.env$")
 WEBAPP_DIR = re.compile(r"(^|/)webapp/?$")
 COPIERS = frozenset({"cp", "install", "rsync", "mv", "ln", "scp"})
 WRAPPERS = frozenset({"sudo", "doas", "env", "command", "nice", "nohup", "time", "exec"})
-SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+RUNS_INPUT = SHELLS | {"source", ".", "eval", "ssh"}
 SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;"})
 WRITES = frozenset({">", ">>", "&>", "&>>", ">|"})
 DUPS = frozenset({">&", "<&", "<", "<<", "<<<"})
 DB_KEY = "POSTGRES_DB"   # the template's shared database: a worktree's copy renames it
 RENAMES_DB = re.compile(rf"s(?P<d>[^\w\s])\^?{DB_KEY}=(?:(?!(?P=d)).)*(?P=d){DB_KEY}=(?:(?!(?P=d)).)+(?P=d)")
+# What the shell reads as one piece: quotes, an escape, arithmetic, a comment, a here-string, a heredoc's start, a line end.
+PIECE = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|\(\([^\n]*?\)\)|(?P<comment>(?<![^\s;&|])\#[^\n]*)|<<<"""
+                   r"""|<<(?P<tabs>-?)[ \t]*(?P<end>(?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|<>()'"\\])+)|(?P<line>\n)""", re.DOTALL)
 TEMPLATE = ".env.example"
 EXAMPLE = f"sed 's/^{DB_KEY}=.*/{DB_KEY}=wt_my_branch/' ../other-worktree/webapp/.env > webapp/.env"
 REASON = ("webapp/.env не копируют как есть — у копии должна быть своя база. Адрес и пароль можно взять из другой "
           f"рабочей копии, но имя базы замени: {EXAMPLE} (или из webapp/{TEMPLATE})")
 
 
+def _runs_heredoc(line: str) -> bool:
+    """Whether a heredoc of this line is run as commands: such a program anywhere in its pipeline, or a pipeline cut by the line end."""
+    return any("<<" in p and (p.rstrip().endswith("|") or any(
+        w.rsplit("/", 1)[-1] in RUNS_INPUT for w in re.split(r"""[\s|()<>'"]+""", p)))
+        for p in re.split(r"&&|\|\||;|(?<![<>])&(?!>)", line))
+
+
+def _one_line(command: str) -> str:
+    """The command with line ends as «;», without comments and heredoc text; a heredoc that is run stays."""
+    # ponytail: a heredoc inside "$(…)" whose text holds a double quote is still read as commands
+    out: list[str] = []
+    closings: list[re.Pattern[str]] = []   # of the heredocs started on this line, in order
+    pos = line_start = 0   # line_start: where this line begins in out
+    while m := PIECE.search(command, pos):
+        out.append(command[pos:m.start()])
+        pos = m.end()
+        if m["line"]:
+            if not _runs_heredoc("".join(out[line_start:])):
+                for closing in closings:
+                    end = closing.search(command, pos)
+                    pos = end.end() if end else pos   # never closed: read on as commands
+            out.append(" ; ")
+            closings, line_start = [], len(out)
+        elif m["end"]:
+            word = re.escape(re.sub(r"""['"\\]""", "", m["end"]))
+            closings.append(re.compile(rf"^{r'\t*' if m['tabs'] else ''}{word}(?:\n|\Z)", re.MULTILINE))
+            out.append(m[0])
+        elif not m["comment"] and m[0] != "\\\n":   # an escaped line end joins the lines
+            out.append(m[0])
+    return "".join([*out, command[pos:]])
+
+
 def _tokens(command: str) -> list[str]:
+    command = _one_line(command)
     lex = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
     lex.whitespace_split = True
+    lex.commenters = ""   # comments are already out
     try:
         return list(lex)
     except ValueError:   # unbalanced quotes: Bash refuses it anyway; read it word by word

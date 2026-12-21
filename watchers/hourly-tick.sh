@@ -14,12 +14,12 @@ python3 ctl.py protocol 2>&1
 echo "== доска =="; python3 ctl.py board 2>&1
 echo "== лимит =="; python3 ctl.py usage-sample --note "часовой замер" 2>&1 | tail -1
 echo "== память =="; free -m | sed -n 2p
-echo "== страница =="; D=$(python3 ctl.py dispatcher-scratch 2>&1)
-if E=$(python3 ctl.py checked 2>&1 && python3 export_artifact.py --out "$D" 2>&1); then
+echo "== страница ==";
+if D=$(python3 ctl.py dispatcher-scratch 2>&1) && E=$(python3 ctl.py checked 2>&1 && python3 export_artifact.py --out "$D" 2>&1); then
   echo "$E" | tail -3
   U=$(python3 ctl.py setting publish_url)
   if [ -n "$U" ]; then
     echo "ИЗДАТЬ: Artifact publish url=$U file_path=$D/index.html files={\"owner.json\": \"$D/owner.json\"}"
   else echo "выгружено в $D (publish_url не задан: издать некуда)"; fi
-else echo "‼ страница не издана: $( (echo "$E" | grep -m1 ОТКАЗ) || echo "$E" | tail -1 )" | cut -c1-300; fi
+else echo "‼ страница не издана: $(E=${E:-$D}; (echo "$E" | grep -m1 ОТКАЗ) || echo "$E" | tail -1 )" | cut -c1-300; fi
 echo "== принять тик =="; python3 ctl.py tick-status 2>&1

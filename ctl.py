@@ -867,6 +867,19 @@ SLIPS_READ = STATE.with_name("slips-read")   # touched by slips and handover
 HANDOVER_READ = STATE.with_name("handover-read")   # touched by handover
 
 
+def mark_read(*marks: Path) -> None:
+    """Only the dispatcher's own session marks a reading: another session's look does not open its gate (22 Dec)."""
+    stamp = SETTINGS.compacted_at
+    named = stamp.with_name("dispatcher-session-id") if stamp is not None else None   # the hook reads it there too
+    want = named.read_text(encoding="utf-8").strip() if named is not None and named.exists() else ""
+    if want and os.environ.get("CLAUDE_CODE_SESSION_ID") == want:
+        for m in marks:
+            m.touch()
+        return
+    why = f"команду запустила не сессия диспетчера (её номер — в {named})" if want else f"номер сессии диспетчера не записан ({named})"
+    print(f"отметка о прочтении не поставлена: {why}", file=sys.stderr)
+
+
 def compacted_at(st: Raw) -> datetime | None:
     """The last compaction: from the record, or the time the after-compaction hook wrote, whichever is later."""
     try:
@@ -4003,7 +4016,7 @@ def parser() -> argparse.ArgumentParser:
     cmd("handover", "одна страница новому диспетчеру: что читать первым, какие сторожа поднять, кто чего ждёт")
     s = cmd("rulings", "решения владельца: номер, время, его слова, о чём")
     s.add_argument("--no-context", action="store_true", help="только старые, у которых «о чём» нет")
-    cmd("slips", "реестр промахов: повторы сверху, затем по тому, чей, и по роду исправления")
+    cmd("slips", "реестр промахов: повторы сверху, затем по тому, чей, и по роду исправления").add_argument("--no-mark", action="store_true", help="показать, не отмечая прочитанным: для хука после сжатия")
     s = cmd("round", "круг случайных вопросов работающим сессиям", at=True)
     s.add_argument("--sessions", nargs="+", required=True)
     s.add_argument("--questions", nargs="+", required=True, metavar="Q-N")
@@ -4165,7 +4178,8 @@ def main(argv: list[str]) -> int:
                 parse_state(st)
                 print("убрано: " + (", ".join(dropped) or "ничего"))
             else:
-                if a.cmd != "forget":  # forget repairs a file the parser refuses; the parse after the write still runs
+                # forget repairs a file the parser refuses; dispatcher-scratch prints a path the hourly tick exports to
+                if a.cmd not in ("forget", "dispatcher-scratch"):
                     line, loud = surplus(st, parse_state(st), datetime.now().astimezone())
                     if loud:
                         print(line)
@@ -4282,8 +4296,7 @@ def main(argv: list[str]) -> int:
                         left = reconcile.unanswered(*owner_since(st))
                     except Refused:   # the reconciliation of his messages was never started: nothing to list
                         left = []
-                    SLIPS_READ.touch()
-                    HANDOVER_READ.touch()
+                    mark_read(SLIPS_READ, HANDOVER_READ)
                     print(slips_block(parse_state(st), datetime.now().astimezone()) + "\n")
                     print(handover.render(parse_state(st), datetime.now().astimezone(),
                                           [f"{s.at.astimezone():%d.%m %H:%M}: {s.head}" for s in left], later_holes(st)))
@@ -4294,7 +4307,8 @@ def main(argv: list[str]) -> int:
                             print(f"{r.id}\t{r.at.astimezone():%d.%m %H:%M}\t{r.text}" + (f"\t— {r.about}" if r.about else ""))
                     return 0
                 if a.cmd == "slips":
-                    SLIPS_READ.touch()
+                    if not a.no_mark:
+                        mark_read(SLIPS_READ)
                     sl = parse_state(st).slips
                     rep_ = [x for x in sl if x.repeat]
                     ss = state_model.slip_states(sl)

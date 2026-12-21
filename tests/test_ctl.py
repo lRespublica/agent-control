@@ -2535,6 +2535,8 @@ def test_a_request_is_not_repeated_in_the_owners_chat(tmp_path: Path) -> None:
     assert "лишних сообщений владельцу за сутки: 1 (S-1)" in run(tmp_path, "checked").stdout
     r = run(tmp_path, "owner-untold")   # nothing untold; the fresh surplus opens every call
     assert r.returncode == 0 and r.stdout == "лишних сообщений владельцу за сутки: 1 (S-1)\n", r.stderr
+    r = run(tmp_path, "dispatcher-scratch")   # the hourly tick takes both streams as a path: ten stray folders by 17 Dec
+    assert (r.stdout + r.stderr).startswith("/tmp/") and len((r.stdout + r.stderr).splitlines()) == 1
 
 
 def fake_gh(tmp: Path, files: list[str], head: str, buckets: list[str], labels: list[str]) -> None:
@@ -3094,7 +3096,12 @@ def test_night_of_11_dec_rules_hold_by_refusals(tmp_path: Path) -> None:
     ok(tmp_path, "stand-window", "alpha", "--work", "починка", "--until", ago(-60), "--no-replay", "живая", *facts)
 
 
-def test_after_a_compaction_the_slips_are_read_before_speaking_or_deciding(tmp_path: Path) -> None:
+def as_dispatcher(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp / "dispatcher-session-id").write_text("disp\n")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "disp")
+
+
+def test_after_a_compaction_the_slips_are_read_before_speaking_or_deciding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """«запиши всё в реестр промахов. И сверяйся с ним после каждой компактификации» (11 Dec): held by the tool."""
     owner_ready(tmp_path)
     ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
@@ -3107,6 +3114,7 @@ def test_after_a_compaction_the_slips_are_read_before_speaking_or_deciding(tmp_p
     dec = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "y", "--undo", "yes")
     assert "slips" in refused(tmp_path, *say)
     assert "slips" in refused(tmp_path, *dec)
+    as_dispatcher(tmp_path, monkeypatch)
     out = run(tmp_path, "handover").stdout
     assert out.startswith("ПРОМАХИ") and "сохранять проход целиком одной командой" in out.split("\n\n")[0]
     ok(tmp_path, *say)
@@ -3289,7 +3297,7 @@ def test_a_session_that_wrote_within_the_hour_is_asked_and_a_round_drawn_by_hand
     assert out.splitlines()[:2] == ["Q-1 Q-2 Q-4", "спросить: alpha"]
 
 
-def test_after_the_hooks_compaction_stamp_handover_and_slips_are_both_read_first(tmp_path: Path) -> None:
+def test_after_the_hooks_compaction_stamp_handover_and_slips_are_both_read_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Owner to the dispatcher 17 Dec: «Как заставить тебя перечитывать свои правила и реестр промахов после сжатия?»"""
     owner_ready(tmp_path)
     ok(tmp_path, "tick-open")
@@ -3298,7 +3306,19 @@ def test_after_the_hooks_compaction_stamp_handover_and_slips_are_both_read_first
     dec = ("decide", "--can-stop-work", "no", "--area", "host", "--what", "x", "--why", "y", "--undo", "yes")
     for cmd in (dec, ("reconcile", "--start", "2000-01-01T00:00+00:00"), ("tick-accept", "--why", "в обход")):
         assert "ctl.py handover, ctl.py slips" in refused(tmp_path, *cmd)
-    run(tmp_path, "slips")
+    # 22 Dec: a reading by nobody known, or by another session, leaves the gate shut and says so
+    assert "номер сессии диспетчера не записан" in run(tmp_path, "handover").stderr
+    as_dispatcher(tmp_path, monkeypatch)
+    for sid in ("other", ""):
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", sid)
+        for cmd in ("handover", "slips"):
+            r = run(tmp_path, cmd)
+            assert r.returncode == 0 and r.stdout and "не сессия диспетчера" in r.stderr
+    assert "ctl.py handover, ctl.py slips" in refused(tmp_path, *dec)
+    as_dispatcher(tmp_path, monkeypatch)
+    assert (r := run(tmp_path, "slips", "--no-mark")).returncode == 0 and r.stderr == ""   # the hook's look is not a reading
+    assert "ctl.py handover, ctl.py slips" in refused(tmp_path, *dec)
+    assert "отметка" not in run(tmp_path, "slips").stderr
     assert "ctl.py handover" in (err := refused(tmp_path, *dec)) and "ctl.py slips" not in err
     run(tmp_path, "handover")
     ok(tmp_path, *dec)
