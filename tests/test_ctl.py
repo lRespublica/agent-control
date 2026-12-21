@@ -2578,7 +2578,7 @@ def told_log(tmp: Path, *entries: tuple[str, str, int]) -> None:
             who, body = text.split("|", 1)
             lines.append(json.dumps({"type": "user", "uuid": f"p-{i}", "timestamp": ts, "origin": {
                 "kind": "peer", "name": who, "msg_id": f"m-{i}", "body": body},
-                "message": {"role": "user", "content": "<cross-session-message>"}}, ensure_ascii=False))
+                "message": {"role": "user", "content": "Another Claude session sent a message: <cross-session-message>"}}, ensure_ascii=False))
         elif kind == "compact":                              # the summary that opens a compacted conversation
             lines.append(json.dumps({"type": "user", "uuid": f"c-{i}", "timestamp": ts, "isCompactSummary": True,
                                      "message": {"role": "user", "content": text}}, ensure_ascii=False))
@@ -2795,6 +2795,36 @@ def test_a_long_run_stops_or_is_vouched_for_when_a_finding_comes(tmp_path: Path)
     parse_state(state(tmp_path))
 
 
+def test_a_short_line_in_a_turn_he_did_not_start_is_no_surplus(tmp_path: Path) -> None:
+    """22 Dec: «Перестань отвечать точкой, пиши как есть»; the Stop hook lets such a line pass, so the count skips it."""
+    owner_ready(tmp_path)
+    ok(tmp_path, "owner-told", "--start", "2000-01-01T00:00+00:00")
+    ok(tmp_path, "owner-say", "--start", ago(60))
+    note = ("heard", "alpha|ГОТОВО | x | сделано", 20)
+    asked = ("said", "как дела?", 30)
+    for talk, n in (((asked, note, ("spoke", "Принял.", 10)), 0), ((asked, note, ("spoke", "x" * 201, 10)), 1),
+                    ((asked, note, ("spoke", "две\nстроки", 10)), 1), ((asked, ("spoke", "Идут.", 10)), 1),
+                    ((note, asked, ("spoke", "Идут.", 10)), 1)):
+        told_log(tmp_path, *talk)
+        assert run(tmp_path, "checked").stdout.count(f"лишних сообщений владельцу за сутки: {n}") == 1, talk
+    told_log(tmp_path, asked, note, ("spoke", "Принял.", 10))
+    (tmp_path / "a.txt").write_text("Дела идут.")
+    ok(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "a.txt"))   # his question still has its answer
+    told_log(tmp_path, asked, note, ("spoke", "Принял.", 10), ("spoke", "Дела идут.", 0))
+    (tmp_path / "b.txt").write_text("Дела всё ещё идут.")
+    assert "ничего не писал" in refused(tmp_path, "owner-say", "--kind", "answer", "--file", str(tmp_path / "b.txt"))   # answered
+
+
+def test_the_open_turn_is_kept_between_two_reads_of_a_growing_record() -> None:
+    import reconcile
+    user = json.dumps({"type": "user", "timestamp": "2026-12-22T10:00:00Z", "message": {"content": "<task-notification>done"}})
+    said = json.dumps({"type": "assistant", "uuid": "a", "timestamp": "2026-12-22T10:01:00Z", "message": {
+        "stop_reason": "end_turn", "content": [{"type": "text", "text": "Принял."}]}}, ensure_ascii=False)
+    kept = reconcile.found_from_json(json.loads(json.dumps(reconcile.found_to_json(reconcile.scan([user])))))
+    both = kept + reconcile.scan([said], kept.turn)
+    assert both == reconcile.scan([user, said]) and [reconcile.plain(x) for x in both.spoke] == [True]
+
+
 def test_a_message_to_the_owner_is_checked_before_it_is_sent(tmp_path: Path) -> None:
     """S-58: a kind is checked before sending; a message sent with no allowed print counts as surplus by itself."""
     owner_ready(tmp_path)
@@ -2816,14 +2846,15 @@ def test_a_message_to_the_owner_is_checked_before_it_is_sent(tmp_path: Path) -> 
     assert "--pr N" in refused(tmp_path, "owner-say", "--kind", "merged", "--file", str(tmp_path / "m.txt"))
     assert "Влито: работа 7." in run(tmp_path, "owner-say", "--kind", "merged", "--pr", "7", "--file", str(tmp_path / "m.txt")).stdout
     told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
-             ("spoke", "Влито: работа 7.", 0), ("spoke", "Пересказ хода работ", 0))
+             ("spoke", "Влито: работа 7.", 0), ("spoke", "Пересказ хода работ\nещё строка", 0))
     r = run(tmp_path, "owner-untold")
     assert r.stdout.splitlines()[0] == "лишних сообщений владельцу за сутки: 1", r.stdout
     assert "До правила" in r.stdout and "Влито" not in r.stdout and "Пересказ" not in r.stdout
     assert run(tmp_path, "rulings").stdout.startswith("лишних сообщений владельцу за сутки: 1")   # any call
     told_log(tmp_path, ("spoke", "До правила", 70), ("said", "как там?", 50), ("spoke", "Отвечаю: всё идёт.", 0),
-             ("spoke", "Влито: работа 7.", 0), ("spoke", "Влито: работа 7.", 0), ("spoke", "·", 0))
-    assert run(tmp_path, "owner-untold").stdout.startswith("лишних сообщений владельцу за сутки: 1")  # once; a dot is not one
+             ("spoke", "Влито: работа 7.", 0), ("spoke", "Пересказ\nхода", 0),
+             ("heard", "alpha|ГОТОВО | x | y", 0), ("spoke", "Принял, жду стенд.", 0), ("spoke", "·", 0))
+    assert run(tmp_path, "owner-untold").stdout.startswith("лишних сообщений владельцу за сутки: 1")  # a short line and a dot are not one
 
 
 def test_messages_are_not_reconciled_in_a_batch(tmp_path: Path) -> None:

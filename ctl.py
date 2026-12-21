@@ -827,7 +827,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
-FOUND_V = 4   # what an entry holds; an entry of another version is read again from the start
+FOUND_V = 5   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -853,7 +853,7 @@ def record_found(f: Path, cache: dict[str, Raw]) -> reconcile.Found:
     except OSError as e:
         raise Refused(f"запись сессии диспетчера недоступна ({f}): {e.strerror}") from e
     end = new.rfind(b"\n") + 1   # a line still being written waits for the next call
-    got = old + reconcile.scan(new[:end].decode("utf-8", errors="replace").splitlines())
+    got = old + reconcile.scan(new[:end].decode("utf-8", errors="replace").splitlines(), old.turn)
     if end == 0 and off > 0:   # nothing new: the cached entry stands as it is
         _found[key] = got
         return got
@@ -1510,7 +1510,8 @@ def told_view(st: Raw, s: State) -> tuple[list[state_model.Told], list[reconcile
             continue
         hit = next((x for x in left if x.id == spoke_print(m.head, m.size) and x.at <= m.at), None)
         if hit is None:
-            extra.append(m)
+            if not reconcile.plain(m):
+                extra.append(m)
             continue
         left.remove(hit)
         items.append(state_model.Told(m.id, m.at, hit.kind, hit.ask, hit.slip, hit.pr, hit.stop, hit.task, hit.round))
@@ -1583,7 +1584,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 if " ".join(ob.caveat.split()) not in " ".join(text.split()):
                     raise Refused(f"{a.ask} наблюдалось {state_model.OBSERVED[ob.where]}: в тексте нет оговорки дословно — «{ob.caveat}»")
         case "answer":   # one per his message: since the last message to him, sent or cleared to be sent
-            if not owner_turn(dispatcher_found(st), t.since, at):   # a cleared, unsent answer is rewritable
+            if not owner_turn(dispatcher_found(st), t.since, at, {x.id for x in items}):   # a cleared, unsent answer is rewritable
                 raise Refused("«ответ на его вопрос»: после прошлого сообщения ему он ничего не писал")
         case "silence":
             if size > SILENCE_MAX:
@@ -1625,7 +1626,7 @@ def told_fact(st: Raw, a: argparse.Namespace, at: datetime, size: int, text: str
                 raise Refused("--version — только у риска о поломке")
     if text is not None and (again := asked_again(s, text, a.ask if kind == "new_ask" else None)):
         raise Refused(f"в тексте снова вопрос открытого запроса {again[0]} — он открыт на странице, повтор в чате не принимается")
-    if text is not None and kind not in OTHERS_TURN and not owner_turn(dispatcher_found(st), t.since, at):
+    if text is not None and kind not in OTHERS_TURN and not owner_turn(dispatcher_found(st), t.since, at, {x.id for x in items}):
         raise Refused(f"ход начат не его сообщением (сессия, уведомление, таймер): «{a.kind}» в таком ходе не пишут — только "
                       + ", ".join(k for k, v in TOLD_FLAGS.items() if v in OTHERS_TURN))
     return fact
@@ -1643,9 +1644,10 @@ def asked_again(s: State, text: str, asking: str | None) -> list[str]:
 OTHERS_TURN: frozenset[state_model.ToldKind] = frozenset({"merged", "stopped", "new_ask", "round"})   # owner 17 Dec
 
 
-def owner_turn(f: reconcile.Found, since: datetime, at: datetime) -> bool:
-    """He wrote after the last message to him: the turn answers him."""
-    last = max([since, *(x.at for x in f.spoke if x.at < at)])
+def owner_turn(f: reconcile.Found, since: datetime, at: datetime, checked: set[str]) -> bool:
+    """He wrote after the last message to him: the turn answers him. A dot or an unchecked plain line is no message to him."""
+    last = max([since, *(x.at for x in f.spoke if x.at < at and (x.id in checked or not reconcile.mute(x.head)
+                                                                 and not reconcile.plain(x)))])
     return any(last < x.at <= at for x in f.said)
 
 

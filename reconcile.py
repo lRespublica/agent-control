@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, fields
-from typing import Any, cast, Final
+from typing import Any, cast, Final, Literal
 from datetime import datetime, timedelta
 
 GRACE = timedelta(minutes=30)  # a message older than this must be reconciled before «проверено» or a publish
@@ -188,6 +188,19 @@ def heard_messages(lines: Iterable[str], since: datetime) -> list[Heard]:
 
 # ---------- what the dispatcher told the owner ----------
 
+Turn = Literal["his", "other"]
+NOT_HIS: Final = ("Another Claude session sent a message", "<task-notification>", "[SYSTEM NOTIFICATION",
+                  "[Your previous response had no visible output")   # as in the dispatcher's Stop hook
+
+
+def _turn(r: dict[str, Any]) -> Turn | None:
+    """Who starts a turn with this record entry; None: it starts none."""
+    text = (r.get("message") or {}).get("content")
+    if r.get("type") != "user" or not isinstance(text, str):
+        return None
+    return "other" if any(k in text for k in NOT_HIS) else "his"
+
+
 @dataclass(frozen=True)
 class Spoke:
     """A message the owner sees: the text that ends a dispatcher turn in his chat, or a push to his phone."""
@@ -195,23 +208,25 @@ class Spoke:
     at: datetime
     head: str    # the first SPOKE_HEAD characters on one line: enough to tell which message it is
     size: int    # the whole text's length in characters
+    lines: int
+    turn: Turn | None   # who started the turn it ends; None: a push, it ends no turn
 
 
 SPOKE_HEAD = 160
 
 
-def _spoke(r: dict[str, Any]) -> list[Spoke]:
+def _spoke(r: dict[str, Any], turn: Turn) -> list[Spoke]:
     if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
         return []
     m = r.get("message") or {}
     blocks = [b for b in m.get("content") or [] if isinstance(b, dict)]
-    def one(i: str, text: str) -> Spoke:
-        return Spoke(i, _at(r), " ".join(text.split())[:SPOKE_HEAD], len(text))
-    out = [one(str(b.get("id")), str((b.get("input") or {}).get("message") or "")) for b in blocks
+    def one(i: str, text: str, turn: Turn | None) -> Spoke:
+        return Spoke(i, _at(r), " ".join(text.split())[:SPOKE_HEAD], len(text), len(text.strip().splitlines()), turn)
+    out = [one(str(b.get("id")), str((b.get("input") or {}).get("message") or ""), None) for b in blocks
            if b.get("type") == "tool_use" and b.get("name") == "PushNotification"]
     text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
     if m.get("stop_reason") == "end_turn" and text:
-        out.append(one(str(r.get("uuid")), text))
+        out.append(one(str(r.get("uuid")), text, turn))
     return out
 
 
@@ -220,6 +235,14 @@ MUTE: Final = "·"   # owner, 18 Dec: a turn ending in one dot is not a message 
 
 def mute(text: str) -> bool:
     return text.strip() in ("", MUTE)
+
+
+PLAIN_LINE: Final = 200   # as in the dispatcher's Stop hook; owner, 22 Dec: «Перестань отвечать точкой, пиши как есть»
+
+
+def plain(m: Spoke) -> bool:
+    """One short line ending a turn he did not start: allowed without a check, so neither surplus nor an answer to him."""
+    return m.turn == "other" and m.lines == 1 and m.size <= PLAIN_LINE
 
 
 def spoke_since(found: Sequence[Spoke], since: datetime) -> list[Spoke]:
@@ -240,18 +263,19 @@ class Found:
     heard: tuple[Heard, ...] = ()
     spoke: tuple[Spoke, ...] = ()
     compacts: tuple[datetime, ...] = ()   # when the conversation was compacted
+    turn: Turn = "his"                    # who started the turn the record stops in: the next lines go on from it
 
     def __add__(self, o: Found) -> Found:
         return Found(self.sent + o.sent, self.said + o.said, self.heard + o.heard, self.spoke + o.spoke,
-                     self.compacts + o.compacts)
+                     self.compacts + o.compacts, o.turn)
 
 
 def _at(r: dict[str, Any]) -> datetime:
     return datetime.fromisoformat(str(r["timestamp"]).replace("Z", "+00:00"))
 
 
-def scan(lines: Iterable[str]) -> Found:
-    """One pass: each line is read as JSON only if one of the three kinds can be in it; a half-written line is skipped."""
+def scan(lines: Iterable[str], turn: Turn = "his") -> Found:
+    """One pass, going on from the turn the lines before stopped in: each line is read as JSON only if one of the three kinds can be in it; a half-written line is skipped."""
     sent: list[Sent] = []
     said: list[Said] = []
     heard: list[Heard] = []
@@ -262,7 +286,8 @@ def scan(lines: Iterable[str]) -> Found:
             '"peer"' in line or "queued_command" in line
         p_ = '"end_turn"' in line or '"PushNotification"' in line
         c_ = '"isCompactSummary"' in line
-        if not (s_ or o_ or h_ or p_ or c_):
+        u_ = ('"type":"user"' in line or '"type": "user"' in line) and '"tool_result"' not in line
+        if not (s_ or o_ or h_ or p_ or c_ or u_):
             continue
         try:
             r = json.loads(line)
@@ -271,6 +296,8 @@ def scan(lines: Iterable[str]) -> Found:
         if not isinstance(r, dict):
             continue
         rd = cast(dict[str, Any], r)
+        if u_:
+            turn = _turn(rd) or turn
         if s_:
             sent += _sent(rd)
         if o_ and (x := _said(rd)):
@@ -278,18 +305,18 @@ def scan(lines: Iterable[str]) -> Found:
         if h_ and (y := _heard(rd)):
             heard.append(y)
         if p_:
-            spoke += _spoke(rd)
+            spoke += _spoke(rd, turn)
         if c_ and rd.get("isCompactSummary") is True and isinstance(rd.get("timestamp"), str):
             compacts.append(_at(rd))
-    return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke), tuple(compacts))
+    return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke), tuple(compacts), turn)
 
 
-def found_to_json(f: Found) -> dict[str, list[list[object]]]:
+def found_to_json(f: Found) -> dict[str, list[list[object]]]:   # the open turn is kept as a one-cell table
     def row(x: Sent | Said | Heard | Spoke) -> list[object]:
         return [x.at.isoformat() if isinstance(v, datetime) else list(v) if isinstance(v, tuple) else v
                 for v in (getattr(x, k.name) for k in fields(x))]
     return {"sent": [row(x) for x in f.sent], "said": [row(x) for x in f.said], "heard": [row(x) for x in f.heard],
-            "spoke": [row(x) for x in f.spoke], "compacts": [[x.isoformat()] for x in f.compacts]}
+            "spoke": [row(x) for x in f.spoke], "compacts": [[x.isoformat()] for x in f.compacts], "turn": [[f.turn]]}
 
 
 def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
@@ -297,5 +324,5 @@ def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
     return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
                  tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
                  tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]),
-                 tuple(Spoke(a, t(b), c, e) for a, b, c, e in d["spoke"]),
-                 tuple(t(x[0]) for x in d["compacts"]))
+                 tuple(Spoke(a, t(b), c, e, n, w) for a, b, c, e, n, w in d["spoke"]),
+                 tuple(t(x[0]) for x in d["compacts"]), d["turn"][0][0])
