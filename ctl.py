@@ -273,13 +273,13 @@ NO_RAISE = ("владелец, 14.12: «Никогда не спрашивай �
 
 
 # An order or a «lifted», not a mention: «возобновление — только по его слову» is no order (22 Dec).
-RESUME = re.compile(r"\b(продолжа(й|йте|ем|ть)|продолжи(те)?|возобнов(?!лени)\w*|снят[оаы]?)\b"
-                    r"(?![ —–-]+((можно|работу)[ —–-]+){0,2}только\s+((по|после)\s+)?"
+RESUME = re.compile(r"\b(продолжа(й|йте)|продолжи(те)?|возобнов(и|ите|ляй|ляйте))\b"
+                    r"|\b(продолжа(ем|ть)|возобнов(?!лени)\w*|снят[оаы]?)\b(?![ —–-]+((можно|работу)[ —–-]+){0,2}только\s+((по|после)\s+)?"
                     r"(((его|прям\w+)\s+){1,3}слов[оуа]\b|слов[оуа]\s+владельца))", re.IGNORECASE)
 STOP_AT = re.compile(r"\b(остан(?:ов|авл)\w*|стоп\w*|прекрат\w*|stop\w*)\W+(?:\w+\W+){0,3}?(?:на|при|at|on)\s+(\d{1,3})\s*%",
                      re.IGNORECASE)   # a threshold names where to stop («на 35 %»); a bare reading («Fable 73 %») is not one
 SPARE = re.compile(r"\b(береги|берегите|бережн|эконом|сбереги)\w*\W+(\w+\W+){0,2}?(расход|лимит|токен)", re.IGNORECASE)
-NEGATED = re.compile(r"(?<!\w)(не|not|never|нельзя|don't)\W+$", re.IGNORECASE)   # right before: «не продолжай», «do not stop»
+NEGATED = re.compile(r"(?<!\w)(не|not|never|нельзя|don't)[\s«\"]+$", re.IGNORECASE)   # right before: «не продолжай», «do not stop»
 
 
 def unnegated(pattern: re.Pattern[str], text: str) -> list[re.Match[str]]:
@@ -1155,8 +1155,8 @@ def none_gate(st: Raw, text: str, decision: str | None, why: str | None = None) 
         find(lst(st, "decisions"), "id", decision, "решение")
         st["nones"] = []
         return
-    if w := DECISION_WORDS.search(text):
-        raise Refused(f"в сообщении слово решения «{w.group(0)}»: запиши ctl.py decide …, затем отметь с --decision D-N")
+    if ws := unnegated(DECISION_WORDS, text):
+        raise Refused(f"в сообщении слово решения «{ws[0].group(0)}»: запиши ctl.py decide …, затем отметь с --decision D-N")
     if why is not None:
         key = " ".join(why.split()).casefold()
         if not key:
