@@ -303,6 +303,34 @@ def session_breach(s: State, text: str, at: datetime, cap: int | None) -> str | 
     return None
 
 
+# An order to stop all work: the forms the dispatcher used up to 22 Dec. A stop of one task, for memory or for the key is none.
+HALT = re.compile(r"\b(?:нового|новых\s+(?:задач|шагов|работ))\s+(?:пока\s+|сейчас\s+)?не\s+начина(?:й|йте|ть|ешь|ете)\b"
+                  r"|\bне\s+начина(?:й|йте|ть)\s+(?:ничего\s+)?нового\b"
+                  r"|(?:^|(?<=[.!?—]\s))останов(?:ись|итесь)(?:\s*[.!]|\s+на\s+целом\s+месте\b)"
+                  r"|(?:^|(?<=[.!?—]\s))останов(?:ись|итесь)\s+сейчас\b(?!\s+на\s+#)|\bостанавливай(?:ся|тесь)\s+сейчас\b(?!\s+на\s+#)"
+                  r"|\bостанови(?:те)?\s+(?:всё|работу)(?:\s+сейчас\b(?!\s+на\s+#)|\s+и\s|\s*[.:;])"
+                  r"|^[*\s]*стоп\b(?!-|\s+снят|[\s|]*(?:память|ключ|стенд|#\d|T-\d))"
+                  r"(?=[\s.!*]*$|[.!]\s|\s+всем\b|[^\n]*(?:лимит|предел|\d\s*%))", re.IGNORECASE | re.MULTILINE)
+QUOTED = re.compile(r"«[^«»]*»")   # «по моей строке «СТОП»», «моё «нового не начинай» снимаю» name an order and give none
+
+
+def orders_halt(text: str) -> bool:
+    return HALT.search(QUOTED.sub("", text)) is not None
+
+
+def on_hold(s: State) -> bool:
+    """The owner put all work on hold and has not lifted it."""
+    return bool(s.later and s.later.pause and s.later.pause[-1].on)
+
+
+def early_halt(cap: int, reading: str, pct: int | None) -> str | None:
+    """Why an order to stop all work may not go out yet, or None at the cap (dispatcher 15 and 22 Dec: stopped below it)."""
+    if pct is not None and pct >= cap:
+        return None
+    return (f"остановка раньше предела владельца: {reading}, предел {cap} %. До предела работают все. Если владелец сам "
+            "сказал остановить всё сейчас — сначала запиши: ctl.py pause on --said «его слова»")
+
+
 def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
     if why := session_breach(s, text, at, cap):
         raise Refused(why)
