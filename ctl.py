@@ -16,7 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -287,18 +287,25 @@ def unnegated(pattern: re.Pattern[str], text: str) -> list[re.Match[str]]:
     return [m for m in pattern.finditer(text) if not NEGATED.search(text[:m.start()])]
 
 
-def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
-    """Owner 17 Dec: no resuming after a stop without his word recorded later; no stop threshold below the cap, no thrift."""
+def session_breach(s: State, text: str, at: datetime, cap: int | None) -> str | None:
+    """What an order in the message breaks, or None. Owner 17 Dec: no resuming after a stop without his word recorded
+    later; no stop threshold below the cap, no thrift."""
     pauses = s.later.pause if s.later else ()
     stops = [x for x in (s.work_stopped, *(p.at for p in pauses if p.on)) if x and x < at]
     words = [*(r.at for r in s.rulings), *(p.at for p in pauses if not p.on)]   # a ruling, or his lift of the pause
     if stops and unnegated(RESUME, text) and not any(max(stops) < w <= at for w in words):
-        raise Refused(f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
-                      "прямому слову, записанному позже (ctl.py ruling …)")
+        return (f"работа остановлена в {max(stops).astimezone():%d.%m %H:%M}: «продолжай» сессии — только по его "
+                "прямому слову, записанному позже (ctl.py ruling …)")
     if cap is not None and (low := [n for m in unnegated(STOP_AT, text) if (n := int(m.group(2))) < cap]):
-        raise Refused(f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера")
+        return f"порог остановки {low[0]} % ниже предела владельца {cap} %: останавливаются ровно на пределе, сторож — диспетчера"
     if unnegated(SPARE, text):
-        raise Refused("просьба беречь расход: владелец не велел экономить — единственная остановка на его пределе")
+        return "просьба беречь расход: владелец не велел экономить — единственная остановка на его пределе"
+    return None
+
+
+def to_session_gate(s: State, text: str, at: datetime, cap: int | None) -> None:
+    if why := session_breach(s, text, at, cap):
+        raise Refused(why)
 
 
 def no_limit_raise(*texts: str | None) -> None:
@@ -870,11 +877,19 @@ SLIPS_READ = STATE.with_name("slips-read")   # touched by slips and handover
 HANDOVER_READ = STATE.with_name("handover-read")   # touched by handover
 
 
+def dispatcher_id_file() -> Path | None:
+    """Where the after-compaction hook reads the dispatcher's session id: beside its stamp."""
+    return SETTINGS.compacted_at.with_name("dispatcher-session-id") if SETTINGS.compacted_at is not None else None
+
+
+def recorded_id(named: Path) -> str:
+    return named.read_text(encoding="utf-8").strip() if named.exists() else ""
+
+
 def mark_read(*marks: Path) -> None:
     """Only the dispatcher's own session marks a reading: another session's look does not open its gate (22 Dec)."""
-    stamp = SETTINGS.compacted_at
-    named = stamp.with_name("dispatcher-session-id") if stamp is not None else None   # the hook reads it there too
-    want = named.read_text(encoding="utf-8").strip() if named is not None and named.exists() else ""
+    named = dispatcher_id_file()
+    want = recorded_id(named) if named is not None else ""
     if want and os.environ.get("CLAUDE_CODE_SESSION_ID") == want:
         for m in marks:
             m.touch()
@@ -965,17 +980,28 @@ def c_dispatcher_log(st: Raw, a: argparse.Namespace) -> None:
     if not f.is_file():
         raise Refused(f"файл не найден: {f}")
     logs = cast(list[str], st.setdefault("dispatcher_logs", []))
+    named = dispatcher_id_file()
+    own = os.environ.get("CLAUDE_CODE_SESSION_ID") == f.stem   # the dispatcher adds its own record: it is the session now
     if str(f) in logs:
-        raise Refused(f"уже в списке: {f}")
+        if not own or logs[-1] == str(f) and (named is None or recorded_id(named) == f.stem):
+            raise Refused(f"уже в списке: {f}")
+        logs.remove(str(f))   # reopened: the last listed is the current one
     logs.append(str(f))
+    if named is None:
+        return
+    if own:
+        named.parent.mkdir(parents=True, exist_ok=True)
+        named.write_text(f.stem + "\n", encoding="utf-8")
+        print(f"номер сессии диспетчера: {f.stem} ({named})")
+    else:
+        print(f"номер сессии диспетчера не менялся ({named}): команду запустила не эта сессия")
 
 
 def sent_since(st: Raw) -> tuple[list[reconcile.Sent], set[str]]:
     """The dispatcher's sent messages since the reconciliation start, and the ids already reconciled."""
-    r = st.get("reconciled")
-    if not isinstance(r, dict):
+    if not isinstance(st.get("reconciled"), dict):
         raise Refused("сверка не начата: ctl.py reconcile --start ЧЧ:ММ (с какого времени спрашивать)")
-    sent = reconcile.sent_since(dispatcher_found(st).sent, datetime.fromisoformat(cast(str, r["since"])))
+    sent = auto_reconcile(st)
     return sent, reconciled_ids(st) | closed_ids(st)
 
 
@@ -1176,10 +1202,15 @@ def none_gate(st: Raw, text: str, decision: str | None, why: str | None = None) 
 DECISION_LEAD = timedelta(minutes=10)   # log, 10.12: 84 % of messages within 10 min of their decision, the rest a long tail
 
 
+def recorded_for(decided: datetime, sent_at: datetime) -> bool:
+    """The decision is not an old one: written at most DECISION_LEAD before the message, or after it."""
+    return sent_at - decided <= DECISION_LEAD
+
+
 def decision_before(st: Raw, did: str, sent_at: datetime) -> None:
     """A message is matched only to a decision recorded just before it (or after): an old number is not a new decision."""
     at = datetime.fromisoformat(cast(str, find(lst(st, "decisions"), "id", did, "решение")["at"]))
-    if sent_at - at > DECISION_LEAD:
+    if not recorded_for(at, sent_at):
         raise Refused(f"{did} записано {at.astimezone():%d.%m %H:%M}, сообщение ушло {sent_at.astimezone():%d.%m %H:%M} — "
                       f"больше {timing.minutes(DECISION_LEAD)} мин раньше: запиши новое решение (ctl.py decide) или --none")
 
@@ -1205,7 +1236,6 @@ def c_batch(st: Raw, a: argparse.Namespace) -> None:
     if not lines:
         raise Refused("пакет пуст")
     p = parser()
-    reconciling = False
     for i, line in enumerate(lines, 1):
         try:
             sa = p.parse_args(shlex.split(line))
@@ -1213,9 +1243,6 @@ def c_batch(st: Raw, a: argparse.Namespace) -> None:
             raise Refused(f"строка {i}: команда не разобрана — {line}") from None
         if sa.cmd not in BATCHABLE:
             raise Refused(f"строка {i}: в пакете только {', '.join(sorted(BATCHABLE))}, а не {sa.cmd}")
-        reconciling = reconciling or sa.cmd == "reconcile"
-        if reconciling and sa.cmd == "track" and sa.ref.isdigit():   # reconciling takes messages off the list track counts by
-            raise Refused(f"строка {i}: после reconcile номера untracked сдвинуты — track по времени ЧЧ:ММ:СС или отдельным пакетом")
         try:
             write_one(st, sa)
         except Refused as e:
@@ -1229,45 +1256,58 @@ def c_reconcile(st: Raw, a: argparse.Namespace) -> None:
         cast(Raw, st["reconciled"])["since"] = when(a.start)
         return
     if not a.ref or (a.decision is None) == (not a.none):
-        raise Refused("нужно: reconcile НОМЕР|ЧЧ:ММ --decision D-N | --none, или reconcile --start ЧЧ:ММ")
+        raise Refused("нужно: reconcile НОМЕР|ЧЧ:ММ … --decision D-N | --none, или reconcile --start ЧЧ:ММ")
+    if len(a.ref) > 1 and (a.none or a.slip):
+        raise Refused("несколько сообщений одной командой — только с --decision; --none и --slip у каждого свои")
     sent, done = sent_since(st)
-    todo = reconcile.pending(sent, done)
+    seen: set[str] = set()
+    for ref in a.ref:
+        mid = reconcile_one(st, a, ref, sent, done)
+        if mid in seen:
+            raise Refused(f"{ref}: это сообщение в команде уже названо")
+        seen.add(mid)
+
+
+def reconcile_one(st: Raw, a: argparse.Namespace, ref: str, sent: Sequence[reconcile.Sent], done: Container[str]) -> str:
+    """Mark the message `ref` names, or change its mark; the message's id."""
+    s = numbered(sent, ref) if ref.isdigit() else sent_at(sent, ref, done)
     rec_items = lst(cast(Raw, st["reconciled"]), "items")
-    marked = [x for x in rec_items if at_ref(a.ref, datetime.fromisoformat(cast(str, x['at'])))]
-    pend = [s for s in todo if at_ref(a.ref, s.at)]
-    if not a.ref.isdigit() and not pend and len(marked) == 1:  # correcting a mark: only if no unreconciled one has that time
-        if a.decision:
-            decision_before(st, a.decision, datetime.fromisoformat(cast(str, marked[0]["at"])))
-            marked[0]["decision"] = a.decision
-        else:
-            marked[0].pop("decision", None)
-        marked[0]["changed"] = now_iso()
-        return
-    if a.ref.isdigit():
-        n = int(a.ref)
-        if not 1 <= n <= len(todo):
-            raise Refused(f"номера {n} нет: несверенных {len(todo)}")
-        hit = [todo[n - 1]]
-    else:
-        hit = pend
-        if len(hit) != 1:
-            raise Refused(f"{a.ref}: подходит {len(hit)} несверенных; назови номер из ctl.py unrecorded")
-    s = hit[0]
-    if a.slip is None:   # a refused message is still recorded, as the slip it is
-        to_session_gate(parse_state(st), f"{s.summary} {s.text}", s.at, SETTINGS.limit_cap)
-    elif datetime.fromisoformat(cast(str, find(lst(st, "slips"), "id", a.slip, "промах")["at"])) < s.at:
-        raise Refused(f"{a.slip} записан раньше сообщения: промах об этом сообщении — ctl.py slip …, потом его номер")
-    none_gate(st, f"{s.summary} {s.text}", a.decision, a.why)
+    item = next((x for x in rec_items if x["id"] == s.id), None)
+    if item is None and s.id in done:
+        raise Refused(f"{ref}: это сообщение закрыто вместе с хвостом прежнего диспетчера")
     if a.decision:
         decision_before(st, a.decision, s.at)
-    item: Raw = {"id": s.id, "at": s.at.isoformat(timespec="seconds"), "to": s.to, "summary": s.summary}
-    if a.why:
-        item["why"] = a.why
-    if a.decision:
-        item["decision"] = a.decision
-    if a.slip:
-        item["slip"] = a.slip
-    lst(cast(Raw, st["reconciled"]), "items").append(item)
+    none_gate(st, s.words, a.decision, a.why)
+    if a.slip is None:   # a refused message is still recorded, as the slip it is
+        if item is None:
+            to_session_gate(parse_state(st), s.words, s.at, SETTINGS.limit_cap)
+    elif datetime.fromisoformat(cast(str, find(lst(st, "slips"), "id", a.slip, "промах")["at"])) < s.at:
+        raise Refused(f"{a.slip} записан раньше сообщения: промах об этом сообщении — ctl.py slip …, потом его номер")
+    if item is None:
+        item = sent_item(s)
+        rec_items.append(item)
+    else:
+        item["changed"] = now_iso()
+        item.pop("decision", None)
+    item.update({k: v for k, v in (("why", a.why), ("decision", a.decision), ("slip", a.slip)) if v})
+    return s.id
+
+
+def numbered[T](every: Sequence[T], ref: str) -> T:
+    """The message with this number. A number is its place among all, not among those left: a mark never shifts it."""
+    if not 1 <= int(ref) <= len(every):
+        raise Refused(f"номера {ref} нет: сообщений {len(every)}")
+    return every[int(ref) - 1]
+
+
+def sent_at(sent: Sequence[reconcile.Sent], ref: str, done: Container[str]) -> reconcile.Sent:
+    """The message of this time: on the day of the one that waits, if one does; two of one time are told by number."""
+    hit = [s for s in sent if at_ref(ref, s.at)]
+    days = {s.at.astimezone().date() for s in hit if s.id not in done}
+    hit = [s for s in hit if not days or s.at.astimezone().date() in days]
+    if len(hit) != 1:
+        raise Refused(f"{ref}: подходит {len(hit)} сообщений; назови номер из ctl.py unrecorded")
+    return hit[0]
 
 
 # ---------- agents' deadlines ----------
@@ -1336,6 +1376,51 @@ def reconciled_ids(st: Raw) -> set[str]:
     return {cast(str, x["id"]) for x in lst(cast(Raw, r), "items")} if isinstance(r, dict) else set()
 
 
+def auto_reconcile(st: Raw) -> list[reconcile.Sent]:
+    """The messages sent since the reconciliation start; those that need no mark by hand get theirs (22 Dec). The mark is
+    written, not worked out anew: a cap or a stop changed later does not reopen an old message."""
+    s = parse_state(st)
+    if s.reconciled is None:
+        return []
+    sent = reconcile.sent_since(dispatcher_found(st).sent, s.reconciled.since)
+    done = reconciled_ids(st) | closed_ids(st)
+    for m, by in settled(sent, done, s, SETTINGS.limit_cap):
+        lst(cast(Raw, st["reconciled"]), "items").append(sent_item(m) | ({"decision": by} if by else {}))
+    return sent
+
+
+def sent_item(m: reconcile.Sent) -> Raw:
+    return {"id": m.id, "at": m.at.isoformat(timespec="seconds"), "to": m.to, "summary": m.summary}
+
+
+def settled(sent: Sequence[reconcile.Sent], done: Container[str], s: State, cap: int | None) -> list[tuple[reconcile.Sent, str | None]]:
+    """Messages that need no mark by hand, each with its decision: a round's, one with no words of a decision, one whose
+    decision is written down within DECISION_LEAD of it and names the session. One an order to a session breaks never is."""
+    draws = s.rounds.draws if s.rounds else ()
+    out: list[tuple[reconcile.Sent, str | None]] = []
+    for m in sent:
+        if m.id in done or session_breach(s, m.words, m.at, cap):
+            continue
+        if not unnegated(DECISION_WORDS, m.words) or rounds.of_round(m, sent, draws):
+            out.append((m, None))
+        elif near := [d for d in s.decisions if recorded_for(d.at, m.at) and d.at - m.at <= DECISION_LEAD
+                      and names_session(d, m.to, s)]:
+            out.append((m, min(near, key=lambda d: abs(d.at - m.at)).id))
+    return out
+
+
+def names_session(d: state_model.Decision, session: str, s: State) -> bool:
+    """The decision is about the session: recorded for it, or its text names it or a task of its own."""
+    text = f"{d.what} {d.why} {d.detail or ''}"
+    own = {t.id for t in (s.timing.tasks if s.timing else ()) if t.session == session}
+    return d.session == session or not own.isdisjoint(tasks_named(text)) \
+        or re.search(rf"(?<![\w-]){re.escape(session)}(?![\w-])", text) is not None
+
+
+def tasks_named(text: str) -> set[str]:
+    return set(re.findall(rf"\b{state_model.TASK_ID.pattern}\b", text))
+
+
 def closed_ids(st: Raw) -> set[str]:
     """What was closed with the previous dispatcher's rest."""
     tm = parse_state(st).timing
@@ -1346,15 +1431,14 @@ def untracked(st: Raw) -> list[Pending]:
     """Messages nothing in the records accounts for, oldest first. Accounted (22 Dec): marked, by hand or by auto_track;
     sent and reconciled, unless it names a task still open; closed with the previous dispatcher's rest."""
     auto_track(st)
-    sent, heard, done = messages(st)
+    sent, _, done = messages(st)
     tm = parse_state(st).timing
     assert tm is not None
     tasks = {t.id for t in tm.tasks if isinstance(t.phase, timing.Waiting | timing.Running)}
     reconciled = reconciled_ids(st)
     done |= closed_ids(st) | {m.id for m in sent if m.id in reconciled
-                              and tasks.isdisjoint(re.findall(rf"\b{state_model.TASK_ID.pattern}\b", f"{m.summary} {m.text}"))}
-    out: list[Pending] = [m for m in (*sent, *heard) if m.id not in done]
-    return sorted(out, key=lambda m: m.at)
+                              and tasks.isdisjoint(tasks_named(m.words))}
+    return [m for m in all_messages(st) if m.id not in done]
 
 
 def describe(m: Pending) -> str:
@@ -1363,14 +1447,20 @@ def describe(m: Pending) -> str:
     return f"{m.at.astimezone():%H:%M:%S} ← {m.who}: {m.head}"
 
 
+def all_messages(st: Raw) -> list[Pending]:
+    """Both ways, oldest first: what `untracked` numbers its messages by."""
+    sent, heard, _ = messages(st)
+    return sorted((*sent, *heard), key=lambda m: m.at)
+
+
 def pick(st: Raw, ref: str) -> Pending:
     """By its number in `untracked`, or by its time: a listed one, or one of the last day not yet tied to a task."""
     todo = untracked(st)
     if ref.isdigit():
-        n = int(ref)
-        if not 1 <= n <= len(todo):
-            raise Refused(f"номера {n} нет: без отметки {len(todo)}")
-        return todo[n - 1]
+        m = numbered(all_messages(st), ref)
+        if m not in todo:
+            raise Refused(f"{ref}: это сообщение уже учтено; чтобы связать его с задачей, назови время из ctl.py unrecorded или incoming")
+        return m
     sent, heard, _ = messages(st)
     tied = {cast(str, x["id"]) for x in lst(timing_raw(st), "marks") if "task" in x}
     listed, day = {m.id for m in todo}, datetime.now().astimezone() - timedelta(days=1)   # a time has no date
@@ -3483,6 +3573,7 @@ def auto_track(st: Raw) -> None:
     a reconciled message went back to the session in time, or the line is its answer to a round (22 Dec)."""
     if not isinstance(st.get("timing"), dict):
         return
+    auto_reconcile(st)
     sent, heard, done = messages(st)
     done |= closed_ids(st)
     tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
@@ -3513,7 +3604,7 @@ def c_track(st: Raw, a: argparse.Namespace) -> None:
     if isinstance(m, reconcile.Heard) != (a.kind is not None):
         raise Refused("входящее от сессии отмечается с --kind (вид по протоколу или off); исходящее — без него")
     if a.none:
-        none_gate(st, f"{m.summary} {m.text}" if isinstance(m, reconcile.Sent) else m.head, a.decision, a.why)
+        none_gate(st, m.words if isinstance(m, reconcile.Sent) else m.head, a.decision, a.why)
     else:
         st["nones"] = []
     item = mark(st, m, a.task)
@@ -3691,8 +3782,8 @@ def parser() -> argparse.ArgumentParser:
     s = cmd("checked", "диспетчер проверил запросы и агентов; обещает следующую проверку", at=True)
     s.add_argument("--next", help="ЧЧ:ММ или ISO следующей проверки; по умолчанию через 30 минут")
     s = cmd("reconcile", "сверить исходящее сообщение диспетчера: записано решением или не решение")
-    s.add_argument("ref", nargs="?", help="номер из ctl.py unrecorded или время ЧЧ:ММ[:СС]")
-    s.add_argument("--decision", help="id решения, которым оно записано")
+    s.add_argument("ref", nargs="*", help="номер из ctl.py unrecorded или время ЧЧ:ММ[:СС]; с --decision можно несколько")
+    s.add_argument("--decision", help="id решения, которым они записаны")
     s.add_argument("--none", action="store_true", help="не решение: вопрос, пересылка, объявление")
     s.add_argument("--why", help="с --none: почему записывать нечего, своя причина у каждого сообщения")
     s.add_argument("--slip", help="S-N: сообщение нарушило охрану сообщений сессиям, промах о нём записан")
@@ -3886,7 +3977,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--minutes", type=int, help="оценка сессии до начала, минут")
     s.add_argument("--basis", help="на чём оценка основана")
     s.add_argument("--not-asked", help="оценки нет: почему")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которым задача поставлена")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которым задача поставлена")
     s.add_argument("--step", action="append", help="подзадача; у каждой своя --step-minutes, сумма — оценка задачи")
     s.add_argument("--step-minutes", type=int, action="append")
     s.add_argument("--slow-spots", help="медленные и неудобные места, которые сессия назвала к этой задаче")
@@ -3905,17 +3996,17 @@ def parser() -> argparse.ArgumentParser:
     s = cmd("task-start", "задача начата (по часам хоста)", at=True)
     s.add_argument("id")
     s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at)")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s = cmd("task-done", "задача закончена или снята (по часам хоста)", at=True)
     s.add_argument("id")
     s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at и --cut)")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s.add_argument("--cut", help="сорвана или снята: почему")
     s = cmd("task-step", "шаг задачи сделан (по часам хоста)")
     s.add_argument("id")
     s.add_argument("k", type=int, help="номер шага с 1")
     s.add_argument("--by", help="имя сессии, если отмечает она сама")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s.set_defaults(at=None)
     s = cmd("task-more", "задача ещё идёт: новая полная оценка от начала", at=True)
     s.add_argument("id")
@@ -3923,13 +4014,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--why", required=True)
     s.add_argument("--ruling", help="R-N: новый объём по решению владельца")
     s.add_argument("--time-only", help="только время, без новой работы: почему")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s = cmd("task-cause", "причина расхождения оценки и факта")
     s.add_argument("id")
     s.add_argument("--text", required=True, help="причина по этой задаче")
     s.add_argument("--repeat", help="C-N: та же повторяющаяся причина ещё раз")
     s.add_argument("--new-cause", help="завести повторяющуюся причину сессии (общими словами); печатает C-N")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s = cmd("measure", "мерка сессии по фактам: какая работа сколько занимает")
     s.add_argument("session")
     s.add_argument("--work", required=True)
@@ -4019,7 +4110,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--full", action="store_true", help="все файлы, а не первые пять")
     s = cmd("behind-told", "сессии сказано свести работу с основной версией")
     s.add_argument("name")
-    s.add_argument("--msg", required=True, help="номер или ЧЧ:ММ из ctl.py untracked: твоё сообщение этой сессии")
+    s.add_argument("--msg", required=True, help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: твоё сообщение этой сессии")
     s = cmd("dispatcher-log", "добавить файл записи сессии диспетчера (после возобновления она пишет в новый)")
     s.add_argument("path")
     s = cmd("say", "сессия пишет неблокирующее на доску: готово, находка, круг", at=True)
@@ -4052,7 +4143,7 @@ def parser() -> argparse.ArgumentParser:
     cmd("red", "спросить общего наблюдателя о каждой открытой работе: где кто-то должен действовать сейчас")
     s = cmd("red-told", "сессии сказано, что её работа стоит и почему")
     s.add_argument("name")
-    s.add_argument("--msg", required=True, help="номер или ЧЧ:ММ из ctl.py untracked: твоё сообщение этой сессии")
+    s.add_argument("--msg", required=True, help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: твоё сообщение этой сессии")
     s = cmd("slip-guard", "промах теперь ограничен фактически")
     s.add_argument("id", metavar="S-N")
     s.add_argument("--what", dest="holds", required=True, help="что именно теперь отказывает")
@@ -4138,7 +4229,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--answer", nargs=2, action="append", metavar=("Q-N", "ОТВЕТ"), help="ответ на вопрос из ctl.py questions")
     s.add_argument("--na", nargs=2, action="append", metavar=("Q-N", "ПОЧЕМУ"), help="не применимо: почему")
-    s.add_argument("--msg", help="номер или ЧЧ:ММ из ctl.py untracked: сообщение, которое этим отмечено")
+    s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s.add_argument("--stale", action="store_true", help="сессии уже нет и принимать нечего: закрыть с причиной --why")
     s.add_argument("--why", dest="stale_why")
     g = s.add_mutually_exclusive_group()
@@ -4279,9 +4370,13 @@ def main(argv: list[str]) -> int:
                 if a.cmd == "unrecorded":
                     sent, done = sent_since(st)
                     todo = reconcile.pending(sent, done)
-                    for n, s in enumerate(todo, 1):
-                        print(f"{n:3} {s.at.astimezone():%H:%M:%S} → {s.to}: {s.summary}")
+                    for n, s in enumerate(sent, 1):
+                        if s in todo:
+                            print(f"{n:3} {s.at.astimezone():%H:%M:%S} → {s.to}: {s.summary}")
                     print(f"несверенных: {len(todo)}")
+                    print("последние сообщения (время — для track, --msg и правки отметки):")
+                    for s in sent[-8:]:
+                        print(f"    {s.at.astimezone():%H:%M:%S} → {s.to}: {s.summary}")
                     return 0
                 if a.cmd == "unanswered":
                     said, done = owner_since(st)
@@ -4325,8 +4420,9 @@ def main(argv: list[str]) -> int:
                     if a.closed:
                         return 0
                     todo = untracked(st)
-                    for n, m in enumerate(todo, 1):
-                        print(f"{n:3} {describe(m)}")
+                    for n, m in enumerate(all_messages(st), 1):
+                        if m in todo:
+                            print(f"{n:3} {describe(m)}")
                     holes = other_holes(st) + stand_hole(st)
                     for h in holes:
                         print(f"  — {h}")

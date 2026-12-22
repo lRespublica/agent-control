@@ -21,6 +21,11 @@ class Sent:
     summary: str
     text: str = ''   # the message itself: compared, never stored
 
+    @property
+    def words(self) -> str:
+        """What the guards read: the summary and the message."""
+        return f"{self.summary} {self.text}"
+
 
 def _sent(r: dict[str, Any]) -> list[Sent]:
     """The SendMessage calls in one record entry."""
@@ -31,6 +36,8 @@ def _sent(r: dict[str, Any]) -> list[Sent]:
     for b in (r.get("message") or {}).get("content") or []:
         if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
             inp = b.get("input") or {}
+            if not inp.get("to"):
+                continue   # sent to nobody
             out.append(Sent(str(b.get("id")), at, str(inp.get("to", "")), str(inp.get("summary") or ""),
                             str(inp.get("message") or "")))
     return out

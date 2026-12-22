@@ -7,11 +7,13 @@ import random
 import difflib
 from collections.abc import Iterable, Sequence, Set
 from datetime import datetime, timedelta
+from typing import Final
 
 from reconcile import GRACE, Heard, Sent
 from state_model import Cut, Draw, Finished, Rounds, Running, State, Waiting
 
 DRAW_OPEN_MAX = timedelta(minutes=45)
+ROUND_FROM: Final = 3   # the same words to this many sessions are a round, not a decision about one
 RECENT = timedelta(hours=1)   # a task that started, ended or closed a step this recently still counts as work
 
 
@@ -121,16 +123,22 @@ def _missing(texts: Sequence[str], sent: str) -> list[str]:
     return [t for t in texts if _flat(t) not in flat]
 
 
+def of_round(m: Sent, sent: Sequence[Sent], draws: Sequence[Draw]) -> bool:
+    """A message of a round: the same words to three sessions or more within GRACE, or a draw's questions."""
+    to = {x.to for x in sent if x.text == m.text and abs(x.at - m.at) <= GRACE}
+    return len(to) >= ROUND_FROM or any(_asked(d, m) for d in draws)
+
+
 def _asked(d: Draw, s: Sent) -> bool:
     """Whether this message put the draw's questions to a session."""
     return bool(d.texts) and s.at >= d.at and not _missing(d.texts, s.text)
 
 
 def replied(heard: Sequence[Heard], sent: Sequence[Sent], reconciled: Set[str], rs: Rounds | None) -> set[str]:
-    """Messages answered in time: a reconciled message went back to that session within the grace, and it is no round of questions."""
+    """Messages answered in time: a reconciled message went back to that session within the grace, and it is no round."""
     draws = rs.draws if rs is not None else ()
     return {h.id for h in heard if any(
-        s.to == h.who and h.at < s.at <= h.at + GRACE and s.id in reconciled and not any(_asked(d, s) for d in draws)
+        s.to == h.who and h.at < s.at <= h.at + GRACE and s.id in reconciled and not of_round(s, sent, draws)
         for s in sent)}
 
 
