@@ -814,7 +814,7 @@ def test_a_session_marks_its_own_start_and_end_by_the_host_clock(tmp_path: Path)
     refused(tmp_path, "task-start", "T-1", "--by", "proj-96", "--at", "00:00")   # no own clock
     ok(tmp_path, "task-start", "T-1", "--by", "proj-96")
     refused(tmp_path, "task-done", "T-1", "--by", "proj-96", "--cut", "x")  # dropping is the dispatcher's
-    ok(tmp_path, "task-done", "T-1", "--by", "proj-96")
+    ok(tmp_path, "task-done", "T-1", "--by", "proj-96", "--cause", "тест")
     t = state(tmp_path)["timing"]["tasks"][0]
     assert t["started"] and t["ended"]
 

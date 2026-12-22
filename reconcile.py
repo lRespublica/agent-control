@@ -158,6 +158,25 @@ class Heard:
     who: str         # the sending session's name
     head: str
     line: str = ""   # the body's first line, whole
+    term: str = ""   # the words naming how long its work will take; empty when it names none
+
+
+# A sentence names a term: «Оценка: 40 минут», «займёт 2 часа», «готова через 15 мин», «готово к 05:30». One that tells
+# what a thing took, or that none was given, is a fact: «факт 30 мин, оценка 30 мин», «оценки не давала, вышло 40 мин».
+_LONG = r"\d+(?:[,.]\d+)?(?:\s*[–-]\s*\d+(?:[,.]\d+)?)?\s*(?:мин|час|ч\b)"
+_TERM = re.compile(rf"(?:(?:моя\s+)?оценк[аи]\b|займ[её]т|понадобится|нужн[оы]\s+ещ[её]"
+                   rf"|(?:готов\w*|закончу|отдам|пришлю|будет)\s+(?:примерно\s+)?через)[^|]{{0,40}}?{_LONG}"
+                   rf"|ещ[её]\s+(?:примерно\s+|около\s+)?{_LONG}"
+                   r"|(?:готов\w*|закончу|отдам|пришлю)\s+(?:примерно\s+)?к\s+\d\d:\d\d", re.I)
+_TOOK = re.compile(r"\b(?:факт|вышл|занял|истек|назад\b|не\s+(?:дав|был|имел|спра))", re.I)
+
+
+def term(body: str) -> str:
+    """The first words naming how long the sender's work will take; empty when there are none."""
+    for part in re.split(r"[.!?;]\s|[\n|]", body):
+        if not _TOOK.search(part) and (m := _TERM.search(part)):
+            return " ".join(m.group(0).split())
+    return ""
 
 
 _PEER_TAG = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\s*(.*)', re.S)
@@ -176,7 +195,8 @@ def _heard(r: dict[str, Any]) -> Heard | None:
         mid, who, body = str(r.get("uuid")), m.group(1), m.group(2).split("</cross-session-message>")[0]
     else:
         return None
-    return Heard(mid, _at(r), who, " ".join(body.split())[:HEAD], " ".join(body.strip().split("\n", 1)[0].split()))
+    return Heard(mid, _at(r), who, " ".join(body.split())[:HEAD], " ".join(body.strip().split("\n", 1)[0].split()),
+                 term(body))
 
 
 def heard_since(found: Sequence[Heard], since: datetime) -> list[Heard]:
@@ -330,6 +350,6 @@ def found_from_json(d: dict[str, list[list[Any]]]) -> Found:
     t = datetime.fromisoformat
     return Found(tuple(Sent(a, t(b), c, e, g) for a, b, c, e, g in d["sent"]),
                  tuple(Said(a, t(b), c, tuple(e)) for a, b, c, e in d["said"]),
-                 tuple(Heard(a, t(b), c, e, g) for a, b, c, e, g in d["heard"]),
+                 tuple(Heard(a, t(b), c, e, g, m) for a, b, c, e, g, m in d["heard"]),
                  tuple(Spoke(a, t(b), c, e, n, w) for a, b, c, e, n, w in d["spoke"]),
                  tuple(t(x[0]) for x in d["compacts"]), d["turn"][0][0])

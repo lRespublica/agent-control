@@ -11,7 +11,7 @@ import behind
 import deferred
 import rounds
 import timing
-from state_model import (Decision, Milestone, OwnerRuling, FIX_KINDS, SLIP_STATES, slip_states, FEATURES, WHENS, Feature, Task, When, Estimated, Finished, Running, Waiting, AREAS, AskDone, AskOpen, Final, OnDispatcher, OnNetwork, OnOwner, OnPr, OnSession, OnStand, State, Target,
+from state_model import (WAITED_ON, Decision, Milestone, OwnerRuling, FIX_KINDS, SLIP_STATES, slip_states, FEATURES, WHENS, Feature, Task, When, Estimated, Finished, Running, Waiting, AREAS, AskDone, AskOpen, Final, OnDispatcher, OnNetwork, OnOwner, OnPr, OnSession, OnStand, State, Target,
                          Undoable)
 def short(name: str) -> str:
     return name.removeprefix(SETTINGS.session_prefix) if SETTINGS.session_prefix else name
@@ -117,7 +117,9 @@ def build(st: State, now: datetime,
             d = timing.deviation(t)
             events.append({"id": "t-" + t.id, "k": "task", "t": ms(min(t.phase.ended, now)),
                            "a": visible.get(t.session, short(t.session)), "x": t.what, "est": t.estimate.minutes,
-                           "fact": timing.minutes(timing.actual(t) or timedelta()),
+                           "fact": timing.minutes(timing.worked(t) or timedelta()),   # own work: waits stand apart
+                           "times": timing.times_off(t.estimate.minutes, timing.minutes(timing.worked(t) or timedelta())),
+                           **({"waits": timing.waits_text(t, now)} if t.waited else {}),
                            "dev": timing.minutes(d) if d is not None else 0,
                            "missed": 1 if tm and timing.missed(t, tm.threshold) else 0, "cause": t.cause or ""})
     fixes = {(c.on, c.ref): {"was": c.was, "is": c.is_, "at": ms(c.at)} for c in st.corrections}
@@ -144,8 +146,11 @@ def build(st: State, now: datetime,
                          "approved": 1 if r.approved else 0,
                          **({"hamster": {"verdict": r.hamster[-1].verdict, "main": r.hamster[-1].main or "",
                                          "at": ms(r.hamster[-1].at)}} if r.hamster else {})} for r in st.reports],
+            "est_totals": [{"a": visible.get(x.session, short(x.session)), "n": x.n, "missed": x.missed, "est": x.estimate, "fact": x.fact,
+                            "waits": x.waits, "times": timing.times_off(x.estimate, x.fact)}
+                           for x in timing.totals(timing.lines(tm, now, now - timing.WEEK))] if tm else [],
             "causes": [{"id": c.id, "a": short(c.session), "x": c.text, "n": c.times, "last": ms(c.last)}
-                       for c in sorted(tm.causes, key=lambda c: (-c.times, -c.last.timestamp()))] if tm else [],
+                       for c in timing.recurring(tm) if c.times > 1] if tm else [],
             # open count is taken from the requests themselves, so it cannot disagree with the page
             "checked": {"at": ms(st.checked.at), "next_by": ms(st.checked.next_by),
                         # «needed from you» is what stands or is needed soon; «whenever» is counted apart (whenever_open)
@@ -168,6 +173,7 @@ def current_task(st: State, session: str, now: datetime) -> dict[str, object] | 
         dl = timing.deadline(t)
         return {"x": t.what, "est": timing.allowed(t) or 0, "started": ms(t.phase.started),
                 "elapsed": timing.minutes(now - t.phase.started), **({"due": ms(dl), "late": int(now > dl)} if dl else {}),
+                **({"waits_on": WAITED_ON[w.on]} if (w := timing.open_wait(t)) else {}),
                 **({"steps": steps_data(t)} if t.steps else {})}
     wait = [t for t in mine if isinstance(t.phase, Waiting)]
     if wait:

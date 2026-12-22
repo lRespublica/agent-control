@@ -970,7 +970,7 @@ function details(e){
     (e.undo ? f('Как отменить', e.undo.charAt(0).toUpperCase() + e.undo.slice(1)) : '');
   if (e.k === 'you') return e.about ? f('О чём', e.about) : '';
   if (e.k === 'task') { const k = (l, v) => '<div><p class="fl">' + l + '</p><p class="fv t">' + v + '</p></div>';
-    return '<div class="kv" style="margin:0">' + k('Оценка', mn(e.est)) + k('На деле', mn(e.fact)) + k('Расхождение', devTxt(e)) + '</div>' +
+    return '<div class="kv" style="margin:0">' + k('Оценка', mn(e.est)) + k('Своя работа', mn(e.fact)) + k('Расхождение', devTxt(e)) + '</div>' +
       (e.cause ? '<div class="f" style="margin-top:16px"><p class="fl">Почему разошлось</p><p class="fv">' + esc(e.cause) + '</p></div>' : ''); }
   return '';
 }
@@ -1070,8 +1070,9 @@ function timing(a){
     '<p class="verdict calm">Ещё не начата.</p>' + taskSteps(t) + '</div>';
   else if (t) { const left = t.due - NOW;
     h += '<h3>Задача сейчас</h3><div class="task"><p class="tx">' + esc(t.x) + '</p><div class="kv">' + k('Оценка', durN(t.est * 6e4)) +
-      k('Идёт', dur(NOW - t.started)) + k('Срок', 'до ' + when(t.due)) + '</div>' +
-      (left < 0 ? '<p class="verdict">Просрочено на ' + dur(-left) + '</p>' : '<p class="verdict calm">Идёт в срок: срок через ' + dur(left) + '.</p>') + taskSteps(t) + '</div>'; }
+      k('Идёт', dur(NOW - t.started)) + (t.due ? k('Срок', 'до ' + when(t.due)) : '') + '</div>' +
+      (t.waits_on ? '<p class="verdict calm">Ждёт: ' + esc(t.waits_on) + '.</p>' : '') +
+      (!t.due ? '' : left < 0 ? '<p class="verdict">Просрочено на ' + dur(-left) + '</p>' : '<p class="verdict calm">Идёт в срок: срок через ' + dur(left) + '.</p>') + taskSteps(t) + '</div>'; }
   const n = a.review && a.review.taken || 0;
   h += '<p class="aux">' + (a.review ? 'Порядок действий разбирался ' + atT(a.review.at) + '; взято ' + n + ' ' + plural(n, 'ускорение', 'ускорения', 'ускорений') + '.' :
     'Порядок действий ещё не разбирался.') + '</p>' +
@@ -1113,11 +1114,17 @@ function renderTimes(){
     'Все уложились в четверть от оценки.') : 'Сегодня ещё ни одна задача не закончена.') + '</p>';
   [...new Set(ts.map(e => dkey(e.t)))].forEach(dk => {
     left += '<h4>' + dayTitle(dk) + '</h4><table class="ef"><thead><tr><th>Закончена</th><th>Задача и почему разошлось</th><th>Агент</th><th class="n">Оценка</th>' +
-      '<th class="n">На деле</th><th class="n">Расхождение</th></tr></thead><tbody>' +
+      '<th class="n">Своя работа</th><th class="n">Расхождение</th></tr></thead><tbody>' +
       ts.filter(e => dkey(e.t) === dk).map(e => '<tr><td class="tm">' + hm(e.t) + '</td><td class="x">' + xHtml(e) + (e.cause ? '<span class="cause">' + esc(e.cause) + '</span>' : '') +
-        '</td><td class="w">' + esc(who(e)) + '</td><td class="n" data-l="оценка">' + mn(e.est) + '</td><td class="n" data-l="на деле">' + mn(e.fact) +
-        '</td><td class="n' + (e.missed ? ' miss' : '') + '" data-l="расхождение">' + devTxt(e) + (e.missed ? '<span class="q">больше четверти оценки</span>' : '') + '</td></tr>').join('') +
+        (e.waits ? '<span class="cause">Сверх того ждала, минут: ' + esc(e.waits) + '</span>' : '') +
+        '</td><td class="w">' + esc(who(e)) + '</td><td class="n" data-l="оценка">' + mn(e.est) + '</td><td class="n" data-l="своя работа">' + mn(e.fact) +
+        '</td><td class="n' + (e.missed ? ' miss' : '') + '" data-l="расхождение">' + devTxt(e) + (e.missed ? '<span class="q">' + esc(e.times) + '</span>' : '') + '</td></tr>').join('') +
       '</tbody></table>'; });
+  const tt = D.est_totals || [];
+  if (tt.length) left = left.replace('</p>', '</p><h4>Итог по агентам за неделю</h4><table class="ef"><thead><tr><th>Агент</th><th class="n">Закончено</th><th class="n">Разошлось</th><th class="n">Оценка</th>' +
+    '<th class="n">Своя работа</th><th class="n">Ожидание</th><th class="n">Во сколько раз</th></tr></thead><tbody>' +
+    tt.map(t => '<tr><td class="x">' + esc(t.a) + '</td><td class="n" data-l="закончено">' + t.n + '</td><td class="n" data-l="разошлось">' + t.missed + '</td><td class="n" data-l="оценка">' + mnh(t.est) +
+      '</td><td class="n" data-l="своя работа">' + mnh(t.fact) + '</td><td class="n" data-l="ожидание">' + mnh(t.waits) + '</td><td class="n" data-l="во сколько раз">' + esc(t.times) + '</td></tr>').join('') + '</tbody></table>');
   const cs = D.causes || [], ids = [...new Set(D.agents.map(a => a.id).concat(cs.map(c => c.a)))].filter(id => cs.some(c => c.a === id));
   let side = '<h2>Причины, которые повторяются</h2>' + (cs.length ? '' : '<p class="sum">Причин пока не записано.</p>');
   ids.forEach(id => { side += '<h4>' + esc(id) + '</h4><ul class="causes">' + cs.filter(c => c.a === id).sort((p, q) => q.n - p.n).map(c =>

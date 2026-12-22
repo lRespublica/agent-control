@@ -84,7 +84,7 @@ def test_a_finished_task_gets_a_row_measured_from_its_sessions_log(tmp_path: Pat
     assert st["timing"]["tasks"][0]["sids"] == [SID]
     st["timing"]["tasks"][0]["started"] = (datetime.now().astimezone() - timedelta(minutes=35)).isoformat(timespec="minutes")
     (tmp_path / "state.json").write_text(json.dumps(st, ensure_ascii=False))
-    good(tmp_path, "task-done", "T-1", "--by", "alpha", CLAUDE_CODE_SESSION_ID=SID)
+    good(tmp_path, "task-done", "T-1", "--by", "alpha", "--cause", "тест", CLAUDE_CODE_SESSION_ID=SID)
     row = log_rows(tmp_path, "task")[0]
     assert row["binding"] == "session id" and row["estimate_min"] == 40 and row["declared"]["minutes"] == 35
     m = row["measured"]

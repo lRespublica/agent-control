@@ -53,7 +53,7 @@ class Refused(Exception):
 _TECH = re.compile(r"#\d|\bPR\b|\bCI\b|\bmain\b|(?i:\bветк|\bконфликт)")
 OWNER_FIELDS = ("about", "where", "spec", "todo", "text", "what", "why", "undo_how", "action", "blocks", "reply",
                 "answer", "basis", "cut", "new_cause", "work", "measure", "not_asked", "found", "slow_spots",
-                "slow_spots_none", "who", "was", "is_", "source", "if_not", "advice", "cost", "fix")
+                "slow_spots_none", "cause", "who", "was", "is_", "source", "if_not", "advice", "cost", "fix")
 
 
 def plain(text: str | None, field: str) -> None:
@@ -566,8 +566,8 @@ def stand_holes(s: State) -> list[str]:
         return []
     now = datetime.now().astimezone()
     out = []
-    for t in s.timing.tasks:
-        if not isinstance(t.phase, timing.Running) or t.phase.started is None or not STAND_WORD.search(t.what):
+    for t in state_model.orders(s.timing.tasks):
+        if not isinstance(t.phase, timing.Running) or not STAND_WORD.search(t.what):
             continue
         if any(w.session == t.session and w.at >= t.phase.started for w in s.stand_windows):
             continue
@@ -601,8 +601,8 @@ def run_holes(st: Raw, s: State) -> list[str]:
            f"ctl.py run-check {r.task} --msg {h.at.astimezone():%H:%M} --still-valid «почему» | --stopped"
            for r, h in run_findings(st, s)]
     recorded = {r.task for r in s.runs}
-    for t in s.timing.tasks if s.timing else ():
-        if isinstance(t.phase, timing.Running) and t.phase.started and RUN_WORD.search(t.what) \
+    for t in state_model.orders(s.timing.tasks if s.timing else ()):
+        if isinstance(t.phase, timing.Running) and RUN_WORD.search(t.what) \
                 and t.id not in recorded and now - t.phase.started > RUN_UNRECORDED:
             out.append(f"{t.id} ({t.session}) идёт прогоном {timing.minutes(now - t.phase.started)} мин без записи — "
                        f"ctl.py run-start {t.session} --task {t.id} --what … --commit SHA --until ЧЧ:ММ")
@@ -862,7 +862,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
-FOUND_V = 5   # what an entry holds; an entry of another version is read again from the start
+FOUND_V = 6   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -1341,7 +1341,7 @@ def sent_at(sent: Sequence[reconcile.Sent], ref: str, done: Container[str]) -> r
 # ---------- agents' deadlines ----------
 
 TRACKER = SETTINGS.tracker
-TIMING_CMDS = {"batch", "review", "timing", "task", "task-start", "task-done", "task-more", "task-cause", "measure", "track"}
+TIMING_CMDS = {"batch", "review", "timing", "task", "task-start", "task-done", "task-more", "task-cause", "measure", "track", "estimate", "task-wait"}
 
 
 def timing_raw(st: Raw) -> Raw:
@@ -1462,7 +1462,7 @@ def untracked(st: Raw) -> list[Pending]:
     sent, _, done = messages(st)
     tm = parse_state(st).timing
     assert tm is not None
-    tasks = {t.id for t in tm.tasks if isinstance(t.phase, timing.Waiting | timing.Running)}
+    tasks = {t.id for t in state_model.orders(tm.tasks) if isinstance(t.phase, timing.Waiting | timing.Running)}
     reconciled = reconciled_ids(st)
     done |= closed_ids(st) | {m.id for m in sent if m.id in reconciled
                               and tasks.isdisjoint(tasks_named(m.words))}
@@ -1551,6 +1551,7 @@ def timing_holes(st: Raw) -> list[str]:
     tm = parse_state(st).timing
     if tm is None:
         return ["сроки не начаты: ctl.py timing --start ЧЧ:ММ"]
+    tm = dataclasses.replace(tm, tasks=state_model.orders(tm.tasks))   # a session's own records are its debt: term_notes
     now = datetime.now().astimezone()
     holes = [f"сообщение без отметки старше 30 минут: {describe(m)} — ctl.py track N --task T-N | --none "
              "(сессия сообщила о конце — ctl.py task-done)" for m in untracked(st) if now - m.at > reconcile.GRACE]
@@ -1570,6 +1571,26 @@ def timing_holes(st: Raw) -> list[str]:
     holes += [f"{t.id} ({t.session}): разошлось на {timing.minutes(d)} мин, причина не записана — ctl.py task-cause "
               f"{t.id} --text …" for t in timing.uncaused(tm.tasks, tm.threshold) if (d := timing.deviation(t))]
     return holes
+
+
+def term_notes(st: Raw) -> list[str]:
+    """Said at the tick, never blocking it: the sessions owe these, not the dispatcher (23 Dec)."""
+    tm = parse_state(st).timing
+    if tm is None:
+        return []
+    now = datetime.now().astimezone()
+    return [f"срок назван, записи нет: {h.at.astimezone():%H:%M} {h.who} «{h.term}» — пусть внесёт: ctl.py estimate {h.who} "
+            "--what … --minutes N" for h in timing.unwritten(tm.tasks, messages(st)[1], now)] \
+        + [f"{t.id} ({t.session}): своя оценка истекла в {timing.deadline(t):%H:%M} — пусть отметит конец, ожидание или новую "
+           "оценку: task-done, task-wait, task-more" for t in timing.overrun(tm.tasks, now) if timing.is_own(t)] \
+        + [f"{t.id} ({t.session}): ждёт ({state_model.WAITED_ON[w.on]}) уже {timing.minutes(now - w.start)} мин — если дождалась: "
+           f"ctl.py task-wait {t.id} --by {t.session} --over" for t in tm.tasks
+           if (w := timing.open_wait(t)) is not None and now - w.start > timing.WAIT_LONG]
+
+
+def print_term_notes(st: Raw) -> None:
+    for x in term_notes(st):
+        print(f"  сроки сессий: {x}")
 
 
 def other_holes(st: Raw) -> list[str]:
@@ -2012,6 +2033,10 @@ def c_tick_open(st: Raw, a: argparse.Namespace) -> None:
             c_key_budget(st, a)
         except Refused as e:
             print(f"остаток ключа не спрошен: {e}")
+    try:
+        print_term_notes(st)
+    except Refused as e:   # the notice always opens: what was not looked at is said, not hidden
+        print(f"сроки сессий не проверены: {e}")
 
 
 def c_limit_stopped(st: Raw, a: argparse.Namespace) -> None:
@@ -3287,7 +3312,7 @@ def goal_of(s: State, tid: str | None) -> str | None:
                 return r
             case state_model.StepOf(task=up):
                 tid = up
-            case None:
+            case state_model.Own() | None:
                 return None
     return None
 
@@ -3373,6 +3398,8 @@ def task_order(st: Raw, a: argparse.Namespace) -> Raw:
     t = next((x for x in tm.tasks if x.id == a.step_of), None) if tm else None
     if t is None:
         raise Refused(f"задачи {a.step_of} нет")
+    if timing.is_own(t):
+        raise Refused(f"{a.step_of} — своя запись срока сессии, а не задача: за ней нет слова владельца, нужно --ruling R-N")
     if t.session != a.session:
         raise Refused(f"{a.step_of} — задача сессии {t.session}, не {a.session}")
     if isinstance(t.phase, (timing.Finished, timing.Cut)):
@@ -3440,6 +3467,50 @@ def own_task(st: Raw, a: argparse.Namespace) -> Raw:
     return x
 
 
+LATE_START = timedelta(minutes=60)
+
+
+def c_estimate(st: Raw, a: argparse.Namespace) -> None:
+    """A session writes its own estimate: no setting questions, started at once. Those stay with `task`."""
+    card(st, a.session)
+    began, now = datetime.fromisoformat(when(a.start)), datetime.now().astimezone()
+    if a.start and ":" in a.start and len(a.start) == 5 and began > now:
+        began -= timedelta(days=1)   # «23:50» said just after midnight
+    if not now - LATE_START <= began <= now:
+        raise Refused("--start: не позже чем сейчас и не раньше часа назад — оценка пишется до работы")
+    tm = parse_state(st).timing
+    if tm is None:
+        timing_raw(st)   # refuses with the command that starts it
+        return
+    tid = next_id(lst(timing_raw(st), "tasks"), "T")
+    item: Raw = {"id": tid, "session": a.session, "what": a.what, "asked": now_iso(), "more": [], "order": "own",
+                 "estimate": {"minutes": a.minutes, "basis": a.basis or "оценка сессии до начала"},
+                 "started": began.isoformat(timespec="minutes")}
+    if sid := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        item["sids"] = [sid]
+    lst(timing_raw(st), "tasks").append(item)
+    print(tid)
+    for x in timing.reminder(tm, a.session, now):
+        print(x)
+
+
+def c_task_wait(st: Raw, a: argparse.Namespace) -> None:
+    """The session stands still for something outside the task, or goes on: kept apart from its own work."""
+    x = own_task(st, a)
+    if "started" not in x or "ended" in x:
+        raise Refused(f"{a.id}: ждать может только идущая задача")
+    waits = cast(list[Raw], x.setdefault("waited", []))
+    open_ = waits[-1] if waits and "end" not in waits[-1] else None
+    if a.over:
+        if open_ is None:
+            raise Refused(f"{a.id}: ожидание не начато")
+        open_["end"] = now_iso()
+        return
+    if open_ is not None:
+        raise Refused(f"{a.id}: уже ждёт ({state_model.WAITED_ON[cast(state_model.WaitedOn, open_['on'])]}): сначала --over")
+    waits.append({"on": a.on, "start": now_iso()})
+
+
 def c_task_start(st: Raw, a: argparse.Namespace) -> None:
     x = own_task(st, a)
     not_behind(st, cast(str, x["session"]))
@@ -3457,10 +3528,55 @@ def c_task_done(st: Raw, a: argparse.Namespace) -> None:
     if "started" not in x and not a.cut:
         raise Refused(f"{a.id} не начата: сначала task-start, или --cut «почему сняли»")
     x["ended"] = when(a.at)
+    if "waited" in x:
+        close_waits(x, datetime.fromisoformat(x["ended"]))
     if a.cut:
         x["cut"] = a.cut
+    if a.repeat:
+        known = repeated(lst(timing_raw(st), "causes"), x, a.repeat)
+        x["cause"] = a.cause or known["text"]
+    elif a.cause:
+        x["cause"] = a.cause
+        new_cause(lst(timing_raw(st), "causes"), x, a.cause)
+    elif a.by:
+        ask_cause(st, a.id)
     if a.msg:
         mark(st, pick(st, a.msg), a.id)
+
+
+def ask_cause(st: Raw, tid: str) -> None:
+    """Who did the work says why it took longer or less, at once: nobody remembers it an hour later."""
+    tm = parse_state(st).timing
+    t = next((t for t in tm.tasks if t.id == tid), None) if tm else None
+    if tm is None or t is None or not timing.missed(t, tm.threshold) or not isinstance(t.estimate, timing.Estimated):
+        return
+    known = "".join(f"\n  {c.id}: {c.text}" for c in timing.recurring(tm, t.session)[:5])
+    raise Refused(f"{tid}: оценка {t.estimate.minutes} мин, своей работы {timing.minutes(timing.worked(t) or timedelta())}, "
+                  f"ожидания {timing.waits_text(t, datetime.now().astimezone()) or 'нет'} — почему? --cause «причина», "
+                  f"или та же, что раньше: --repeat C-N{known}")
+
+
+def close_waits(x: Raw, ended: datetime) -> None:
+    """The task ended at a named time: what was waited for after it is not part of the task."""
+    at = lambda w, k: datetime.fromisoformat(cast(str, w[k]))  # noqa: E731
+    kept = [w for w in lst(x, "waited") if at(w, "start") < ended]
+    if kept and ("end" not in kept[-1] or at(kept[-1], "end") > ended):
+        kept[-1]["end"] = ended.isoformat(timespec="minutes")
+    x["waited"] = kept
+
+
+def new_cause(causes: list[Raw], x: Raw, text: str) -> str:
+    cid = next_id(causes, "C")
+    causes.append({"id": cid, "session": x["session"], "text": text, "times": 1, "last": now_iso()})
+    return cid
+
+
+def repeated(causes: list[Raw], x: Raw, cid: str) -> Raw:
+    c = find(causes, "id", cid, "причина")
+    if c["session"] != x["session"]:
+        raise Refused(f"{cid} — причина сессии {c['session']}, а задача {x['session']}")
+    c["times"], c["last"] = cast(int, c["times"]) + 1, now_iso()
+    return c
 
 
 def c_task_step(st: Raw, a: argparse.Namespace) -> None:
@@ -3481,7 +3597,9 @@ def c_task_step(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_task_more(st: Raw, a: argparse.Namespace) -> None:
-    x = task_raw(st, a.id)
+    x = own_task(st, a)
+    if x.get("order") == "own" and a.ruling is None and a.time_only is None:
+        a.time_only = a.why   # a time record carries no order to extend
     if "started" not in x or "ended" in x:
         raise Refused(f"{a.id}: продлить можно только идущую задачу")
     if "none" in cast(Raw, x["estimate"]):
@@ -3504,14 +3622,9 @@ def c_task_cause(st: Raw, a: argparse.Namespace) -> None:
     x["cause"] = a.text
     causes = lst(timing_raw(st), "causes")
     if a.repeat:
-        c = find(causes, "id", a.repeat, "причина")
-        if c["session"] != x["session"]:
-            raise Refused(f"{a.repeat} — причина сессии {c['session']}, а задача {x['session']}")
-        c["times"], c["last"] = cast(int, c["times"]) + 1, now_iso()
+        repeated(causes, x, a.repeat)
     if a.new_cause:
-        cid = next_id(causes, "C")
-        causes.append({"id": cid, "session": x["session"], "text": a.new_cause, "times": 1, "last": now_iso()})
-        print(cid)
+        print(new_cause(causes, x, a.new_cause))
     if a.msg:
         mark(st, pick(st, a.msg), a.id)
 
@@ -3747,7 +3860,7 @@ WRITES: dict[str, Callable[[Raw, argparse.Namespace], None]] = {
     "priority": c_priority, "red-cause": c_red_cause, "stand-wait": c_stand_wait, "run-start": c_run_start, "run-check": c_run_check, "run-end": c_run_end, "key-budget": c_key_budget, "owner-told": c_owner_told, "owner-say": c_owner_say, "full-run": c_full_run,
     "ask": c_ask, "close": c_close, "decide": c_decide, "milestone": c_milestone, "ruling": c_ruling,
     "checked": c_check, "stand-window": c_stand_window, "reconcile": c_reconcile, "owner-reconcile": c_owner_reconcile, "still-open": c_still_open, "timing": c_timing, "task": c_task, "task-start": c_task_start,
-    "task-done": c_task_done, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "close-backlog": c_close_backlog, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
+    "task-done": c_task_done, "estimate": c_estimate, "task-wait": c_task_wait, "task-more": c_task_more, "task-cause": c_task_cause, "measure": c_measure, "track": c_track, "close-backlog": c_close_backlog, "detail": c_detail, "review": c_review, "defer": c_defer, "defer-close": c_defer_close, "defer-wait": c_defer_wait,
     "happened": c_happened, "defer-move": c_defer_move, "pause": c_pause, "report": c_report, "report-read": c_report_read, "report-fixed": c_report_fixed,
     "correct": c_correct, "question-add": c_question_add, "question-reword": c_question_reword,
     "question-retire": c_question_retire, "question-set": c_question_set, "checkin": c_checkin, "task-step": c_task_step, "report-hamster": c_report_hamster, "report-evidence": c_report_evidence, "round": c_round, "round-act": c_round_act, "round-draw": c_round_draw, "round-skip": c_round_skip, "slip": c_slip, "watcher": c_watcher, "behind": c_behind, "behind-told": c_behind_told, "red": c_red, "seen": c_seen, "say": c_say, "board": c_board, "dispatcher-log": c_dispatcher_log, "tick-open": c_tick_open, "task-unaccepted": c_task_unaccepted, "tick-accept": c_tick_accept, "limit-stopped": c_limit_stopped, "red-told": c_red_told, "slip-guard": c_slip_guard, "slip-no-guard": c_slip_no_guard, "page-accepted": c_page_accepted, "round-result": c_round_result, "task-accept": c_task_accept, "report-accept": c_report_accept, "report-shown": c_report_shown, "report-advisor": c_report_advisor, "tip-moved": c_tip_moved, "stand-close": c_stand_close, "report-skip": c_report_skip, "report-answer": c_report_answer, "supersede": c_supersede, "forget": c_forget, "reword": c_reword, "prune": c_prune,
@@ -4030,6 +4143,24 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--by", help="имя сессии, если отмечает она сама (только своя задача, без --at и --cut)")
     s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s.add_argument("--cut", help="сорвана или снята: почему")
+    s.add_argument("--cause", help="почему разошлось с оценкой больше чем на четверть; сессия без неё не закроет")
+    s.add_argument("--repeat", help="C-N: та же причина, что раньше")
+    s = cmd("estimate", "своя оценка сессии до начала работы: что и сколько минут, без ожиданий; печатает T-N и прошлые причины")
+    s.add_argument("session")
+    s.add_argument("--what", required=True, help="что делаю, одной фразой")
+    s.add_argument("--minutes", type=int, required=True, help="минуты своей работы, без очередей и стенда")
+    s.add_argument("--start", help="ЧЧ:ММ, если уже начала: не раньше часа назад")
+    s.add_argument("--basis", help="на чём основана: прошлый факт, мерка")
+    s = cmd("task-wait", "задача стоит и ждёт чего-то снаружи (--on) или снова идёт (--over); в свою работу не входит")
+    s.add_argument("id")
+    s.add_argument("--by", required=True, help="имя сессии: только своя задача")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--on", choices=tuple(state_model.WAITED_ON), help="; ".join(f"{k} — {v}" for k, v in state_model.WAITED_ON.items()))
+    g.add_argument("--over", action="store_true", help="дождалась")
+    s.set_defaults(at=None)
+    s = cmd("estimates", "оценка, своя работа, ожидание, во сколько раз ошиблась и почему; итог по сессиям")
+    s.add_argument("--days", type=int, default=7)
+    s.add_argument("--session")
     s = cmd("task-step", "шаг задачи сделан (по часам хоста)")
     s.add_argument("id")
     s.add_argument("k", type=int, help="номер шага с 1")
@@ -4041,6 +4172,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--minutes", type=int, required=True)
     s.add_argument("--why", required=True)
     s.add_argument("--ruling", help="R-N: новый объём по решению владельца")
+    s.add_argument("--by", help="имя сессии, если продлевает она сама (только своя задача, без --at)")
     s.add_argument("--time-only", help="только время, без новой работы: почему")
     s.add_argument("--msg", help="номер из ctl.py untracked или ЧЧ:ММ[:СС] из ctl.py unrecorded, incoming: сообщение, которое этим отмечено")
     s = cmd("task-cause", "причина расхождения оценки и факта")
@@ -4344,7 +4476,7 @@ def print_setting(key: str) -> int:
 
 READ_ONLY = frozenset({"owner-untold", "check", "digest", "unrecorded", "unanswered", "tick-status", "incoming", "dispatcher-scratch",
                        "untracked", "asks", "usage", "spend", "handover", "rulings", "slips", "rounds", "questions",
-                       "protocol", "deferred", "chronicle", "tracker", "show",
+                       "protocol", "deferred", "chronicle", "tracker", "show", "estimates",
                        "owner-cleared"})   # print and return before any write
 
 
@@ -4422,6 +4554,7 @@ def main(argv: list[str]) -> int:
                         print(key_line(kb))
                     for x in [*other, *out_, *owner]:   # every counted item is named
                         print(f"  — {x}")
+                    print_term_notes(st)
                     return 0
                 if a.cmd == "incoming":
                     if a.kind is not None and a.kind not in KIND_WORDS:
@@ -4583,6 +4716,13 @@ def main(argv: list[str]) -> int:
                     if a.out:
                         a.out.write_text(text, encoding="utf-8")
                     print(text)
+                    return 0
+                if a.cmd == "estimates":
+                    tm = parse_state(st).timing
+                    if tm is None:
+                        raise Refused("сроки не начаты")
+                    now = datetime.now().astimezone()
+                    print(timing.table([x for x in timing.lines(tm, now, now - timedelta(days=a.days)) if a.session in (None, x.session)]))
                     return 0
                 if a.cmd == "owner-untold":
                     c_owner_untold(st, a)

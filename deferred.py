@@ -5,14 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 
-from state_model import Deferred, Finished, Later, Running, State, When
+from state_model import Deferred, Finished, Later, Running, State, When, orders
 
 # Conditions the tool sees for itself: no day of silence once they come.
 SEEN: frozenset[When] = frozenset({"pause_lifted", "session_up", "merged", "date", "stand_free", "limit", "key"})
 
 
 def task_starts(st: State) -> list[datetime]:
-    return [t.phase.started for t in (st.timing.tasks if st.timing else ()) if isinstance(t.phase, (Running, Finished))]
+    return [t.phase.started for t in orders(st.timing.tasks if st.timing else ()) if isinstance(t.phase, (Running, Finished))]
 
 
 def met_at(d: Deferred, lt: Later, now: datetime, starts: Sequence[datetime] = (),

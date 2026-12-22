@@ -456,6 +456,35 @@ class StepOf:
 
 
 @dataclass(frozen=True)
+class Own:
+    """An estimate the session wrote itself, with none of the setting's questions: a time record, not an order."""
+
+
+WaitedOn = Literal["tests", "github", "stand", "answer"]
+WAITED_ON: Mapping[WaitedOn, str] = {"tests": "очередь тестов", "github": "очередь GitHub", "stand": "стенд", "answer": "чужой ответ"}
+
+
+@dataclass(frozen=True)
+class Waited:
+    """A stretch of a running task when the session stood still for something outside it; not its work."""
+    on: WaitedOn
+    start: datetime
+    end: datetime | None    # None: still waiting
+
+
+@dataclass(frozen=True)
+class Past:
+    """A row of the table kept by hand on 22 Dec: its own words; minutes only where the file gives both."""
+    at: datetime            # the round it was written in, not the work's own time
+    session: str
+    what: str
+    estimate: str
+    fact: str
+    minutes: tuple[int, int] | None    # estimate, fact
+    cause: str | None
+
+
+@dataclass(frozen=True)
 class TimeOnly:
     """An extension of time with no new work: why."""
     why: str
@@ -578,9 +607,15 @@ class Task:
     checkins: tuple[Checkin, ...] = ()
     steps: tuple[Step, ...] = ()
     sids: tuple[str, ...] = ()   # log ids of the sessions that marked its start or end themselves; empty = bound by name
-    order: Ordered | StepOf | None = None   # what it rests on; None only on tasks set before the rule
+    order: Ordered | StepOf | Own | None = None   # what it rests on; None only on tasks set before the rule
     premise: Premise | None = None          # None only on tasks set before the rule
-    the_fix: str | None = None              # the cause found and being fixed: other work for the same goal waits         # the dispatcher's own history: never on the owner's page
+    the_fix: str | None = None              # the cause found and being fixed: other work for the same goal waits
+    waited: tuple[Waited, ...] = ()         # in order, not overlapping; only the last may still be open         # the dispatcher's own history: never on the owner's page
+
+
+def orders(tasks: Sequence[Task]) -> tuple[Task, ...]:
+    """What the dispatcher set. Every check that holds the dispatcher reads tasks through this, never the whole list."""
+    return tuple(t for t in tasks if not isinstance(t.order, Own))
 
 
 @dataclass(frozen=True)
@@ -640,6 +675,7 @@ class Timing:
     marks: tuple[Mark, ...]
     reviews: tuple[Review, ...] = ()
     closed: tuple[Closed, ...] = ()
+    past: tuple[Past, ...] = ()
     review_after: timedelta = timedelta(hours=24)
     split_over: timedelta = timedelta(minutes=45)    # a task estimated longer is set only in steps
     checkin_every: int = 2                            # a check-in at least every N steps, and always before the last  # a missed task wants a review of the session's order within this
@@ -1604,7 +1640,7 @@ def _phase(d: Mapping[str, object], w: str) -> Waiting | Running | Finished | Cu
 
 
 def _task(v: object, w: str) -> Task:
-    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order", "premise", "the_fix", "side"})
+    d = _obj(v, w, {"id", "session", "what", "asked", "estimate", "more"}, {"started", "ended", "cut", "cause", "slow", "answers", "accepted", "checkins", "steps", "sids", "order", "premise", "the_fix", "side", "waited"})
     e = d["estimate"]
     if isinstance(e, dict) and "none" in e:
         est: Estimated | NotAsked = NotAsked(_str(_obj(e, f"{w}.estimate", {"none"})["none"], f"{w}.estimate.none"))
@@ -1632,7 +1668,35 @@ def _task(v: object, w: str) -> Task:
                 sids=tuple(_str(x, f"{w}.sids") for x in _list(d["sids"], f"{w}.sids")) if "sids" in d else (),
                 order=_task_order(d["order"], f"{w}.order") if "order" in d else None,
                 premise=_premise(d["premise"], f"{w}.premise") if "premise" in d else None,
-                the_fix=_opt_str(d, "the_fix", w))
+                the_fix=_opt_str(d, "the_fix", w), waited=_waited(d["waited"], f"{w}.waited", phase) if "waited" in d else ())
+
+
+def _waited(v: object, w: str, phase: Waiting | Running | Finished | Cut) -> tuple[Waited, ...]:
+    def one(x: object, xw: str) -> Waited:
+        o = _obj(x, xw, {"on", "start"}, {"end"})
+        return Waited(_lit(o["on"], f"{xw}.on", tuple(WAITED_ON)), _time(o["start"], f"{xw}.start"),
+                      _time(o["end"], f"{xw}.end") if "end" in o else None)
+    out = tuple(one(x, f"{w}[{k}]") for k, x in enumerate(_list(v, w)))
+    last = phase.started if not isinstance(phase, Waiting) else None
+    for k, x in enumerate(out):
+        if last is None or x.start < last or (x.end is not None and x.end < x.start):
+            raise ParseError(f"{w}[{k}]: ожидание вне задачи или поверх предыдущего")
+        if x.end is None and (k != len(out) - 1 or not isinstance(phase, Running)):
+            raise ParseError(f"{w}[{k}]: незаконченным бывает только последнее ожидание идущей задачи")
+        last = x.end or x.start
+    if isinstance(phase, Finished | Cut) and last is not None and last > phase.ended:
+        raise ParseError(f"{w}: ожидание кончилось позже задачи")
+    return out
+
+
+def _past(v: object, w: str) -> Past:
+    d = _obj(v, w, {"at", "session", "what", "estimate", "fact"}, {"minutes", "cause"})
+    m = None
+    if "minutes" in d:
+        o = _obj(d["minutes"], f"{w}.minutes", {"estimate", "fact"})
+        m = (_int(o["estimate"], f"{w}.minutes.estimate", 1), _int(o["fact"], f"{w}.minutes.fact", 0))
+    return Past(_time(d["at"], f"{w}.at"), _str(d["session"], f"{w}.session"), _str(d["what"], f"{w}.what"),
+                _str(d["estimate"], f"{w}.estimate"), _str(d["fact"], f"{w}.fact"), m, _opt_str(d, "cause", w))
 
 
 def _premise(v: object, w: str) -> Premise:
@@ -1649,7 +1713,9 @@ def _one_of(v: object, w: str, a: str, b: str) -> tuple[str, str]:
     return k, _str(x, f"{w}.{k}")
 
 
-def _task_order(v: object, w: str) -> Ordered | StepOf:
+def _task_order(v: object, w: str) -> Ordered | StepOf | Own:
+    if v == "own":
+        return Own()
     k, x = _one_of(v, w, "ruling", "step_of")
     return Ordered(_id(x, f"{w}.ruling", RULING_ID)) if k == "ruling" else StepOf(_id(x, f"{w}.step_of", TASK_ID))
 
@@ -1701,7 +1767,7 @@ def _slow(v: object, w: str) -> SlowNamed | SlowNotAsked:
 
 
 def _timing(v: object) -> Timing:
-    d = _obj(v, "timing", {"since", "threshold", "tasks", "causes", "measures", "marks"}, {"reviews", "closed", "review_hours", "split_minutes", "checkin_every"})
+    d = _obj(v, "timing", {"since", "threshold", "tasks", "causes", "measures", "marks"}, {"reviews", "closed", "past", "review_hours", "split_minutes", "checkin_every"})
     th = d["threshold"]
     if isinstance(th, bool) or not isinstance(th, (int, float)) or not 0 < th < 1:
         raise ParseError("timing.threshold: доля оценки, больше 0 и меньше 1")
@@ -1752,6 +1818,7 @@ def _timing(v: object) -> Timing:
                items("measures", measure), items("marks", mark),
                items("reviews", review) if "reviews" in d else (),
                items("closed", closed) if "closed" in d else (),
+               items("past", _past) if "past" in d else (),
                timedelta(hours=_int(d["review_hours"], "timing.review_hours", 1)) if "review_hours" in d
                else timedelta(hours=24),
                timedelta(minutes=_int(d["split_minutes"], "timing.split_minutes", 1)) if "split_minutes" in d

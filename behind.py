@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import datetime
 
 from reconcile import GRACE
-from state_model import NoCode, Running, State, Worktree
+from state_model import NoCode, Running, State, Worktree, orders
 
 
 def working(st: State) -> list[str]:
-    """Sessions with a card and a task started and not ended."""
+    """Sessions with a card and a task the dispatcher set, started and not ended; a session's own time record is not one."""
     names = {s.name for s in st.sessions}
-    return sorted({t.session for t in (st.timing.tasks if st.timing else ()) if isinstance(t.phase, Running)} & names)
+    return sorted({t.session for t in orders(st.timing.tasks if st.timing else ()) if isinstance(t.phase, Running)} & names)
 
 
 def fired(st: State, session: str) -> bool:
