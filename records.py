@@ -12,7 +12,7 @@ from dataclasses import dataclass
 type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
 # Clock stamps of the snapshot itself: left out of the summary, and only while they hold a number or a time.
-NOISE = frozenset({"now", "records_at", "usage.at"})
+NOISE = frozenset({"now", "records_at", "usage.at", "checked.at", "checked.next_by"})
 _STAMP = re.compile(r'"?[0-9T:+\-. ]+"?')
 
 

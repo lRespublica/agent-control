@@ -650,7 +650,7 @@ def test_checked_refused_until_deadlines_are_started(tmp_path: Path) -> None:
     assert "сроки не начаты" in refused(tmp_path, "checked")
 
 
-def test_a_message_naming_a_task_blocks_checked_until_it_is_tied_to_it(tmp_path: Path) -> None:
+def test_a_message_naming_another_sessions_task_blocks_checked_until_it_is_tied(tmp_path: Path) -> None:
     """Guard a, 22 Dec: a sent message with no decision in it needs a mark only when it sets or moves a task."""
     timing_ready(tmp_path)
     at = datetime.now().astimezone() - timedelta(minutes=45)
@@ -665,9 +665,9 @@ def test_a_message_naming_a_task_blocks_checked_until_it_is_tied_to_it(tmp_path:
     ok(tmp_path, "task-start", "T-1", "--at", ago(40))
     ok(tmp_path, "checked")
     assert "| T-1 | alpha | Прогон | 45 мин |" in (tmp_path / "tracker.md").read_text()
-    exchange(tmp_path, ("to", "alpha", "Сделай прогон на стенде", at), ("to", "alpha", "По T-1: сначала повтор", datetime.now().astimezone() - timedelta(minutes=40)))
+    exchange(tmp_path, ("to", "alpha", "Сделай прогон на стенде", at), ("to", "beta", "По T-1: сначала повтор", datetime.now().astimezone() - timedelta(minutes=40)))
     err = refused(tmp_path, "checked")
-    assert "сроки" in err and "По T-1" in err
+    assert "сообщения агентов" in err and "По T-1" in err
     ok(tmp_path, "track", nth(tmp_path, 1), "--task", "T-1")
     ok(tmp_path, "checked")
     ok(tmp_path, "task-done", "T-1", "--at", ago(30))
@@ -749,13 +749,13 @@ def test_a_session_message_while_its_task_runs_blocks_until_closed_or_marked(tmp
     ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "60", "--basis", "x",
        "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("alpha", "до начала?", 95), ("alpha", "закончила прогон?", 40), ("other", "не про задачу?", 40))
+    heard(tmp_path, ("alpha", "НАХОДКА | до начала", 95), ("alpha", "НАХОДКА | закончила", 40), ("other", "НАХОДКА | не про задачу", 40))
     err = refused(tmp_path, "checked")
-    assert "← alpha: до начала" in err
+    assert "← alpha: НАХОДКА | до начала" in err
     assert "сообщений без отметки: 3" in run(tmp_path, "untracked").stdout
     ok(tmp_path, "track", nth(tmp_path, 1), "--task", "T-1", "--kind", "off")
     ok(tmp_path, "task-done", "T-1", "--at", ago(39), "--msg", nth(tmp_path, 1))             # closes it and marks «закончила»
-    assert "← other: не про задачу" in refused(tmp_path, "checked")
+    assert "← other: НАХОДКА | не про задачу" in refused(tmp_path, "checked")
     ok(tmp_path, "track", nth(tmp_path, 1), "--none", "--kind", "off")
     ok(tmp_path, "checked")
 
@@ -766,9 +766,9 @@ def test_a_task_touch_without_msg_leaves_the_message_listed(tmp_path: Path) -> N
     ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Сборка", "--minutes", "35", "--basis", "x",
        "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
-    heard(tmp_path, ("alpha", "1. Стендовый прогон: порядок действий?", 40))
+    heard(tmp_path, ("alpha", "НАХОДКА | 1. Стендовый прогон: порядок", 40))
     ok(tmp_path, "task-more", "T-1", "--time-only", "тест", "--minutes", "120", "--why", "очередь машин")
-    assert "← alpha: 1. Стендовый прогон" in refused(tmp_path, "checked")
+    assert "← alpha: НАХОДКА | 1. Стендовый прогон" in refused(tmp_path, "checked")
     ok(tmp_path, "task-more", "T-1", "--time-only", "тест", "--minutes", "121", "--why", "очередь машин", "--msg", "1")
     ok(tmp_path, "checked")
 
@@ -777,7 +777,7 @@ def test_a_session_message_marked_not_a_finish(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "120", "--basis", "x", "--at", ago(100))
     ok(tmp_path, "task-start", "T-1", "--at", ago(90))
-    heard(tmp_path, ("alpha", "вопрос по стенду?", 40))
+    heard(tmp_path, ("alpha", "НАХОДКА | вопрос по стенду", 40))
     refused(tmp_path, "checked")
     ok(tmp_path, "track", "1", "--task", "T-1", "--kind", "off")
     ok(tmp_path, "checked")
@@ -797,13 +797,79 @@ def test_timing_parser_refuses_impossible_tasks() -> None:
     parse_state(base | {"timing": base["timing"] | {"tasks": [task | {"started": "2026-11-27T00:10+00:00"}]}})
 
 
-def test_export_refuses_on_a_deadline_hole(tmp_path: Path) -> None:
+def test_export_names_a_deadline_hole_and_refuses_only_on_the_owners_matters(tmp_path: Path) -> None:
+    """23 Dec: deadlines and lag no longer stop the publish; the page says what is not reconciled."""
     timing_ready(tmp_path)
     ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "мерка", "--at", ago(40))
     env = {**os.environ, "CONTROL_STATE": str(tmp_path / "state.json"), "CONTROL_DISPATCHER_LOG": str(tmp_path / "log.jsonl")}
     r = subprocess.run([sys.executable, str(HERE / "export_artifact.py"), "--out", str(tmp_path / "a")], env=env,
                        capture_output=True, text=True)
-    assert r.returncode == 2 and "начало не отмечено" in r.stderr
+    assert "начало не отмечено" not in r.stderr and "сроки" not in r.stderr
+    assert "начало не отмечено" in refused(tmp_path, "checked")               # the dispatcher's own look still asks for it
+    import export_artifact
+    now = datetime.now().astimezone()
+    was = {"at": 1, "next_by": 2, "open": 3}
+    out = export_artifact.looked_now({"checked": dict(was)}, ("сроки",), now)
+    assert out["loose"] == ["сроки"] and out["checked"] == {"at": int(now.timestamp() * 1000), "next_by": int(now.timestamp() * 1000) + 3600_000, "open": 3}
+    far = out["checked"]["next_by"] + 1
+    kept = export_artifact.looked_now({"checked": {**was, "next_by": far}}, (), now)
+    assert "loose" not in kept and kept["checked"]["next_by"] == far             # a promise still ahead stands
+    import ctl
+    with pytest.raises(ctl.Refused):
+        export_artifact.looked_now({"now": 1}, ("сроки",), now)                    # no look in the served data: never published without the line
+
+
+def test_the_days_decision_covers_work_handed_out_and_never_his_words_or_a_merge(tmp_path: Path) -> None:
+    timing_ready(tmp_path)
+    ok(tmp_path, "reconcile", "--start", ago(100))
+    exchange(tmp_path, ("to", "alpha", "Решение: бери T-9, делай сейчас", clock() - timedelta(minutes=50)),
+             ("to", "beta", "Решение владельца: делай по-другому", clock() - timedelta(minutes=50)), ("to", "beta", "Решение: вливай 12", clock() - timedelta(minutes=50)))
+    assert "несверенных: 3" in run(tmp_path, "unrecorded").stdout
+    day = ("decide", "--day", "--why", "по очереди", "--undo", "yes", "--area", "agents", "--can-stop-work", "no", "--what")
+    assert "отдельным решением" in refused(tmp_path, *day, "слова владельца розданы")
+    ok(tmp_path, *day, "раздача работы на сегодня")
+    assert "уже есть" in refused(tmp_path, *day, "ещё одна раздача")
+    out = run(tmp_path, "unrecorded").stdout
+    assert "несверенных: 2" in out
+    two = state(tmp_path)
+    two["decisions"].append({**two["decisions"][-1], "id": "D-77"})
+    import state_model
+    with pytest.raises(state_model.ParseError):
+        state_model.parse_state(two)
+    with pytest.raises(state_model.ParseError):
+        state_model.parse_state({**two, "decisions": [{**two["decisions"][-1], "pr": 12}]})
+    ok(tmp_path, "supersede", state(tmp_path)["decisions"][-1]["id"], "--why", "ошибка")
+    ok(tmp_path, *day, "раздача заново")                                         # a withdrawn one no longer holds the day
+
+
+def test_words_of_a_merge_a_release_or_his_own_are_never_the_days() -> None:
+    import ctl
+    for w in ("мержи PR", "смержить", "сольём", "смержи 12", "влей", "вливай", "слей ветку", "после слияния", "выпусти сборку", "релиз", "слово владельца", "Merge it"):
+        assert ctl.OWN_RECORD.search(w), w
+    for w in ("бери T-9", "Windows is yours now", "следующее сделай сама", "вложи снимок", "померь память"):
+        assert not ctl.OWN_RECORD.search(w), w
+
+
+def test_a_message_is_tied_only_to_the_receivers_own_task(tmp_path: Path) -> None:
+    timing_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--what", "Прогон", "--minutes", "30", "--basis", "x")
+    exchange(tmp_path, ("to", "beta", "ждём T-1 у alpha", clock() - timedelta(minutes=5)), ("to", "alpha", "T-1 начинай", clock() - timedelta(minutes=4)))
+    left = run(tmp_path, "untracked").stdout
+    assert "ждём T-1" in left and "начинай" not in left
+
+
+def test_a_task_ends_with_the_sessions_word_or_an_acceptance(tmp_path: Path) -> None:
+    questions_ready(tmp_path)
+    ok(tmp_path, "task", "alpha", "--ruling", "R-1", "--premise", "замер", "--source", "path:/", "--advances", "тест", "--slow-spots-none", "тест", "--answer", "Q-2", "чтобы человек не ждал",
+       "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
+    ok(tmp_path, "task-start", "T-1", "--at", ago(75))
+    ok(tmp_path, "task-done", "T-1", "--at", ago(45))
+    heard(tmp_path, ("beta", "ГОТОВО | чужое", 40), ("alpha", "ГОТОВО | до начала", 78))
+    assert "«ГОТОВО» от сессии нет" in refused(tmp_path, "checked")               # another's word, or an earlier one, does not end it
+    heard(tmp_path, ("alpha", "ГОТОВО | T-2 | другая", 44))
+    assert "«ГОТОВО» от сессии нет" in refused(tmp_path, "checked")               # it names another task
+    heard(tmp_path, ("alpha", "ГОТОВО | T-1 | прогон слит", 44))
+    assert "«ГОТОВО» от сессии нет" not in run(tmp_path, "untracked").stdout
 
 
 def test_a_session_marks_its_own_start_and_end_by_the_host_clock(tmp_path: Path) -> None:
@@ -875,8 +941,7 @@ def test_detail_is_kept_shown_in_the_full_timeline_and_never_on_the_page(tmp_pat
 def test_a_card_not_updated_after_its_sessions_message_blocks_checked(tmp_path: Path) -> None:
     """A session wrote (a step, a wait, a request, its end) and its card did not change after that."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("proj-96", "встала: ждёт стенд?", 40))
-    ok(tmp_path, "track", "1", "--none", "--kind", "off")
+    heard(tmp_path, ("proj-96", "встала: ждёт стенд?", 40))                 # marks itself: only the card is left behind
     import re as _re
     st_ = state(tmp_path)
     st_["sessions"]["proj-96"]["updated"] = ago(60)                         # card older than the message
@@ -894,14 +959,14 @@ def test_a_message_that_arrived_mid_turn_is_heard_too(tmp_path: Path) -> None:
     timing_ready(tmp_path)
     ts = (datetime.now(timezone.utc) - timedelta(minutes=40)).isoformat().replace("+00:00", "Z")
     prompt = ('<cross-session-message from="uds:/x.sock" from-name="alpha" from-mode="prompting">\n'
-              "1. Стендовый прогон 8, 98 мин?\n</cross-session-message>")
+              "НАХОДКА | прогон 8, 98 мин\n</cross-session-message>")
     lines = [json.dumps({"type": "attachment", "uuid": "q-1", "timestamp": ts,
                          "attachment": {"type": "queued_command", "prompt": prompt}}, ensure_ascii=False),
              json.dumps({"type": "user", "uuid": "p-1", "timestamp": ts, "origin": {           # the same, delivered later
-                 "kind": "peer", "name": "alpha", "msg_id": "m-1", "body": "1. Стендовый прогон 8, 98 мин?"}},
+                 "kind": "peer", "name": "alpha", "msg_id": "m-1", "body": "НАХОДКА | прогон 8, 98 мин"}},
                  ensure_ascii=False)]
     (tmp_path / "log.jsonl").write_text(lines[0] + "\n")                                # only the mid-turn shape
-    assert "← alpha: 1. Стендовый прогон 8" in refused(tmp_path, "checked")
+    assert "← alpha: НАХОДКА | прогон 8" in refused(tmp_path, "checked")
     (tmp_path / "log.jsonl").write_text("\n".join(lines) + "\n")
     assert "сообщений без отметки: 1" in run(tmp_path, "untracked").stdout              # kept once
     ok(tmp_path, "track", "1", "--none", "--kind", "off")
@@ -1077,7 +1142,7 @@ def test_a_finished_task_without_acceptance_blocks_checked(tmp_path: Path) -> No
        "--what", "Прогон", "--minutes", "30", "--basis", "x", "--at", ago(80))
     ok(tmp_path, "task-start", "T-1", "--at", ago(75))
     ok(tmp_path, "task-done", "T-1", "--at", ago(45))
-    assert "приёмки нет" in refused(tmp_path, "checked")
+    assert "«ГОТОВО» от сессии нет" in refused(tmp_path, "checked")
     assert "Q-4" in refused(tmp_path, "task-accept", "T-1", "--no-feature", "--answer", "Q-1", "на настоящих данных")
     ok(tmp_path, "task-accept", "T-1", "--no-feature", "--answer", "Q-1", "на настоящих данных", "--na", "Q-4", "не применимо: видел сам")
     ok(tmp_path, "checked")
@@ -1244,7 +1309,7 @@ def test_a_step_that_wants_a_checkin_blocks_until_one_is_held(tmp_path: Path) ->
     (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
     ok(tmp_path, "task-more", "T-1", "--time-only", "тест", "--minutes", "200", "--why", "x")
     assert "шаг 2 отмечен, а сверки по ходу после него нет" in refused(tmp_path, "checked")
-    heard(tmp_path, ("alpha", "иду на настоящих данных, окно не всплывает?", 5), ("other", "чужое?", 4))
+    heard(tmp_path, ("alpha", "НАХОДКА | иду на настоящих данных", 5), ("other", "НАХОДКА | чужое", 4))
     refused(tmp_path, "checkin", "T-1", "--step", "3", "--msg", nth(tmp_path, 1), "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not done
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", nth(tmp_path, 2), "--answer", "Q-1", "a", "--answer", "Q-5", "b")  # not its session
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", nth(tmp_path, 1), "--answer", "Q-1", "a")                           # Q-5 missing
@@ -1532,7 +1597,7 @@ def test_a_checkin_takes_the_sessions_already_marked_message_by_time(tmp_path: P
        "--step", "a", "--step-minutes", "20", "--step", "b", "--step-minutes", "20", "--step", "c", "--step-minutes", "20")
     ok(tmp_path, "task-start", "T-1")
     ok(tmp_path, "task-step", "T-1", "1"); ok(tmp_path, "task-step", "T-1", "2")
-    heard(tmp_path, ("alpha", "два шага готовы, шла на настоящих данных", 3), ("other", "чужое?", 3))
+    heard(tmp_path, ("alpha", "два шага готовы, шла на настоящих данных", 3), ("other", "НАХОДКА | чужое", 3))
     ok(tmp_path, "track", nth(tmp_path, 1), "--none", "--kind", "off")   # alpha's marks itself, other's by hand: nothing left to pick
     refused(tmp_path, "checkin", "T-1", "--step", "2", "--msg", "1", "--answer", "Q-1", "на настоящей")
     from datetime import datetime
@@ -1742,11 +1807,15 @@ def test_export_refuses_a_page_whose_look_nobody_accepted(tmp_path: Path) -> Non
                                     capture_output=True, text=True, timeout=20)
     assert "сначала ctl.py checked" in export().stderr                                   # never checked: nothing to publish
     ok(tmp_path, "checked", "--at", ago(15))
-    assert "сначала ctl.py checked" in export().stderr                                   # checked long ago
+    assert "сначала ctl.py checked" not in export().stderr                               # an old look: the export checks his matters itself
     ok(tmp_path, "ask", "--observed", "none", "A-1", "--urgency", "blocking", "--blocks", "работа", "--from", "alpha", "--what", "Можно ли?",
        "--action", "Ответить", "--at", ago(20))
     assert "не подтверждены" in refused(tmp_path, "checked")                             # the refused look leaves the old time
-    assert "сначала ctl.py checked" in export().stderr
+    assert "не подтверждены" in export().stderr                                          # and his open request still stops the publish
+    ok(tmp_path, "still-open", "A-1", "--at", ago(5)); st_ = state(tmp_path); st_["checked"]["at"] = ago(300)
+    st_["owner_asks"][0] |= {"since": ago(200), "confirmed": ago(120)}
+    (tmp_path / "state.json").write_text(json.dumps(st_, ensure_ascii=False))
+    assert "не подтверждены" in export().stderr                                          # confirmed after the last look, yet two hours ago
     ok(tmp_path, "still-open", "A-1"); ok(tmp_path, "checked")
     r = export()
     assert r.returncode == 2 and "советник по интерфейсу" in r.stderr and "глазами пользователя" not in r.stderr
@@ -1870,7 +1939,7 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
 def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> None:
     """Every incoming message is marked with one of six kinds or «off»; without a kind track refuses."""
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | прогон слит", 10), ("alpha", "приняла?", 5))
+    heard(tmp_path, ("alpha", "НАХОДКА | T-1 | прогон слит", 10), ("alpha", "СТОП | упёрлась", 5))
     assert "--kind" in refused(tmp_path, "track", nth(tmp_path, 1), "--none")
     assert "invalid choice" in refused(tmp_path, "track", nth(tmp_path, 1), "--none", "--kind", "chat")
     ok(tmp_path, "track", nth(tmp_path, 1), "--none", "--kind", "finding")
@@ -1880,7 +1949,7 @@ def test_track_of_a_session_message_needs_its_protocol_kind(tmp_path: Path) -> N
 
 def test_protocol_counts_kinds_per_session_and_flags_stale_cards(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "жду?", 20), ("other", "НАХОДКА | x", 2000))
+    heard(tmp_path, ("alpha", "СТЕНД | освободил", 30), ("alpha", "НАХОДКА | жду", 20), ("other", "НАХОДКА | x", 2000))
     ok(tmp_path, "track", nth(tmp_path, 2), "--none", "--kind", "off")      # СТЕНД marks itself; 1 is other's day-old finding
     out = run(tmp_path, "protocol").stdout
     assert "alpha: за час стенд 1, вне протокола 1; за сутки стенд 1, вне протокола 1" in out
@@ -2059,17 +2128,13 @@ def test_a_session_message_marks_itself_unless_it_asks_for_a_decision(tmp_path: 
     assert marks["КРУГ: "]["proto"] == "round"
 
 
-def test_an_unheaded_message_marks_itself_unless_its_first_line_asks(tmp_path: Path) -> None:
-    """Outside the protocol: «вне протокола» by itself, unless the first line names a decision or asks."""
+def test_a_message_outside_the_protocol_marks_itself(tmp_path: Path) -> None:
+    """Only РЕШЕНИЕ, СТОП, НАХОДКА wait for a hand (23 Dec): the first word decides, not what the line seems to ask."""
     board_task(tmp_path)
-    heard(tmp_path, ("alpha", "приняла, начинаю", 5), ("alpha", "Прошу посмотреть стенд", 5),
-          ("alpha", "можно взять стенд?", 5), ("alpha", "тут нужно твоё слово", 5),
-          ("alpha", "Видела находку в логе", 5), ("alpha", "закончила шаг\nа решение по стенду — твоё?", 5))
+    heard(tmp_path, ("alpha", "приняла, начинаю", 5), ("alpha", "Прошу посмотреть стенд", 5), ("alpha", "можно взять стенд?", 5),
+          ("alpha", "НАХОДКА | видела в логе", 5))
     left = run(tmp_path, "untracked").stdout
-    assert "приняла" not in left and "закончила шаг" not in left
-    assert all(w in left for w in ("Прошу", "можно взять", "нужно твоё", "находку"))
-    ok(tmp_path, "track", nth(tmp_path, 1), "--none", "--kind", "decision")
-    assert [m["proto"] for m in state(tmp_path)["timing"]["marks"]] == ["off", "off", "decision"]
+    assert "видела в логе" in left and not any(w in left for w in ("приняла", "Прошу", "можно взять"))
 
 
 def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
@@ -2087,7 +2152,7 @@ def test_a_lot_is_three_different_questions_and_the_seed_fixes_it() -> None:
 
 def test_the_dispatchers_record_is_every_listed_file_once(tmp_path: Path) -> None:
     timing_ready(tmp_path)
-    heard(tmp_path, ("alpha", "РЕШЕНИЕ | T-9 | старый файл", 30), ("alpha", "приняла?", 5))
+    heard(tmp_path, ("alpha", "РЕШЕНИЕ | T-9 | старый файл", 30), ("alpha", "СТОП | приняла", 5))
     both = (tmp_path / "log.jsonl").read_text().splitlines()
     (tmp_path / "new.jsonl").write_text("\n".join(both) + "\n")                  # the resumed copy repeats the first record
     (tmp_path / "log.jsonl").write_text(both[0] + "\n")
@@ -2240,7 +2305,7 @@ def test_every_record_published_is_in_the_summary_the_dispatcher_reads(tmp_path:
     import http.server
     import threading
     import records
-    served = {"now": 1, "events": [{"id": "a-1", "x": "один"}], "agents": [{"x": 2}], "slips": {"open": 0}}
+    served = {"now": 1, "events": [{"id": "a-1", "x": "один"}], "agents": [{"x": 2}], "slips": {"open": 0}, "checked": {"at": 1, "next_by": 2}}
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2274,7 +2339,8 @@ def test_every_record_published_is_in_the_summary_the_dispatcher_reads(tmp_path:
     ok(tmp_path, "checked")
     r = export(); assert r.returncode == 0, r.stderr
     assert "шаблон тот же" in r.stdout and (out / "changes.txt").read_text().splitlines() == ['+ events[a-2]\t{"id":"a-2","x":"два"}']
-    assert json.loads((out / "owner.json").read_text()) == served
+    got = json.loads((out / "owner.json").read_text())
+    assert got["checked"]["at"] > 2 and {**got, "checked": served["checked"]} == served          # only the look's own time is new
     srv.shutdown()
 
 
@@ -2352,7 +2418,7 @@ def test_an_unaccepted_look_sends_the_data_under_the_published_page(tmp_path: Pa
     """Until the new look is accepted, owner.json and changes.txt go out under the last published page."""
     import http.server
     import threading
-    served = {"now": 1, "events": [{"id": "a-1", "x": "один"}]}
+    served = {"now": 1, "events": [{"id": "a-1", "x": "один"}], "checked": {"at": 1, "next_by": 2}}
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2692,7 +2758,7 @@ def test_a_stand_window_is_not_put_off_over_red_tests_alone(tmp_path: Path) -> N
     ok(tmp_path, "task-start", "T-1", "--at", ago(80))
     (tmp_path / "log.jsonl").write_text("")
     assert "окна стенда" in run(tmp_path, "untracked").stdout
-    assert "окно стенда не выдано больше часа" in refused(tmp_path, "checked")
+    assert "T-1 (alpha) ждёт окна стенда" in refused(tmp_path, "checked")
     assert "R-N" in refused(tmp_path, "stand-wait", "T-1", "--why", "owner-word")
     refused(tmp_path, "stand-wait", "T-1", "--why", "pause")
     ok(tmp_path, "stand-wait", "T-1", "--why", "server")
@@ -2872,7 +2938,7 @@ def test_messages_are_not_reconciled_in_a_batch(tmp_path: Path) -> None:
     assert "decide" in refused(tmp_path, "track", "1", "--none")
     assert "decide" in refused(tmp_path, "reconcile", "1", "--none")
     now = datetime.now().astimezone()
-    exchange(tmp_path, *[("from", "alpha", f"Ждать {i}?", now - timedelta(minutes=9 - i)) for i in range(4)])
+    exchange(tmp_path, *[("from", "alpha", f"НАХОДКА | ждать {i}", now - timedelta(minutes=9 - i)) for i in range(4)])
     for n in ("1", "2", "3"):
         ok(tmp_path, "track", n, "--kind", "off", "--none")
     assert "подряд" in refused(tmp_path, "track", "4", "--kind", "off", "--none")
@@ -3338,7 +3404,7 @@ def test_a_batch_marks_many_messages_each_with_its_own_reason(tmp_path: Path) ->
     """15 Dec: one call for many marks; a reason per message replaces the one-minute wait; all or nothing."""
     owner_ready(tmp_path)
     now = datetime.now().astimezone()
-    exchange(tmp_path, *[("from", "alpha", f"Ждать {k}?", now - timedelta(minutes=40 - k)) for k in range(6)])
+    exchange(tmp_path, *[("from", "alpha", f"НАХОДКА | ждать {k}", now - timedelta(minutes=40 - k)) for k in range(6)])
     b, none = tmp_path / "b.txt", "--kind off --none"
     times = [line.split()[1] for line in run(tmp_path, "untracked").stdout.splitlines() if line.strip()[:1].isdigit()]
     assert len(times) == 6

@@ -415,6 +415,13 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         item["can_stop_work"] = "no"
         if qs:
             item["answers"] = given
+    if a.day:
+        if a.area == "product" or a.pr is not None or OWN_RECORD.search(f"{a.what} {a.why}"):
+            raise Refused("--day — только о раздаче работы и пересылках; слова владельца, слияние, выпуск и продукт "
+                          "записываются отдельным решением")
+        if d := days_decision(parse_state(st).decisions, datetime.fromisoformat(cast(str, item["at"]))):
+            raise Refused(f"решение на этот день уже есть: {d.id}")
+        item["covers"] = "day"
     if a.area == "product":   # repeat of S-44: what a page means is answered by its owner under AC-9..12, never guessed
         if a.page_meaning is None:
             raise Refused("решение о продукте: --page-meaning yes|no — о том ли оно, что значит страница "
@@ -474,7 +481,7 @@ def c_decide(st: Raw, a: argparse.Namespace) -> None:
         print(a.id)
 
 
-MERGE_WORD = re.compile(r"слия|слить|сольё|влив|влит|влить|merge", re.IGNORECASE)
+MERGE_WORD = re.compile(r"слия|\bсл(?:ить|ива|е[йи])|сольё|\bвл(?:ив|ит|е[йи])|\bс?мер[жд]ж?|\bmerg", re.IGNORECASE)
 INTEGRATION = re.compile(r"(^|/)tests/integration/")
 FULL_LABEL = "ci:full"
 
@@ -595,11 +602,15 @@ def run_findings(st: Raw, s: State) -> list[tuple[state_model.Run, reconcile.Hea
     return out
 
 
-def run_holes(st: Raw, s: State) -> list[str]:
-    now = datetime.now().astimezone()
-    out = [f"находка во время прогона {r.task} ({r.session}): {h.at.astimezone():%H:%M} «{one_line(h.head)}» — "
+def finding_holes(st: Raw, s: State) -> list[str]:
+    return [f"находка во время прогона {r.task} ({r.session}): {h.at.astimezone():%H:%M} «{one_line(h.head)}» — "
            f"ctl.py run-check {r.task} --msg {h.at.astimezone():%H:%M} --still-valid «почему» | --stopped"
            for r, h in run_findings(st, s)]
+
+
+def run_holes(st: Raw, s: State) -> list[str]:
+    now = datetime.now().astimezone()
+    out = finding_holes(st, s)
     recorded = {r.task for r in s.runs}
     for t in state_model.orders(s.timing.tasks if s.timing else ()):
         if isinstance(t.phase, timing.Running) and RUN_WORD.search(t.what) \
@@ -1061,12 +1072,14 @@ def no_unanswered(st: Raw) -> None:
                       "owner-reconcile НОМЕР --ask A-N | --ruling R-N | --decision D-N | --none")
 
 
-def no_stale_asks(st: Raw) -> None:
-    """Every open request is confirmed as still needed at each look; one made since the last look counts as confirmed."""
+def no_stale_asks(st: Raw, since: datetime | None = None) -> None:
+    """Every open request is confirmed as still needed at each look; one made since the last look counts as confirmed.
+    `since`: a publish with no look before it asks for a confirmation at least that late."""
     ck = st.get("checked")
     if not isinstance(ck, dict):
         return
     prev = datetime.fromisoformat(cast(str, cast(Raw, ck)["at"]))
+    prev = max(prev, since) if since else prev
     # >=: times are kept to the minute, so a confirmation in the minute of the last look still counts.
     # every urgency alike, «whenever» too
     stale = [cast(str, x["id"]) for x in lst(st, "owner_asks") if x["state"] == "open"
@@ -1423,7 +1436,7 @@ def sent_item(m: reconcile.Sent) -> Raw:
 
 def settled(sent: Sequence[reconcile.Sent], done: Container[str], s: State, cap: int | None) -> list[tuple[reconcile.Sent, str | None]]:
     """Messages that need no mark by hand, each with its decision: a round's, one with no words of a decision, one whose
-    decision is written down within DECISION_LEAD of it and names the session. One an order to a session breaks never is."""
+    decision is written down within DECISION_LEAD of it and names the session, one the day's decision covers. One an order to a session breaks never is."""
     draws = s.rounds.draws if s.rounds else ()
     out: list[tuple[reconcile.Sent, str | None]] = []
     for m in sent:
@@ -1431,10 +1444,22 @@ def settled(sent: Sequence[reconcile.Sent], done: Container[str], s: State, cap:
             continue
         if not unnegated(DECISION_WORDS, m.words) or rounds.of_round(m, sent, draws):
             out.append((m, None))
-        elif near := [d for d in s.decisions if recorded_for(d.at, m.at) and d.at - m.at <= DECISION_LEAD
-                      and names_session(d, m.to, s)]:
+        elif near := [d for d in s.decisions if d.covers is None and recorded_for(d.at, m.at)
+                      and d.at - m.at <= DECISION_LEAD and names_session(d, m.to, s)]:
             out.append((m, min(near, key=lambda d: abs(d.at - m.at)).id))
+        elif not OWN_RECORD.search(m.words) and (day := days_decision(s.decisions, m.at)):
+            out.append((m, day.id))
     return out
+
+
+OWN_RECORD = re.compile(rf"владел|\bowner|{MERGE_WORD.pattern}|\bвыпус|релиз|\breleas|продукт|\bproduct", re.I)
+"""His words, a merge, a release or the product: such a message needs its own decision, never the day's."""
+
+
+def days_decision(decisions: Sequence[state_model.Decision], at: datetime) -> state_model.Decision | None:
+    """The one decision covering that day's handing out and passing on, in force."""
+    return next((d for d in decisions if d.covers == "day" and d.superseded_by is None and d.withdrawn is None
+                 and d.at.astimezone().date() == at.astimezone().date()), None)
 
 
 def names_session(d: state_model.Decision, session: str, s: State) -> bool:
@@ -1455,6 +1480,11 @@ def closed_ids(st: Raw) -> set[str]:
     return {m.id for c in tm.closed for m in c.items} if tm is not None else set()
 
 
+def open_tasks(tm: state_model.Timing) -> dict[str, str]:
+    """The dispatcher's tasks not ended yet: id -> session."""
+    return {t.id: t.session for t in state_model.orders(tm.tasks) if isinstance(t.phase, timing.Waiting | timing.Running)}
+
+
 def untracked(st: Raw) -> list[Pending]:
     """Messages nothing in the records accounts for, oldest first. Accounted (22 Dec): marked, by hand or by auto_track;
     sent and reconciled, unless it names a task still open; closed with the previous dispatcher's rest."""
@@ -1462,7 +1492,7 @@ def untracked(st: Raw) -> list[Pending]:
     sent, _, done = messages(st)
     tm = parse_state(st).timing
     assert tm is not None
-    tasks = {t.id for t in state_model.orders(tm.tasks) if isinstance(t.phase, timing.Waiting | timing.Running)}
+    tasks = open_tasks(tm).keys()
     reconciled = reconciled_ids(st)
     done |= closed_ids(st) | {m.id for m in sent if m.id in reconciled
                               and tasks.isdisjoint(tasks_named(m.words))}
@@ -1546,21 +1576,33 @@ def mark(st: Raw, m: Pending, task: str | None) -> Raw:
     return item
 
 
+def unmarked_holes(st: Raw) -> list[str]:
+    now = datetime.now().astimezone()
+    return [f"сообщение без отметки старше 30 минут: {describe(m)} — ctl.py track N --task T-N | --none "
+            "(сессия сообщила о конце — ctl.py task-done)" for m in untracked(st) if now - m.at > reconcile.GRACE]
+
+
 def timing_holes(st: Raw) -> list[str]:
+    """Unmarked messages, then the deadlines: what blocks a check."""
+    return ([] if parse_state(st).timing is None else unmarked_holes(st)) + deadline_holes(st)
+
+
+def deadline_holes(st: Raw) -> list[str]:
     """Everything about deadlines the dispatcher still owes, in words; empty when nothing blocks a check."""
     tm = parse_state(st).timing
     if tm is None:
         return ["сроки не начаты: ctl.py timing --start ЧЧ:ММ"]
     tm = dataclasses.replace(tm, tasks=state_model.orders(tm.tasks))   # a session's own records are its debt: term_notes
     now = datetime.now().astimezone()
-    holes = [f"сообщение без отметки старше 30 минут: {describe(m)} — ctl.py track N --task T-N | --none "
-             "(сессия сообщила о конце — ctl.py task-done)" for m in untracked(st) if now - m.at > reconcile.GRACE]
-    holes += [f"{t.id} ({t.session}): оценка истекла в {timing.deadline(t):%H:%M}, а факта нет — ctl.py task-done "
+    holes = [f"{t.id} ({t.session}): оценка истекла в {timing.deadline(t):%H:%M}, а факта нет — ctl.py task-done "
               f"{t.id} или task-more {t.id} --minutes N --why …" for t in timing.overrun(tm.tasks, now)]
-    holes += [f"{t.id} ({t.session}): закончена в {t.phase.ended.astimezone():%H:%M}, приёмки нет — ctl.py task-accept "
-              f"{t.id} --feature Ф | --no-feature --answer Q-N «…» | --na Q-N «не применимо: …»" for t in tm.tasks
+    # what goes to the owner is accepted as a report (report-accept); any other task ends with the session's «ГОТОВО» (23 Dec)
+    said = [(h.who, h.at, tasks_named(h.line)) for h in messages(st)[1] if head_kind(h.head) == "done"]
+    holes += [f"{t.id} ({t.session}): закончена в {t.phase.ended.astimezone():%H:%M}, а «ГОТОВО» от сессии нет — спроси её "
+              f"или прими сама: ctl.py task-accept {t.id} --feature Ф | --no-feature --answer Q-N «…»" for t in tm.tasks
               if isinstance(t.phase, timing.Finished) and t.answers is not None and t.accepted is None
-              and now - t.phase.ended > reconcile.GRACE]
+              and now - t.phase.ended > reconcile.GRACE
+              and not any(who == t.session and at >= t.phase.started and (t.id in named or not named) for who, at, named in said)]
     holes += [f"{t.id} ({t.session}): шаг {k} отмечен, а сверки по ходу после него нет — ctl.py checkin {t.id} --step {k} "
               f"--msg N --answer Q-N «…»" for t, k in timing.no_checkin(tm, now)]
     holes += [f"{t.id} ({t.session}): поставлена в {t.asked.astimezone():%H:%M}, начало не отмечено — ctl.py "
@@ -1596,16 +1638,18 @@ def print_term_notes(st: Raw) -> None:
 def other_holes(st: Raw) -> list[str]:
     """What untracked lists besides the sessions' messages: «прочего не внесено»."""
     now = datetime.now().astimezone()
-    holes = [h for h in timing_holes(st) if not h.startswith("сообщение без отметки")]
+    holes = deadline_holes(st)
     s = parse_state(st)   # parsed once: each parse of the whole state costs a few hundredths of a second
     holes += stale_cards(st) + behind.holes(s, now) + redchecks.holes(s, now)
     holes += told_holes(st, s) + stand_holes(s) + run_holes(st, s) + round_holes(s)
-    rs = s.rounds
-    if rs is not None and rounds.due(rs):
-        holes.append("круги случайных вопросов: пора подвести итог — ctl.py round-result --text …")
-    if rs is not None and (dh := rounds.draw_hole(rs, now)):
-        holes.append(dh)
-    return holes
+    return holes + round_due(s, now)
+
+
+def round_due(s: State, now: datetime) -> list[str]:
+    if (rs := s.rounds) is None:
+        return []
+    due = ["круги случайных вопросов: пора подвести итог — ctl.py rounds, затем ctl.py round-result --text …"] if rounds.due(rs) else []
+    return due + ([h] if (h := rounds.draw_hole(rs, now)) else [])
 
 
 TOLD_FLAGS: Mapping[str, state_model.ToldKind] = {"merged": "merged", "stopped": "stopped", "new-ask": "new_ask",
@@ -2134,12 +2178,6 @@ def no_overdue_tick(st: Raw) -> None:
                       f"{timing.minutes(late)} мин): сначала ctl.py tick-open (решения записываются полчаса после него), tick-status, tick-accept")
 
 
-def no_timing_holes(st: Raw) -> None:
-    holes = timing_holes(st)
-    if holes:
-        raise Refused(f"сроки: не внесено {len(holes)}; первое — {holes[0]}. Весь список — ctl.py untracked")
-
-
 def stale_cards(st: Raw) -> list[str]:
     """A session wrote after its card last changed: its step, wait, request or end may be missing from the page."""
     _, heard, _ = messages(st)
@@ -2153,12 +2191,6 @@ def stale_cards(st: Raw) -> list[str]:
                        f"({late[-1].head!r}) — внеси шаг, ожидание, запрос или конец; если вносить нечего, "
                        f"ctl.py session {name}")
     return out
-
-
-def no_stale_cards(st: Raw) -> None:
-    stale = stale_cards(st)
-    if stale:
-        raise Refused(f"карточек не обновлено: {len(stale)}; первая — {stale[0]}")
 
 
 def later_raw(st: Raw) -> Raw:
@@ -3269,38 +3301,46 @@ def usage_report(st: State, hours: int) -> str:
     return "\n".join(out)
 
 
-def entered(st: Raw) -> None:
-    """What blocks both «проверено» and a publish: anything the dispatcher should have put on the page."""
+def owner_guards(st: Raw) -> None:
+    """What always blocks a look and a publish: the owner's words, what he was told, the dispatcher's own decisions."""
     line, loud = surplus(st, parse_state(st), datetime.now().astimezone())
     if not loud:   # a loud count already opened the call
         print(line)
     no_overdue(st)
     no_unanswered(st)
-    no_timing_holes(st)
-    no_stale_cards(st)
-    if sh := stand_holes(parse_state(st)):
-        raise Refused(f"окно стенда не выдано больше часа: {len(sh)}; первое — {sh[0]}")
-    if rf := run_findings(st, parse_state(st)):
-        r, h = rf[0]
-        raise Refused(f"находок во время прогона без решения: {len(rf)}; первая — {r.task} ({r.session}) {h.at.astimezone():%H:%M}: "
-                      f"ctl.py run-check {r.task} --msg ЧЧ:ММ --still-valid «почему» | --stopped")
     if th := told_holes(st, parse_state(st)):
         raise Refused(f"сообщений владельцу без вида: {len(th)}; первое — {th[0]}")
-    bh = behind.holes(parse_state(st), datetime.now().astimezone())
-    if bh:
-        raise Refused(f"отставание от основной версии: {len(bh)}; первое — {bh[0]}")
-    rd = redchecks.holes(parse_state(st), datetime.now().astimezone())
-    if rd:
-        raise Refused(f"открытые работы, где надо действовать: {len(rd)}; первое — {rd[0]}")
-    rs = parse_state(st).rounds
-    if rs is not None and rounds.due(rs):
-        raise Refused(f"круги случайных вопросов: спрошено {rounds.asked(rs)} сессий из {rs.goal} — пора подвести итог: "
-                      "ctl.py rounds, затем ctl.py round-result --text …")
-    if rs is not None and (dh := rounds.draw_hole(rs, datetime.now().astimezone())):
-        raise Refused(dh)
-    holes = later_holes(st)
-    if holes:
-        raise Refused(f"отложенного с наступившим условием: {len(holes)}; первое — {holes[0]}")
+
+
+def loose_ends(st: Raw) -> dict[str, list[str]]:
+    """The dispatcher's other bookkeeping not done yet, by what it is about. It blocks «проверено»; a publish only names it."""
+    s, now = parse_state(st), datetime.now().astimezone()
+    found = {"сообщения агентов": unmarked_holes(st) if s.timing else [], "сроки": deadline_holes(st), "карточки агентов": stale_cards(st),
+             "окна стенда": stand_holes(s), "находки во время прогона": finding_holes(st, s),
+             "отставание от основной версии": behind.holes(s, now), "открытые работы, где надо действовать": redchecks.holes(s, now),
+             "круги случайных вопросов": round_due(s, now), "отложенное с наступившим условием": later_holes(st)}
+    return {about: holes for about, holes in found.items() if holes}
+
+
+def entered(st: Raw) -> None:
+    """What blocks «проверено»: anything the dispatcher should have put on the page."""
+    owner_guards(st)
+    for about, holes in loose_ends(st).items():
+        raise Refused(f"{about}: не внесено {len(holes)}; первое — {holes[0]}. Остальное — ctl.py untracked и ctl.py deferred")
+
+
+ASKS_FRESH = timedelta(hours=1)   # the page is published hourly: a request on it was confirmed within that hour
+
+
+def before_publish(st: Raw) -> tuple[str, ...]:
+    """Refuses on the owner's own matters; the rest is returned, for the page to name as not reconciled (23 Dec)."""
+    owner_guards(st)
+    c = parse_state(st).checked
+    if c is None:
+        raise Refused("страницу ещё ни разу не проверяли — сначала ctl.py checked")
+    if (now := datetime.now().astimezone()) - c.at > CHECK_FRESH:
+        no_stale_asks(st, now - ASKS_FRESH)
+    return tuple(loose_ends(st))
 
 
 def goal_of(s: State, tid: str | None) -> str | None:
@@ -3656,7 +3696,6 @@ DECIDE: frozenset[state_model.Proto] = frozenset({"decision", "stop", "finding"}
 
 
 ROUND_ANSWER = re.compile(r"^(?!.*(нужн|прошу|решени|стоп|находк|\?\s*$)).*\b(круг|ответ)", re.I)   # names itself an answer and asks for nothing
-ASKS = re.compile(r"решени|стоп|находк|нужн|прошу|\?", re.I)   # a first line with these waits for the dispatcher
 
 
 def head_kind(head: str) -> state_model.Proto | None:
@@ -3710,26 +3749,29 @@ def c_board(st: Raw, a: argparse.Namespace) -> None:
 
 def auto_track(st: Raw) -> None:
     """A session's message marks itself, kind from its first word (none: «вне протокола»), task from «ВИД | T-N | …»
-    when that task exists; a decision, stop, finding, or an unheaded first line that asks waits for a hand mark, unless
-    a reconciled message went back to the session in time, or the line is its answer to a round (22 Dec)."""
+    when that task exists; only a decision, stop or finding waits for a hand mark, unless a reconciled message went back to
+    the session in time (22, 23 Dec). A reconciled message is tied to the one open task it names, when that is the receiver's."""
     if not isinstance(st.get("timing"), dict):
         return
     auto_reconcile(st)
     sent, heard, done = messages(st)
     done |= closed_ids(st)
     tasks = {cast(str, t["id"]) for t in lst(timing_raw(st), "tasks")}
+    tm = parse_state(st).timing
+    running = open_tasks(tm) if tm else {}
+    reconciled = reconciled_ids(st)
+    for m in sent:
+        if m.id not in done and m.id in reconciled and len(named := set(running) & tasks_named(m.words)) == 1 \
+                and running[only := named.pop()] == m.to:
+            mark(st, m, only)
     waiting = [h for h in heard if h.id not in done]
     if not waiting:
         return
     rs = parse_state(st).rounds
     replied, answers = rounds.replied(waiting, sent, reconciled_ids(st), rs), rounds.round_answers(heard, sent, rs)
     for h in waiting:
-        kind = head_kind(h.head) or (None if ASKS.search(h.line or h.head) else "off")
-        if kind is None and h.id in answers and ROUND_ANSWER.search(h.line or h.head):
-            kind = "round"
-        elif h.id in replied:
-            kind = kind or "off"
-        elif kind is None or kind in DECIDE:
+        kind = head_kind(h.head) or ("round" if h.id in answers and ROUND_ANSWER.search(h.line or h.head) else "off")
+        if kind in DECIDE and h.id not in replied:
             continue
         parts = [x.strip() for x in h.head.split("|")]
         named = len(parts) >= 3 and parts[1] in tasks
@@ -3772,13 +3814,6 @@ def protocol_report(st: Raw) -> list[str]:
 
 
 CHECK_FRESH = timedelta(minutes=10)
-
-
-def checked_recently(st: Raw) -> None:
-    """A refused `checked` leaves the old time, so the export after it finds the look too old and refuses."""
-    c = parse_state(st).checked
-    if c is None or datetime.now().astimezone() - c.at > CHECK_FRESH:
-        raise Refused("проверка перед публикацией не пройдена за последние 10 минут — сначала ctl.py checked")
 
 
 def c_check(st: Raw, a: argparse.Namespace) -> None:
@@ -4037,6 +4072,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--until", help="временное: держится до ЧЧ:ММ или ISO, потом на странице «истекло»")
     s.add_argument("--detail", help="подробно для себя: что знал, какие были варианты, почему так, чем проверил")
     s.add_argument("id", nargs="?", help="не указывать: инструмент выдаст следующий D-N и напечатает его")
+    s.add_argument("--day", action="store_true", help="одно на день: раздача работы и пересылки; сообщения с решением свяжутся с ним сами")
     s.add_argument("--what", required=True)
     s.add_argument("--why", required=True)
     s.add_argument("--undo", choices=("yes", "no"), required=True)

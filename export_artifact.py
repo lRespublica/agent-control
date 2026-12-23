@@ -12,6 +12,8 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import ctl
@@ -95,6 +97,18 @@ def _words_with_about(e: records.Json) -> records.Json:
     return e
 
 
+def looked_now(owner: dict[str, records.Json], loose: Sequence[str], now: datetime) -> dict[str, records.Json]:
+    """The owner's matters were checked for this publish; what else is not reconciled goes to him by name."""
+    ck = owner.get("checked")
+    promised = ck.get("next_by") if isinstance(ck, dict) else None
+    if not isinstance(ck, dict) or not isinstance(promised, int):
+        raise ctl.Refused("служба страницы не отдала время проверки: её данные не сходятся с записями")
+    ms = int(now.timestamp() * 1000)
+    hour_on = ms + int(timedelta(hours=1).total_seconds() * 1000)
+    seen: dict[str, records.Json] = {**ck, "at": ms, "next_by": max(promised, hour_on)}
+    return {**owner, "checked": seen, **({"loose": list(loose)} if loose else {})}
+
+
 def published_page(out: Path) -> str | None:
     """The page as last published: the copy kept at --published, or the export folder's while it still matches."""
     want = PUBLISHED / "template.sha"
@@ -120,8 +134,7 @@ def main(argv: list[str]) -> int:
         return 0
     try:  # the page may not be published while the dispatcher's own decisions are unaccounted for
         st = json.loads(ctl.STATE.read_text())
-        ctl.entered(st)
-        ctl.checked_recently(st)
+        loose = ctl.before_publish(st)
         hold = ctl.page_unaccepted(st)   # a new look nobody accepted yet: the data goes out under the published one
         old_page = published_page(out) if hold else None
         if hold and old_page is None:
@@ -131,7 +144,6 @@ def main(argv: list[str]) -> int:
         return 2
     try:   # a sample of the counters at every publication (collect over a long time)
         import usage
-        from datetime import datetime
         counters = usage.read_counter()
         if counters:
             usage.sample(datetime.now().astimezone(), counters, "counter", "при публикации")
@@ -144,7 +156,11 @@ def main(argv: list[str]) -> int:
         return 2
     if hold:
         owner = under_old_look(owner)
-    owner = sanitize(owner)
+    try:
+        owner = sanitize(looked_now(owner, loose, datetime.now().astimezone()))
+    except ctl.Refused as e:
+        print(f"ОТКАЗ: {e}", file=sys.stderr)
+        return 2
     ls = records.lines(owner)
     if records.rebuild(ls) != owner:
         print("ОТКАЗ: записи сводки не покрывают данные страницы", file=sys.stderr)

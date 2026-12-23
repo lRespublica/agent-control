@@ -305,6 +305,7 @@ class Decision:
     until: datetime | None = None     # a temporary one: holds until then, shown as expired after
     pr: int | None = None             # a merge decision: the work it lets in
     page: Literal["no"] | PageOwner | None = None   # a product decision: is it about what a page means; None before the rule
+    covers: Literal["day"] | None = None   # one a day: work handed out and messages passed on (23 Dec)
 
 
 PageAnswerer = Literal["code", "model", "route"]
@@ -1404,7 +1405,7 @@ def _urgency(d: Mapping[str, object], w: str) -> Urgency:
 
 def _decision(v: object, w: str) -> Decision:
     d = _obj(v, w, {"id", "what", "why", "at", "undo"}, {"undo_how", "session", "area", "by", "superseded_by", "answers", "can_stop_work", "withdrawn", "until", "detail", "pr", "page_meaning",
-                                                    "last_good", "local_run"})
+                                                    "last_good", "local_run", "covers"})
     if "can_stop_work" in d and d["can_stop_work"] != "no":   # one that can is the owner's to take: recorded as a request
         raise ParseError(f"{w}: решение, которое может остановить работу, диспетчер сам не принимает")
     if _lit(d["undo"], f"{w}.undo", ("yes", "no")) == "yes":
@@ -1413,12 +1414,15 @@ def _decision(v: object, w: str) -> Decision:
         if "undo_how" in d:
             raise ParseError(f"{w}: undo_how бывает только при undo=yes")
         u = Final()
+    if "covers" in d and (d.get("area") == "product" or "pr" in d or "page_meaning" in d):
+        raise ParseError(f"{w}: решение на день не бывает о продукте или слиянии")
     return Decision(_id(d["id"], f"{w}.id", DECISION_ID), _str(d["what"], f"{w}.what"), _str(d["why"], f"{w}.why"),
                     _time(d["at"], f"{w}.at"), u, _opt_str(d, "session", w), _area(d, w),
                     _opt_str(d, "by", w), _opt_str(d, "superseded_by", w),
                     _answers(d["answers"], f"{w}.answers") if "answers" in d else None, None,
                     *_ending(d, w), pr=_int(d["pr"], f"{w}.pr", 1) if "pr" in d else None,
-                    page=page_meaning(d["page_meaning"], f"{w}.page_meaning", _time(d["at"], f"{w}.at")) if "page_meaning" in d else None)
+                    page=page_meaning(d["page_meaning"], f"{w}.page_meaning", _time(d["at"], f"{w}.at")) if "page_meaning" in d else None,
+                    covers=_lit(d["covers"], f"{w}.covers", ("day",)) if "covers" in d else None)
 
 
 def page_meaning(v: object, w: str, at: datetime) -> Literal["no"] | PageOwner:
@@ -1556,6 +1560,8 @@ def parse_state(raw: object) -> State:
             raise ParseError(f"owner_reconciled: сообщение отмечено промахом {o.slip}, которого нет")
     _unique([a.id for a in st.owner_asks], "owner_asks.id")
     _unique([x.id for x in st.decisions], "decisions.id")
+    _unique([f"{x.at.astimezone():%Y-%m-%d}" for x in st.decisions if x.covers == "day" and x.superseded_by is None and x.withdrawn is None],
+            "decisions.covers")
     _unique([x.id for x in st.rulings], "rulings.id")
     _check_links(st)
     _unique([r.id for r in st.reports], "reports.id")
