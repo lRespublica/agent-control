@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Final
 
 from reconcile import GRACE, Heard, Sent
-from state_model import Cut, Draw, Finished, Rounds, Running, State, Waiting
+from state_model import Cut, Draw, Finished, OnOwner, Rounds, Running, State, Waiting
 
 DRAW_OPEN_MAX = timedelta(minutes=45)
 ROUND_FROM: Final = 3   # the same words to this many sessions are a round, not a decision about one
@@ -18,7 +18,8 @@ RECENT = timedelta(hours=1)   # a task that started, ended or closed a step this
 
 
 def to_ask(st: State, now: datetime, *, wrote: Iterable[tuple[str, datetime]]) -> list[str]:
-    """Every session with a card and an open task, a task that moved, or a message to the dispatcher within the last hour."""
+    """Every session with a card and an open task, a task that moved, or a message to the dispatcher within the last hour,
+    except those that handed their work in and wait for the owner."""
     names = {s.name for s in st.sessions}
     who: set[str] = {n for n, at in wrote if timedelta(0) <= now - at <= RECENT}
     for t in st.timing.tasks if st.timing else ():
@@ -32,7 +33,19 @@ def to_ask(st: State, now: datetime, *, wrote: Iterable[tuple[str, datetime]]) -
         moved += [x.done for x in t.steps if x.done]
         if any(now - m <= RECENT for m in moved):
             who.add(t.session)
-    return sorted(who & names)
+    return sorted(who & names - set(handed_in(st)))
+
+
+def handed_in(st: State) -> list[str]:
+    """Sessions that stand waiting for the owner's word, by the card; a task begun after that ends it (owner: only working ones)."""
+    out: list[str] = []
+    for s in st.sessions:
+        since = [w.since for w in s.waits if isinstance(w.on, OnOwner) and w.mode == "blocked"]
+        begun = [t.phase.started for t in (st.timing.tasks if st.timing else ())
+                 if t.session == s.name and isinstance(t.phase, (Running, Finished))]
+        if since and not any(b >= max(since) for b in begun):
+            out.append(s.name)
+    return out
 
 
 def asked(r: Rounds) -> int:

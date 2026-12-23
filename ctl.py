@@ -2656,6 +2656,8 @@ def c_round_draw(st: Raw, a: argparse.Namespace) -> None:
         {"at": at, "questions": [q.id for q in picked], "sessions": who, "skips": [], "texts": [q.text for q in picked]})
     print(" ".join(q.id for q in picked))
     print(f"спросить: {', '.join(who)}")
+    if handed := rounds.handed_in(parsed):
+        print(f"не спрашивать, сдали работу и ждут владельца: {', '.join(handed)}")
     print("Сообщение сессиям — дословно, вопросы не менять (своё — отдельной строкой после них):\n")
     print(rounds.message([q.text for q in picked]))
 

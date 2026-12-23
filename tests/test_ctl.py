@@ -1894,6 +1894,22 @@ def test_the_draw_names_every_session_with_an_open_task_or_one_that_moved_this_h
     assert state(tmp_path)["rounds"]["draws"][-1]["sessions"] == ["alpha", "beta", "gamma", "zeta"]
 
 
+def test_the_draw_passes_over_a_session_that_handed_its_work_in_and_waits_for_the_owner(tmp_path: Path) -> None:
+    """Owner: every working session. A task begun after the wait, or a wait beside other work, still counts as working."""
+    questions_ready(tmp_path)
+    for n in ("alpha", "beta", "gamma"):
+        ok(tmp_path, "session", n, "--about", "x", "--where", "y", "--no-code", "тест")
+        ok(tmp_path, "estimate", n, "--what", "Правка", "--minutes", "30", "--start", ago(20))
+    ok(tmp_path, "ask", "A-1", "--from", "alpha", "--what", "Вливать?", "--action", "Ответить", "--blocks", "слияние", "--urgency", "soon", "--observed", "none")
+    ok(tmp_path, "wait", "alpha", "отчёт сдан", "--on", "owner:A-1", "--at", ago(5))
+    ok(tmp_path, "wait", "beta", "отчёт сдан", "--on", "owner:A-1", "--at", ago(5))
+    ok(tmp_path, "estimate", "beta", "--what", "Новая правка", "--minutes", "30")
+    ok(tmp_path, "wait", "gamma", "отчёт сдан, пишет другое", "--on", "owner:A-1", "--at", ago(5), "--mode", "parallel")
+    out = run(tmp_path, "round-draw").stdout
+    assert "спросить: beta, gamma\n" in out and "ждут владельца: alpha\n" in out
+    assert state(tmp_path)["rounds"]["draws"][-1]["sessions"] == ["beta", "gamma"]
+
+
 def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(tmp_path: Path) -> None:
     questions_ready(tmp_path)
     tail = ("--findings", "0", "--actions", "0", "--empty", "3", "--cost", "одно сообщение")
