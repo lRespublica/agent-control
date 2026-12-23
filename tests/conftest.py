@@ -1,6 +1,7 @@
 """Tests never reach the live state: every path the tools read from the environment points into a temp folder."""
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -23,3 +24,8 @@ fable = 2.5
 ''', encoding="utf-8")
 os.environ["CONTROL_USAGE_CMD"] = "true"        # tests never call the real counter
 os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # a test names its own session id when it needs one
+
+
+def pytest_unconfigure() -> None:
+    """Every test process, a parallel worker too, takes its own temp folder away: /tmp is memory on this machine."""
+    shutil.rmtree(_SANDBOX, ignore_errors=True)
