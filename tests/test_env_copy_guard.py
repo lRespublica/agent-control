@@ -11,6 +11,10 @@ import pytest
 HOOK = Path(__file__).resolve().parent.parent / "hooks" / "env_copy_guard.py"
 
 REFUSED = [
+    "(cd webapp && cp ../../a/webapp/.env .env)",
+    "for d in a b; do cp ../a/webapp/.env webapp/.env; done",
+    "bash -lc 'cp ../a/webapp/.env webapp/.env'",
+    "timeout 5 cp ../a/webapp/.env webapp/.env",
     "cp ../other/webapp/.env webapp/.env",
     "cp webapp/.env.example ../a/webapp/.env webapp/.env",
     "cp -p /srv/w/.worktrees/a/webapp/.env /srv/w/.worktrees/b/webapp/",

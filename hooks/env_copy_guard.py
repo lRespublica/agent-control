@@ -16,7 +16,13 @@ from collections.abc import Sequence
 ENV = re.compile(r"(^|/)webapp/\.env$")
 WEBAPP_DIR = re.compile(r"(^|/)webapp/?$")
 COPIERS = frozenset({"cp", "install", "rsync", "mv", "ln", "scp"})
-WRAPPERS = frozenset({"sudo", "doas", "env", "command", "nice", "nohup", "time", "exec"})
+LEADS = frozenset({"sudo", "doas", "env", "command", "nice", "nohup", "time", "timeout", "exec", "rtk", "proxy", "xvfb-run",
+                   "do", "then", "else", "if", "while", "until", "!", "{"})   # stand before the program a command runs
+LEAD_VALUED = frozenset({"-u", "--unset"})   # env -u NAME, sudo -u USER
+OPENING = re.compile(r"^(?:[A-Za-z_]\w*=)?\$?\(+")   # «(», «$(» and «out=$(» before a command
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=.*", re.DOTALL)
+DURATION = re.compile(r"[\d.]+[smhd]?")
+SHELL_COMMAND = re.compile(r"-[a-z]*c")   # -c, -lc
 SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 RUNS_INPUT = SHELLS | {"source", ".", "eval", "ssh"}
 SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;"})
@@ -65,7 +71,7 @@ def _one_line(command: str) -> str:
     return "".join([*out, command[pos:]])
 
 
-def _tokens(command: str) -> list[str]:
+def shell_tokens(command: str) -> list[str]:
     command = _one_line(command)
     lex = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
     lex.whitespace_split = True
@@ -76,7 +82,7 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-def _commands(tokens: Sequence[str]) -> list[list[str]]:
+def commands_of(tokens: Sequence[str]) -> list[list[str]]:
     out: list[list[str]] = [[]]
     for t in tokens:
         if t in SEPARATORS:
@@ -84,6 +90,28 @@ def _commands(tokens: Sequence[str]) -> list[list[str]]:
         else:
             out[-1].append(t)
     return [c for c in out if c]
+
+
+def program_of(words: Sequence[str]) -> list[str]:
+    """The command from its program on: without assignments, wrappers with their options, shell words and brackets."""
+    out = list(words)
+    while out:
+        out[0] = OPENING.sub("", out[0])
+        first = out[0]
+        if first.startswith("-"):
+            out = out[2 if first in LEAD_VALUED else 1:]
+        elif not first or first.rsplit("/", 1)[-1] in LEADS or ASSIGNMENT.fullmatch(first) or DURATION.fullmatch(first):
+            out = out[1:]
+        else:
+            break
+    return [*out[:-1], out[-1].rstrip(")")] if out else out
+
+
+def shell_script(words: Sequence[str]) -> str | None:
+    """The text a «bash -c» runs, or None."""
+    if not words or words[0].rsplit("/", 1)[-1] not in SHELLS:
+        return None
+    return next((text for option, text in zip(words, words[1:]) if SHELL_COMMAND.fullmatch(option)), None)
 
 
 def _is_env(path: str, in_webapp: bool) -> bool:
@@ -101,7 +129,7 @@ def _is_webapp_dir(path: str, in_webapp: bool) -> bool:
 def refusal(command: str, cwd: str = "") -> str | None:
     """The reason to refuse, or None. Pure: reads only the command text and the folder it runs in."""
     in_webapp = bool(WEBAPP_DIR.search(cwd))
-    for cmd in _commands(_tokens(command)):
+    for cmd in commands_of(shell_tokens(command)):
         words: list[str] = []
         targets: list[str] = []
         i = 0
@@ -116,16 +144,15 @@ def refusal(command: str, cwd: str = "") -> str | None:
                 continue
             words.append(t)
             i += 1
-        while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0])
-                         or (words[0].startswith("-") and len(words) > 1)):
-            words.pop(0)
+        words = program_of(words)
+        targets = [t.rstrip(")") for t in targets]
         verb = words[0].rsplit("/", 1)[-1] if words else ""
         args = [w for w in words[1:] if not w.startswith("-")]
         if verb == "cd":
             in_webapp = bool(args) and bool(WEBAPP_DIR.search(args[0]))
             continue
-        if verb in SHELLS and "-c" in words and args:
-            inner = refusal(args[0], "webapp" if in_webapp else "")
+        if script := shell_script(words):
+            inner = refusal(script, "webapp" if in_webapp else "")
             if inner:
                 return inner
         if any(_is_env(t, in_webapp) for t in targets) and not (

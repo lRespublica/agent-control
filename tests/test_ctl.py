@@ -11,11 +11,12 @@ import pytest
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
+from forked import ctl_call  # noqa: E402
 from state_model import ParseError, empty_state, parse_state  # noqa: E402
 
 
 def run(tmp: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(HERE / "ctl.py"), *args], env=ctl_env(tmp), capture_output=True, text=True)
+    return ctl_call(args, ctl_env(tmp))
 
 
 def ctl_env(tmp: Path) -> dict[str, str]:

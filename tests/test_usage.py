@@ -12,6 +12,8 @@ import pytest
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
+from forked import ctl_call  # noqa: E402
+
 SID = "11111111-aaaa-bbbb-cccc-000000000001"
 
 
@@ -25,7 +27,7 @@ def env(tmp: Path, **extra: str) -> dict[str, str]:
 
 
 def ctl(tmp: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(HERE / "ctl.py"), *args], env=env(tmp, **extra), capture_output=True, text=True)
+    return ctl_call(args, env(tmp, **extra))
 
 
 def good(tmp: Path, *args: str, **extra: str) -> str:
