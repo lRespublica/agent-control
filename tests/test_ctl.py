@@ -1904,6 +1904,7 @@ def test_the_draw_passes_over_a_session_that_handed_its_work_in_and_waits_for_th
     ok(tmp_path, "wait", "alpha", "отчёт сдан", "--on", "owner:A-1", "--at", ago(5))
     ok(tmp_path, "wait", "beta", "отчёт сдан", "--on", "owner:A-1", "--at", ago(5))
     ok(tmp_path, "estimate", "beta", "--what", "Новая правка", "--minutes", "30")
+    ok(tmp_path, "task-done", "T-4", "--cut", "снята")                              # begun after the wait, though dropped since
     ok(tmp_path, "wait", "gamma", "отчёт сдан, пишет другое", "--on", "owner:A-1", "--at", ago(5), "--mode", "parallel")
     out = run(tmp_path, "round-draw").stdout
     assert "спросить: beta, gamma\n" in out and "ждут владельца: alpha\n" in out

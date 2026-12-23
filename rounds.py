@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence, Set
 from datetime import datetime, timedelta
 from typing import Final
 
+import timing
 from reconcile import GRACE, Heard, Sent
 from state_model import Cut, Draw, Finished, OnOwner, Rounds, Running, State, Waiting
 
@@ -41,8 +42,7 @@ def handed_in(st: State) -> list[str]:
     out: list[str] = []
     for s in st.sessions:
         since = [w.since for w in s.waits if isinstance(w.on, OnOwner) and w.mode == "blocked"]
-        begun = [t.phase.started for t in (st.timing.tasks if st.timing else ())
-                 if t.session == s.name and isinstance(t.phase, (Running, Finished))]
+        begun = [b for t in (st.timing.tasks if st.timing else ()) if t.session == s.name and (b := timing.start(t))]
         if since and not any(b >= max(since) for b in begun):
             out.append(s.name)
     return out
