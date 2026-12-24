@@ -2047,6 +2047,9 @@ def _rounds(v: object) -> Rounds:
                   if "draws" in d else ())
     if any(r.draw is not None and r.draw >= len(got.draws) for r in got.items):
         raise ParseError("rounds.items: круг по жребию, которого нет")
+    pairs = [(r.draw, s) for r in got.items if r.draw is not None for s in r.sessions]
+    if len(set(pairs)) != len(pairs):
+        raise ParseError("rounds.items: сессия записана в один жребий дважды")
     return got
 
 

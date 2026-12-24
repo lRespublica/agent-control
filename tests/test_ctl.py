@@ -1949,7 +1949,11 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
     for who in ("alpha", "gamma"):
         tell(tmp_path, who, "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
     ok(tmp_path, "round", "--sessions", "gamma", "alpha", "--questions", *qs2, *tail)
-    assert state(tmp_path)["rounds"]["items"][-1]["draw"] == 1
+    st = state(tmp_path)
+    assert st["rounds"]["items"][-1]["draw"] == 1
+    st["rounds"]["items"].append(st["rounds"]["items"][-1])
+    with pytest.raises(ParseError, match="дважды"):   # held by the state itself, not only by the command
+        parse_state(st)
     refused(tmp_path, "round", "--before-draw", "--sessions", "alpha", "--questions", "Q-1", *tail)    # no time given
     refused(tmp_path, "round", "--before-draw", "--at", ago(5), "--sessions", "alpha", "--questions", "Q-1", *tail)   # after the first draw
     ok(tmp_path, "round", "--before-draw", "--at", ago(90), "--sessions", "alpha", "--questions", "Q-1", *tail)

@@ -93,11 +93,16 @@ def render(r: Rounds) -> str:
     return "\n".join(out)
 
 
+def recorded(r: Rounds, d: Draw) -> set[str]:
+    """Sessions with a round that asked all the draw's questions, named in the draw or not."""
+    n = next(i for i, x in enumerate(r.draws) if x is d)
+    return {s for x in r.items if (x.draw == n if x.draw is not None else x.at >= d.at and set(d.questions) <= set(x.questions))
+            for s in x.sessions}
+
+
 def not_asked(r: Rounds, d: Draw) -> list[str]:
     """Sessions of the draw with neither a round that asked all its questions nor a skip."""
-    n = next(i for i, x in enumerate(r.draws) if x is d)
-    done = {s for x in r.items if (x.draw == n if x.draw is not None else x.at >= d.at and set(d.questions) <= set(x.questions))
-            for s in x.sessions}
+    done = recorded(r, d)
     return [s for s in d.sessions if s not in done and s not in {k for k, _ in d.skips}]
 
 

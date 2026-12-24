@@ -2616,10 +2616,15 @@ def rounds_raw(st: Raw) -> Raw:
     return cast(Raw, st.setdefault("rounds", {"items": []}))
 
 
-def open_draw(st: Raw) -> Raw:
-    rs = parse_state(st).rounds
-    if rs is None or not rs.draws:
+def drawn(s: State) -> state_model.Rounds:
+    """The rounds, refused while nothing was drawn."""
+    if s.rounds is None or not s.rounds.draws:
         raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
+    return s.rounds
+
+
+def open_draw(st: Raw) -> Raw:
+    rs = drawn(parse_state(st))
     if rounds.open_draw(rs) is None:
         raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw")
     return cast(list[Raw], rounds_raw(st)["draws"])[-1]
@@ -2685,7 +2690,8 @@ def c_round_skip(st: Raw, a: argparse.Namespace) -> None:
 
 
 def c_round(st: Raw, a: argparse.Namespace) -> None:
-    known = {q.id for q in parse_state(st).questions}
+    parsed = parse_state(st)
+    known = {q.id for q in parsed.questions}
     unknown = [q for q in a.questions if q not in known]
     if unknown:
         raise Refused(f"таких вопросов нет: {', '.join(unknown)}")
@@ -2695,11 +2701,9 @@ def c_round(st: Raw, a: argparse.Namespace) -> None:
             raise Refused("--before-draw: нужно --at раньше первого жребия; круги после него идут только по жребию")
         a.detail = "до жребия" + (f": {a.detail}" if a.detail else "")
     else:
-        if not draws:
-            raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
+        rs = drawn(parsed)
         d = draws[-1]   # open or closed, its sessions or others: whoever was asked its questions counts, once
-        have = {s for x in lst(rounds_raw(st), "items") if x.get("draw") == len(draws) - 1 for s in cast(list[str], x["sessions"])}
-        if twice := sorted(have & set(a.sessions)):
+        if twice := sorted(rounds.recorded(rs, rs.draws[-1]) & set(a.sessions)):
             raise Refused(f"{', '.join(twice)}: в последнем жребии уже записаны — новый: ctl.py round-draw")
         missing = [q for q in cast(list[str], d["questions"]) if q not in a.questions]
         if missing:   # all drawn questions are asked every time
