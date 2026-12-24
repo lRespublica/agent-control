@@ -1871,7 +1871,7 @@ def tell(tmp: Path, to: str, message: str) -> None:
     """The dispatcher's message to a session, as its own record keeps it."""
     from datetime import timezone
     ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    call = {"type": "tool_use", "id": f"toolu_{abs(hash(message))}", "name": "SendMessage", "input": {"to": to, "summary": "круг", "message": message}}
+    call = {"type": "tool_use", "id": f"toolu_{abs(hash((to, message)))}", "name": "SendMessage", "input": {"to": to, "summary": "круг", "message": message}}
     with (tmp / "log.jsonl").open("a") as f:
         f.write(json.dumps({"type": "assistant", "timestamp": ts, "message": {"content": [call]}}, ensure_ascii=False) + "\n")
 
@@ -1936,18 +1936,20 @@ def test_a_round_asks_all_three_drawn_questions_and_an_open_draw_does_not_hang(t
     tell(tmp_path, "alpha", "\n".join(texts) + "\nСлужебное: в 01:26 пропадала сеть.")
     ok(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)
     ok(tmp_path, "checked")
-    assert "закрыт" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)     # a closed lot takes no more rounds
+    assert "уже записаны" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs, *tail)   # once per lot
     assert "раньше" in refused(tmp_path, "round-draw", "--at", ago(50))   # dated before the round: that round would close it
     ok(tmp_path, "round-draw")
     assert "не причина" in refused(tmp_path, "round-skip", "alpha", "--why", "бережём Лимит")
     ok(tmp_path, "round-skip", "alpha", "--why", "сжимает историю")
     ok(tmp_path, "checked")
     qs2 = state(tmp_path)["rounds"]["draws"][-1]["questions"]
-    refused(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2[:2], *tail)        # late, but still all three
-    refused(tmp_path, "round", "--late", "--sessions", "gamma", "--questions", *qs2, *tail)           # was not skipped
-    assert "--late" in refused(tmp_path, "round", "--sessions", "alpha", "--questions", *qs2, *tail)  # 11 Dec: the way is named
-    tell(tmp_path, "alpha", "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
-    ok(tmp_path, "round", "--late", "--sessions", "alpha", "--questions", *qs2, *tail)
+    # 24 Dec: the lot is closed by a skip, yet the skipped session and one the lot never named were asked and answered
+    assert "нет вопросов из жребия" in refused(tmp_path, "round", "--sessions", "gamma", "--questions", *qs2[:2], *tail)
+    assert "сообщения ей после жребия нет" in refused(tmp_path, "round", "--sessions", "gamma", "--questions", *qs2, *tail)
+    for who in ("alpha", "gamma"):
+        tell(tmp_path, who, "\n".join(state(tmp_path)["rounds"]["draws"][-1]["texts"]))
+    ok(tmp_path, "round", "--sessions", "gamma", "alpha", "--questions", *qs2, *tail)
+    assert state(tmp_path)["rounds"]["items"][-1]["draw"] == 1
     refused(tmp_path, "round", "--before-draw", "--sessions", "alpha", "--questions", "Q-1", *tail)    # no time given
     refused(tmp_path, "round", "--before-draw", "--at", ago(5), "--sessions", "alpha", "--questions", "Q-1", *tail)   # after the first draw
     ok(tmp_path, "round", "--before-draw", "--at", ago(90), "--sessions", "alpha", "--questions", "Q-1", *tail)

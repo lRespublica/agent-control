@@ -2621,10 +2621,7 @@ def open_draw(st: Raw) -> Raw:
     if rs is None or not rs.draws:
         raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
     if rounds.open_draw(rs) is None:
-        skipped = [k for k, _ in rs.draws[-1].skips]
-        raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw"
-                      + (f"; ответ пропущенной ({', '.join(skipped)}) записывается в него: ctl.py round --late --sessions …"
-                         if skipped else ""))
+        raise Refused("последний жребий закрыт: все его сессии спрошены или пропущены — новый: ctl.py round-draw")
     return cast(list[Raw], rounds_raw(st)["draws"])[-1]
 
 
@@ -2698,15 +2695,12 @@ def c_round(st: Raw, a: argparse.Namespace) -> None:
             raise Refused("--before-draw: нужно --at раньше первого жребия; круги после него идут только по жребию")
         a.detail = "до жребия" + (f": {a.detail}" if a.detail else "")
     else:
-        if a.late:      # a session skipped in the last draw answered after it closed
-            if not draws:
-                raise Refused("жребия не было: ctl.py round-draw")
-            d = draws[-1]
-            skipped = {cast(str, k["session"]) for k in cast(list[Raw], d["skips"])}
-            if not set(a.sessions) <= skipped:
-                raise Refused(f"--late: только для пропущенных в последнем жребии ({', '.join(sorted(skipped)) or 'таких нет'})")
-        else:
-            d = open_draw(st)
+        if not draws:
+            raise Refused("жребия не было: вопросы круга тянет инструмент — ctl.py round-draw")
+        d = draws[-1]   # open or closed, its sessions or others: whoever was asked its questions counts, once
+        have = {s for x in lst(rounds_raw(st), "items") if x.get("draw") == len(draws) - 1 for s in cast(list[str], x["sessions"])}
+        if twice := sorted(have & set(a.sessions)):
+            raise Refused(f"{', '.join(twice)}: в последнем жребии уже записаны — новый: ctl.py round-draw")
         missing = [q for q in cast(list[str], d["questions"]) if q not in a.questions]
         if missing:   # all drawn questions are asked every time
             raise Refused(f"в круге нет вопросов из жребия: {', '.join(missing)} — задаются все выпавшие, свой набор не принимается")
@@ -4394,9 +4388,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--actions", type=int, required=True)
     s.add_argument("--empty", type=int, required=True)
     s.add_argument("--cost", required=True, help="цена: сообщения, минуты сессии")
-    g = s.add_mutually_exclusive_group()
-    g.add_argument("--late", action="store_true", help="ответ сессии, пропущенной в последнем жребии (round-skip), пришёл позже")
-    g.add_argument("--before-draw", action="store_true", help="круг, заданный вручную до первого жребия: только с --at раньше него")
+    s.add_argument("--before-draw", action="store_true", help="круг, заданный вручную до первого жребия: только с --at раньше него")
     s.add_argument("--detail")
     s = cmd("round-act", "действие по находке круга: решение, задача или отложенное, или почему его нет")
     s.add_argument("q", metavar="Q-N")
