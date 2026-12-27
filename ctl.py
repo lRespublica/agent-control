@@ -3105,9 +3105,10 @@ def day_numbers(st: State, start: datetime) -> dict[str, object]:
     sent = [(x.at, x.to) for x in reconcile.parse_record(lines, start) if x.at < end]
     replies = measure.answer_minutes([(m.at, m.who) for m in marks if m.proto in ("decision", "stop", "stand")], sent)
     steps = [s_ for t in (tm.tasks if tm else ()) for s_ in t.steps if s_.done is not None and start <= s_.done < end]
-    pts = [(datetime.fromisoformat(str(r["at"])), c["pct"]) for r in usage.records("sample")
-           if start <= datetime.fromisoformat(str(r["at"])) < end
-           for c in cast(list[Raw], r.get("counters") or []) if c.get("window") == usage.window("all models")]
+    in_day = [r for r in usage.records("sample") if start <= datetime.fromisoformat(str(r["at"])) < end]
+    base_win = usage.primary_window(in_day)
+    pts = [(datetime.fromisoformat(str(r["at"])), c["pct"]) for r in in_day
+           for c in cast(list[Raw], r.get("counters") or []) if c.get("window") == base_win]
     return {"start": start, "end": end, "wakes": wakes, "disp": disp, "marks": marks, "replies": replies,
             "steps": len(steps), "milestones": sum(start <= m.at < end for m in st.milestones),
             "growth": measure.growth(cast(list[tuple[datetime, int]], pts))}
@@ -3277,7 +3278,7 @@ def usage_report(st: State, hours: int) -> str:
         out.append(f"  {r['id']} {r['session']}: {r['estimate_min']} / {cast(Raw, r['declared'])['minutes']} / "
                    f"{m.get('work_min')}+{m.get('wait_min')}+{m.get('idle_min')}; {w:.2f} млн; привязка: {r['binding']}")
     samples = usage.records("sample")
-    speed = usage.pct_per_hour(usage.records("sample"), usage.window("all models"))
+    speed = usage.pct_per_hour(samples, usage.primary_window(samples))
     out += ["", "Скорость общего счётчика между двумя последними замерами, где он вырос: "
             + (f"{speed} % в час" if speed is not None else "замеров мало")]
     out += ["", "Цена одного процента между соседними замерами (вес, млн; только где счётчик вырос):"]
@@ -4518,15 +4519,17 @@ def main(argv: list[str]) -> int:
     a = parser().parse_args(argv)
     if a.cmd == "setting":   # neither reads the state: a watcher asks every few minutes and needs no lock
         return print_setting(a.key)
-    if a.cmd == "usage-now":   # first line: the cap's counter alone, for watchers; then both, named
+    if a.cmd == "usage-now":   # first line: the cap's counter alone, for watchers; then all read counters, named
         cs = usage.read_counter()
+        cap_win = usage.window(SETTINGS.limit_counter)
         cap_pct, all_pct = usage.week_pct(cs, SETTINGS.limit_counter), usage.week_pct(cs, "all models")
         if cap_pct is None:
-            print(f"счётчик не ответил или в нём нет «{usage.window(SETTINGS.limit_counter)}»", file=sys.stderr)
+            print(f"счётчик не ответил или в нём нет «{cap_win}»", file=sys.stderr)
             return 2
+        others = [f"{c['window']}: {c['pct']} %" for c in cs if c["window"] != cap_win]
+        tail = f"все модели: {all_pct} %" if all_pct is not None else ("; ".join(others) if others else "все модели: нет")
         print(cap_pct)
-        print(f"предел считается по {usage.window(SETTINGS.limit_counter)}: {cap_pct} %; все модели: "
-              + (f"{all_pct} %" if all_pct is not None else "нет"))
+        print(f"предел считается по {cap_win}: {cap_pct} %; {tail}")
         return 0
     STATE.parent.mkdir(parents=True, exist_ok=True)
     pre = load() if a.cmd in READ_ONLY or (a.cmd == "board" and not a.read) else None
@@ -4631,8 +4634,8 @@ def main(argv: list[str]) -> int:
                     return 0
                 if a.cmd == "usage-sample":
                     if a.counter:   # a point entered after the fact: «window=pct», the spend still comes from the logs
-                        counters: list[dict[str, object]] = [{"window": c.split("=")[0], "pct": int(c.split("=")[1]), "resets": ""}
-                                                             for c in a.counter]
+                        counters: list[usage.CounterEntry] = [{"window": c.split("=")[0], "pct": int(c.split("=")[1]), "resets": ""}
+                                                              for c in a.counter]
                         source = "entered by hand"
                     else:
                         counters, source = usage.read_counter(), "counter"

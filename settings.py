@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Final, Literal, get_args
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -40,19 +40,22 @@ _PATHS: dict[str, tuple[str, str | None]] = {
     "vm_tool": ("CONTROL_VM_TOOL", None),
     "compacted_at": ("CONTROL_COMPACTED_AT", None),
 }
+DEFAULT_USAGE_CMD: Final = 'claude -p "/usage" --output-format json'
+
 _TEXTS: dict[str, tuple[str, str]] = {
     "dispatcher_name": ("CONTROL_DISPATCHER_NAME", "dispatcher"),
     "session_prefix": ("CONTROL_SESSION_PREFIX", ""),
     "gh": ("CONTROL_GH", "gh"),
     "pr_watch": ("CONTROL_PR_WATCH", "tooling/scripts/pr_watch.py"),
     "junit_prefix": ("CONTROL_JUNIT_PREFIX", "test-results-"),
+    "usage_cmd": ("CONTROL_USAGE_CMD", DEFAULT_USAGE_CMD),
 }
 _OPTIONAL_TEXTS: dict[str, str] = {"publish_url": "CONTROL_PUBLISH_URL", "key_budget_cmd": "CONTROL_KEY_BUDGET_CMD"}
 _LISTS = {"stand_vms", "gated"}
 _INTS: dict[str, str] = {"limit_cap": "CONTROL_LIMIT_CAP"}   # optional whole percents, 1..100
 _TABLES = {"features", "model_factors"}
-LimitCounter = Literal["Fable", "all models"]
-LIMIT_COUNTERS: tuple[LimitCounter, ...] = get_args(LimitCounter)   # the «Current week (…)» line the cap is compared with
+LimitCounter = Literal["Fable", "all models", "Gemini Models", "Claude and GPT models"]
+LIMIT_COUNTERS: Final[tuple[LimitCounter, ...]] = get_args(LimitCounter)   # the weekly counter the cap is compared with
 _CHOICES: dict[str, tuple[str, LimitCounter]] = {"limit_counter": ("CONTROL_LIMIT_COUNTER", "all models")}   # key → (env, default)
 
 
@@ -78,6 +81,7 @@ class Settings:
     gh: str
     pr_watch: str
     junit_prefix: str             # CI artifacts holding JUnit results start with this
+    usage_cmd: str                # shell command printing the usage counter (Claude Code /usage or agy usage --json)
     publish_url: str | None       # where the hourly round publishes the page copy; None: it only exports
     key_budget_cmd: str | None    # shell command printing the model provider's key reply (JSON); the key stays out of this tool
     stand_vms: frozenset[str]     # the shared test machines: what «stand_free» waits for
@@ -150,7 +154,7 @@ def parse(raw: dict[str, object], env: dict[str, str]) -> Settings:
                     digest=path("digest"), chronicle=path("chronicle"), evidence_dir=path("evidence_dir"), dispatcher_log=paths["dispatcher_log"],
                     product_repo=paths["product_repo"], memory_index=paths["memory_index"], vm_tool=paths["vm_tool"], compacted_at=paths["compacted_at"],
                     dispatcher_name=word("dispatcher_name"), session_prefix=word("session_prefix"), gh=word("gh"),
-                    pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"),
+                    pr_watch=word("pr_watch"), junit_prefix=word("junit_prefix"), usage_cmd=word("usage_cmd"),
                     publish_url=text("publish_url", _OPTIONAL_TEXTS["publish_url"]),
                     key_budget_cmd=text("key_budget_cmd", _OPTIONAL_TEXTS["key_budget_cmd"]), stand_vms=frozenset(names("stand_vms")), features=MappingProxyType(features),
                     gated=frozenset(names("gated")), model_factors=MappingProxyType({str(k): float(v) for k, v in mf.items()}),

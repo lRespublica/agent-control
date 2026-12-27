@@ -5,6 +5,7 @@ A long collection: raw samples and per-task rows go to an append-only log, so th
 
 from __future__ import annotations
 
+from records import Json
 from settings import S as SETTINGS, LimitCounter
 import json
 import os
@@ -14,10 +15,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Final, TypedDict
 
 PROJECTS = Path(os.environ.get("CONTROL_PROJECTS", Path.home() / ".claude/projects"))
 LOG = SETTINGS.usage_log
-COUNTER_CMD = os.environ.get("CONTROL_USAGE_CMD", 'claude -p "/usage" --output-format json')
+COUNTER_CMD: Final = SETTINGS.usage_cmd
 
 # ASSUMPTION: how the kinds of tokens are added up. Taken from API prices (input 1); the counter's real weights are not
 # known. Raw counts are always stored beside any weighted number.
@@ -26,15 +28,37 @@ KINDS = tuple(WEIGHTS)
 # How much faster a model spends the common weekly limit than the baseline, from settings; a measurement, not a truth.
 # Not a truth: recount with `ctl.py usage-factor`. A model not listed counts 1.
 MODEL_FACTOR: Mapping[str, float] = SETTINGS.model_factors
+
+
+class CounterEntry(TypedDict):
+    window: str
+    pct: int
+    resets: str
+
+
+def _week_window(name: str) -> str:
+    return f"week ({name})"
+
+
 def window(counter: LimitCounter) -> str:
-    """The counter's own line name: «Current week (Fable)» is read as «week (Fable)»."""
-    return f"week ({counter})"
+    """The counter's own weekly line name: e.g. «week (Fable)», «week (all models)», «week (Gemini Models)»."""
+    return _week_window(counter)
 
 
 def week_pct(counters: Sequence[Mapping[str, object]], counter: LimitCounter) -> int | None:
     """The weekly percent of one counter from the counter's lines or a sample; None when it is not there."""
     pct = next((c.get("pct") for c in counters if c.get("window") == window(counter)), None)
-    return pct if isinstance(pct, int) else None
+    return pct if isinstance(pct, int) and not isinstance(pct, bool) else None
+
+
+def primary_window(samples: Iterable[Mapping[str, object]], counter: LimitCounter = SETTINGS.limit_counter) -> str:
+    """The common weekly window when samples carry «week (all models)», else the configured limit_counter's window."""
+    common = window("all models")
+    for s in samples:
+        cs = s.get("counters")
+        if isinstance(cs, list) and any(isinstance(c, dict) and c.get("window") == common for c in cs):
+            return common
+    return window(counter)
 FABLE_SHARE = 0.5   # the plan's own Fable weekly limit is half the common one
 WORK = timedelta(minutes=5)    # 98.6 % of pauses between a session's answers are shorter
 IDLE = timedelta(minutes=60)   # the cache lives an hour: a longer pause is a cold wake-up
@@ -219,19 +243,117 @@ def bands(times: Sequence[datetime]) -> tuple[float, float, float]:
 _COUNTER = re.compile(r"Current ([^:\n]+): (\d+)% used(?: · resets ([^\n]+))?")
 
 
-def parse_counter(text: str) -> list[dict[str, object]]:
-    """Every «Current <window>: N% used · resets …» line the counter prints, whatever windows it has today."""
-    return [{"window": m.group(1).strip(), "pct": int(m.group(2)), "resets": (m.group(3) or "").strip()}
-            for m in _COUNTER.finditer(text)]
+def _counter_entry(window_name: str, pct: int, resets: str = "") -> CounterEntry | None:
+    name = window_name.strip()
+    if not name or isinstance(pct, bool) or not (0 <= pct <= 100):
+        return None
+    return {"window": name, "pct": pct, "resets": resets.strip()}
 
 
-def read_counter() -> list[dict[str, object]]:
-    r = subprocess.run(COUNTER_CMD, shell=True, capture_output=True, text=True, timeout=90, cwd=os.environ.get("TMPDIR", "/tmp"))
+def used_pct_from_remaining(remaining_fraction: float) -> int | None:
+    """Convert agy's remaining quota fraction in [0.0, 1.0] into whole used percent in 0..100."""
+    if isinstance(remaining_fraction, bool):
+        return None
+    rf = float(remaining_fraction)
+    if not (0.0 <= rf <= 1.0):
+        return None
+    return round((1.0 - rf) * 100)
+
+
+def _agy_window(bucket_window: str, group_name: str) -> str:
+    w = bucket_window.strip()
+    return _week_window(group_name) if w == "weekly" else f"{w} ({group_name})"
+
+
+def _parse_agy_counters(doc: Mapping[str, Json]) -> list[CounterEntry]:
+    status = doc.get("status")
+    if status is not None and status != "SUCCESS":
+        return []
+    cmd = doc.get("command")
+    if not isinstance(cmd, dict):
+        return []
+    cmd_name = cmd.get("name")
+    if cmd_name is not None and cmd_name != "usage":
+        return []
+    data = cmd.get("data")
+    if not isinstance(data, dict):
+        return []
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        return []
+    out: list[CounterEntry] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            return []
+        gname = group.get("name")
+        buckets = group.get("buckets")
+        if not isinstance(gname, str) or not gname.strip() or not isinstance(buckets, list):
+            return []
+        clean_group = gname.strip()
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                return []
+            bwin = bucket.get("window")
+            rf = bucket.get("remaining_fraction")
+            reset_raw = bucket.get("reset_time")
+            if not isinstance(bwin, str) or not bwin.strip() or not isinstance(rf, (int, float)):
+                return []
+            pct = used_pct_from_remaining(rf)
+            if pct is None or (reset_raw is not None and not isinstance(reset_raw, str)):
+                return []
+            entry = _counter_entry(_agy_window(bwin, clean_group), pct, reset_raw or "")
+            if entry is None:
+                return []
+            out.append(entry)
+    return out
+
+
+def _parse_text_counters(text: str) -> list[CounterEntry]:
+    out: list[CounterEntry] = []
+    for m in _COUNTER.finditer(text):
+        entry = _counter_entry(m.group(1), int(m.group(2)), m.group(3) or "")
+        if entry is not None:
+            out.append(entry)
+    return out
+
+
+def parse_counter(text: str) -> list[CounterEntry]:
+    """Parse counter readings from agy JSON, Claude Code JSON («result»), or plain «Current <window>: N% used» lines."""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            doc: Json = json.loads(stripped)
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            if isinstance(doc.get("command"), dict):
+                return _parse_agy_counters(doc)
+            result = doc.get("result")
+            if isinstance(result, str):
+                return _parse_text_counters(result)
+            return []
+    return _parse_text_counters(text)
+
+
+def _env_with_local_bin(env: Mapping[str, str], local_bin: Path) -> dict[str, str]:
+    cur = env.get("PATH", "")
+    entry = str(local_bin)
+    parts = cur.split(os.pathsep) if cur else []
+    if entry in parts:
+        return dict(env)
+    return {**env, "PATH": os.pathsep.join([entry, *parts]) if parts else entry}
+
+
+def read_counter(cmd: str = COUNTER_CMD) -> list[CounterEntry]:
+    run_env = _env_with_local_bin(os.environ, Path.home() / ".local" / "bin")
     try:
-        text = str(json.loads(r.stdout)["result"])
-    except (json.JSONDecodeError, KeyError, TypeError):
-        text = r.stdout
-    return parse_counter(text)
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=90,
+                           cwd=os.environ.get("TMPDIR", "/tmp"), env=run_env, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    return parse_counter(r.stdout)
 
 
 def append(record: Mapping[str, object]) -> None:

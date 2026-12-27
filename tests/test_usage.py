@@ -154,3 +154,133 @@ def test_a_token_is_priced_by_its_model_and_the_factor_is_recounted_from_samples
     assert [iv.end.hour for iv in ivs] == [11, 12]
     assert usage.measure_factor(ivs) == (1.0, 1)
     assert usage.measure_factor(ivs[1:]) is None
+
+
+def agy_payload(gemini_weekly_rem: object = 0.879123, gemini_5h_rem: object = 0.495515,
+                third_party_weekly_rem: object = 1, third_party_5h_rem: object = 0,
+                status: str = "SUCCESS") -> str:
+    return json.dumps({
+        "conversation_id": "",
+        "status": status,
+        "response": "Gemini Models\tWeekly Limit Remaining\t88%\t2027-01-03T17:46:48Z\n",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                             "remaining_fraction": gemini_weekly_rem, "reset_time": "2027-01-03T17:46:48Z"},
+                            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                             "remaining_fraction": gemini_5h_rem, "reset_time": "2026-12-27T22:46:48Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                             "remaining_fraction": third_party_weekly_rem},
+                            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                             "remaining_fraction": third_party_5h_rem},
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+
+
+def test_agy_json_converts_remaining_fraction_into_used_percent_and_fails_closed() -> None:
+    import usage
+    assert usage.used_pct_from_remaining(1) == 0
+    assert usage.used_pct_from_remaining(1.0) == 0
+    assert usage.used_pct_from_remaining(0) == 100
+    assert usage.used_pct_from_remaining(0.0) == 100
+    assert usage.used_pct_from_remaining(0.8) == 20
+    assert usage.used_pct_from_remaining(0.879123) == 12   # 87.9% remaining is 12% used, never 88%
+    for invalid in (True, False, -0.01, 1.01, float("nan"), float("inf"), float("-inf")):
+        assert usage.used_pct_from_remaining(invalid) is None
+
+    parsed = usage.parse_counter(agy_payload())
+    assert parsed == [
+        {"window": "week (Gemini Models)", "pct": 12, "resets": "2027-01-03T17:46:48Z"},
+        {"window": "5h (Gemini Models)", "pct": 50, "resets": "2026-12-27T22:46:48Z"},
+        {"window": "week (Claude and GPT models)", "pct": 0, "resets": ""},
+        {"window": "5h (Claude and GPT models)", "pct": 100, "resets": ""},
+    ]
+    assert usage.week_pct(parsed, "Gemini Models") == 12
+    assert usage.week_pct(parsed, "Claude and GPT models") == 0
+    assert usage.primary_window([{"counters": parsed}], "Gemini Models") == "week (Gemini Models)"
+    assert usage.primary_window([{"counters": [{"window": "week (all models)", "pct": 40}]}], "Fable") == "week (all models)"
+    local_bin = Path("/opt/user-bin")
+    assert usage._env_with_local_bin({"PATH": "/usr/bin:/bin"}, local_bin)["PATH"] == "/opt/user-bin:/usr/bin:/bin"
+    assert usage._env_with_local_bin({"PATH": "/opt/user-bin:/usr/bin"}, local_bin)["PATH"] == "/opt/user-bin:/usr/bin"
+
+    for broken in (
+        agy_payload(status="ERROR"),
+        agy_payload(gemini_weekly_rem=1.2),
+        agy_payload(gemini_weekly_rem=-0.1),
+        agy_payload(gemini_weekly_rem=True),
+        agy_payload(gemini_weekly_rem="0.88"),
+        '{"status": "SUCCESS", "command": {"name": "other", "data": {"groups": []}}}',
+    ):
+        assert usage.parse_counter(broken) == []
+
+
+def test_settings_usage_cmd_and_agy_limit_counters() -> None:
+    import settings
+    default = settings.parse({}, {})
+    assert default.usage_cmd == settings.DEFAULT_USAGE_CMD and default.limit_counter == "all models"
+    configured = settings.parse(
+        {"usage_cmd": "agy usage --json", "limit_cap": 20, "limit_counter": "Gemini Models"},
+        {},
+    )
+    assert (configured.usage_cmd, configured.limit_cap, configured.limit_counter) == ("agy usage --json", 20, "Gemini Models")
+    overridden = settings.parse(
+        {"usage_cmd": "agy usage --json", "limit_counter": "Claude and GPT models"},
+        {"CONTROL_USAGE_CMD": "cat /tmp/u.json"},
+    )
+    assert overridden.usage_cmd == "cat /tmp/u.json" and overridden.limit_counter == "Claude and GPT models"
+    for bad in ({"usage_cmd": ""}, {"usage_cmd": 7}, {"limit_counter": "gemini"}):
+        with pytest.raises(settings.SettingsError):
+            settings.parse(bad, {})
+
+
+def test_usage_now_usage_sample_and_limit_watch_with_agy_settings(tmp_path: Path) -> None:
+    agy_file = tmp_path / "agy.json"
+    agy_file.write_text(agy_payload(gemini_weekly_rem=0.879123, third_party_weekly_rem=0.75), encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "settings.toml").write_text(
+        f'usage_cmd = "cat {agy_file}"\nlimit_cap = 20\nlimit_counter = "Gemini Models"\n',
+        encoding="utf-8",
+    )
+    base_env = {k: v for k, v in env(tmp_path, CONTROL_HOME=str(home)).items() if k != "CONTROL_USAGE_CMD"}
+
+    r_now = ctl_call(("usage-now",), base_env)
+    assert r_now.returncode == 0, r_now.stderr
+    lines = r_now.stdout.splitlines()
+    assert lines[0] == "12"   # 12% used, never 88% remaining
+    assert lines[1] == (
+        "предел считается по week (Gemini Models): 12 %; "
+        "5h (Gemini Models): 50 %; week (Claude and GPT models): 25 %; 5h (Claude and GPT models): 100 %"
+    )
+
+    r_sample = ctl_call(("usage-sample",), base_env)
+    assert r_sample.returncode == 0, r_sample.stderr
+    assert "week (Gemini Models): 12 %" in r_sample.stdout
+    assert [c["pct"] for c in log_rows(tmp_path, "sample")[0]["counters"]] == [12, 50, 25, 100]
+
+    watcher = HERE / "watchers" / "limit-watch.sh"
+    below = subprocess.run(["sh", str(watcher), "--status"], capture_output=True, text=True, env=base_env, check=False)
+    assert below.returncode == 0 and below.stdout.splitlines()[0] == "OK: 12% used < 20% threshold"
+
+    above = subprocess.run(
+        ["sh", str(watcher), "--once"],
+        capture_output=True,
+        text=True,
+        env={**base_env, "CONTROL_LIMIT_COUNTER": "Claude and GPT models"},
+        check=False,
+    )
+    assert above.returncode == 0 and above.stdout.splitlines()[0] == "WEEKLY LIMIT 25% (threshold 20%)"
