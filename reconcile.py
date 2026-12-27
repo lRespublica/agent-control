@@ -27,20 +27,64 @@ class Sent:
         return f"{self.summary} {self.text}"
 
 
+_LEADING_MENTIONS = re.compile(r"^\s*((?:@[a-z0-9][a-z0-9_-]*\s+)+)")
+_MENTION = re.compile(r"@([a-z0-9][a-z0-9_-]*)")
+_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+
+
+def _agy_mentions(text: str) -> tuple[list[str], str]:
+    """Leading @mentions (excluding coordinator) and the remaining body."""
+    m = _LEADING_MENTIONS.match(text)
+    if not m:
+        return [], text
+    seen: list[str] = []
+    for name in _MENTION.findall(m.group(1)):
+        if name != "coordinator" and name not in seen:
+            seen.append(name)
+    return seen, text[m.end():]
+
+
+def _first_line(text: str, limit: int = 120) -> str:
+    return " ".join(text.strip().split("\n", 1)[0].split())[:limit]
+
+
 def _sent(r: dict[str, Any]) -> list[Sent]:
-    """The SendMessage calls in one record entry."""
-    if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
-        return []
-    at = _at(r)
-    out: list[Sent] = []
-    for b in (r.get("message") or {}).get("content") or []:
-        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
-            inp = b.get("input") or {}
-            if not inp.get("to"):
-                continue   # sent to nobody
-            out.append(Sent(str(b.get("id")), at, str(inp.get("to", "")), str(inp.get("summary") or ""),
-                            str(inp.get("message") or "")))
-    return out
+    """The SendMessage (Claude Code) or post_message/send_message (Antigravity) calls in one record entry."""
+    if r.get("type") == "assistant" and isinstance(r.get("timestamp"), str):
+        at = _at(r)
+        out: list[Sent] = []
+        for b in (r.get("message") or {}).get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
+                inp = b.get("input") or {}
+                if not inp.get("to"):
+                    continue   # sent to nobody
+                out.append(Sent(str(b.get("id")), at, str(inp.get("to", "")), str(inp.get("summary") or ""),
+                                str(inp.get("message") or "")))
+        return out
+    if r.get("type") == "PLANNER_RESPONSE" and isinstance(r.get("created_at"), str):
+        at = _at(r)
+        base_id = str(r.get("response_id") or r.get("step_index") or "agy")
+        out = []
+        for idx, tc in enumerate(r.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            name = tc.get("name")
+            raw_args = tc.get("args")
+            args: dict[str, Any] = cast(dict[str, Any], raw_args) if isinstance(raw_args, dict) else {}
+            call_id = str(tc.get("id") or f"{base_id}:{idx}")
+            if name == "post_message":
+                text = str(args.get("text") or "")
+                targets, rest = _agy_mentions(text)
+                summary = _first_line(rest or text)
+                for to in targets:
+                    out.append(Sent(f"{call_id}:{to}", at, to, summary, text))
+            elif name == "send_message":
+                to = str(args.get("Recipient") or args.get("to") or "").strip()
+                msg = str(args.get("Message") or args.get("message") or "")
+                if to:
+                    out.append(Sent(call_id, at, to, _first_line(msg), msg))
+        return out
+    return []
 
 
 def sent_since(found: Sequence[Sent], since: datetime) -> list[Sent]:
@@ -98,23 +142,35 @@ def _text(content: object) -> str | None:
 
 
 def _said(r: dict[str, Any]) -> Said | None:
-    """The owner's typed words in one record entry, if it is one of the three shapes; no reminders, peers, schedules."""
-    if not isinstance(r.get("timestamp"), str):
-        return None
-    origin, att = r.get("origin"), r.get("attachment")
-    if r.get("type") == "user" and isinstance(origin, dict) and origin.get("kind") == "human" \
-            and not r.get("isMeta") and not r.get("isCompactSummary"):
-        uid, text = str(r.get("uuid")), _text((r.get("message") or {}).get("content"))
-    elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
-            and isinstance(att.get("origin"), dict) and att["origin"].get("kind") == "human":
-        uid, text = str(att.get("source_uuid") or r.get("uuid")), att.get("prompt")
-        text = text if isinstance(text, str) else None
-    elif r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and isinstance(r.get("content"), str):
-        uid, text = f"q-{r['timestamp']}", r["content"]
-        if text.lstrip().casefold().startswith(NOT_TYPED):
+    """The owner's typed words in one record entry, if it is one of the supported shapes; no reminders, peers, schedules."""
+    if r.get("type") == "USER_INPUT" and r.get("source") == "USER_EXPLICIT" and isinstance(r.get("created_at"), str):
+        raw = r.get("content")
+        if not isinstance(raw, str):
             return None
-    else:
+        m = _USER_REQ.search(raw)
+        inner = m.group(1) if m else raw
+        if inner.lstrip().startswith("/"):
+            return None
+        text: str | None = inner
+        uid = f"agy-user-{r.get('step_index', r['created_at'])}"
+    elif not isinstance(r.get("timestamp"), str):
         return None
+    else:
+        origin, att = r.get("origin"), r.get("attachment")
+        if r.get("type") == "user" and isinstance(origin, dict) and origin.get("kind") == "human" \
+                and not r.get("isMeta") and not r.get("isCompactSummary"):
+            uid, text = str(r.get("uuid")), _text((r.get("message") or {}).get("content"))
+        elif r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command" \
+                and isinstance(att.get("origin"), dict) and att["origin"].get("kind") == "human":
+            uid, text = str(att.get("source_uuid") or r.get("uuid")), att.get("prompt")
+            text = text if isinstance(text, str) else None
+        elif r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and isinstance(r.get("content"), str):
+            q_text = str(r["content"])
+            uid, text = f"q-{r['timestamp']}", q_text
+            if q_text.lstrip().casefold().startswith(NOT_TYPED):
+                return None
+        else:
+            return None
     if text is None or not text.strip() or "<cross-session-message" in text \
             or text.lstrip().casefold().startswith(SCHEDULED):
         return None
@@ -182,6 +238,46 @@ def term(body: str) -> str:
 _PEER_TAG = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\s*(.*)', re.S)
 
 
+def _heard_board(r: dict[str, Any]) -> list[Heard]:
+    """Worker posts returned in a read_board / swarm_wait GENERIC entry of an Antigravity transcript."""
+    if r.get("type") != "GENERIC" or not isinstance(r.get("created_at"), str):
+        return []
+    content = r.get("content")
+    if not isinstance(content, str) or '"messages"' not in content:
+        return []
+    pos = content.find('{"messages"')
+    if pos < 0:
+        return []
+    try:
+        payload = json.loads(content[pos:])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return []
+    fallback_at = _at(r)
+    out: list[Heard] = []
+    for m in payload["messages"]:
+        if not isinstance(m, dict):
+            continue
+        who = m.get("agent")
+        if not isinstance(who, str) or not who or who == "coordinator":
+            continue
+        body = str(m.get("text") or "")
+        seq = m.get("seq")
+        mid = f"board-{seq}" if isinstance(seq, int) else f"board-{r.get('step_index', 0)}-{who}"
+        t_raw = m.get("time")
+        msg_at = fallback_at
+        if isinstance(t_raw, str) and t_raw:
+            try:
+                parsed = datetime.fromisoformat(t_raw.replace("Z", "+00:00"))
+                msg_at = parsed if parsed.tzinfo else parsed.astimezone()
+            except ValueError:
+                msg_at = fallback_at
+        out.append(Heard(mid, msg_at, who, " ".join(body.split())[:HEAD],
+                         " ".join(body.strip().split("\n", 1)[0].split()), term(body)))
+    return out
+
+
 def _heard(r: dict[str, Any]) -> Heard | None:
     """A message another session sent the dispatcher, in either shape: a peer turn or a queued_command attachment."""
     if not isinstance(r.get("timestamp"), str):
@@ -222,6 +318,10 @@ NOT_HIS: Final = ("Another Claude session sent a message", "<task-notification>"
 
 def _turn(r: dict[str, Any]) -> Turn | None:
     """Who starts a turn with this record entry; None: it starts none."""
+    if r.get("type") == "USER_INPUT":
+        return "his" if r.get("source") == "USER_EXPLICIT" else "other"
+    if r.get("type") == "SYSTEM_MESSAGE":
+        return "other"
     text = (r.get("message") or {}).get("content")
     if r.get("type") != "user" or not isinstance(text, str):
         return None
@@ -243,6 +343,14 @@ SPOKE_HEAD = 160
 
 
 def _spoke(r: dict[str, Any], turn: Turn) -> list[Spoke]:
+    if r.get("type") == "PLANNER_RESPONSE" and isinstance(r.get("created_at"), str):
+        if r.get("tool_calls"):
+            return []
+        text = str(r.get("content") or "").strip()
+        if not text:
+            return []
+        uid = str(r.get("response_id") or f"agy-resp-{r.get('step_index', r['created_at'])}")
+        return [Spoke(uid, _at(r), " ".join(text.split())[:SPOKE_HEAD], len(text), len(text.splitlines()), turn)]
     if r.get("type") != "assistant" or not isinstance(r.get("timestamp"), str):
         return []
     m = r.get("message") or {}
@@ -298,7 +406,8 @@ class Found:
 
 
 def _at(r: dict[str, Any]) -> datetime:
-    return datetime.fromisoformat(str(r["timestamp"]).replace("Z", "+00:00"))
+    raw = r.get("timestamp") if isinstance(r.get("timestamp"), str) else r.get("created_at")
+    return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
 
 
 def scan(lines: Iterable[str], turn: Turn = "his") -> Found:
@@ -309,12 +418,15 @@ def scan(lines: Iterable[str], turn: Turn = "his") -> Found:
     spoke: list[Spoke] = []
     compacts: list[datetime] = []
     for line in lines:
-        s_, o_, h_ = '"SendMessage"' in line, '"human"' in line or '"enqueue"' in line, \
-            '"peer"' in line or "queued_command" in line
-        p_ = '"end_turn"' in line or '"PushNotification"' in line
-        c_ = '"isCompactSummary"' in line
-        u_ = ('"type":"user"' in line or '"type": "user"' in line) and '"tool_result"' not in line
-        if not (s_ or o_ or h_ or p_ or c_ or u_):
+        s_ = '"SendMessage"' in line or '"post_message"' in line or '"send_message"' in line
+        o_ = '"human"' in line or '"enqueue"' in line or '"USER_EXPLICIT"' in line
+        h_ = '"peer"' in line or "queued_command" in line
+        hb_ = '"GENERIC"' in line and '\\"messages\\"' in line
+        p_ = '"end_turn"' in line or '"PushNotification"' in line or ('"PLANNER_RESPONSE"' in line and '"content"' in line)
+        c_ = '"isCompactSummary"' in line or '"CHECKPOINT"' in line
+        u_ = (('"type":"user"' in line or '"type": "user"' in line) and '"tool_result"' not in line) \
+            or '"USER_INPUT"' in line or '"SYSTEM_MESSAGE"' in line
+        if not (s_ or o_ or h_ or hb_ or p_ or c_ or u_):
             continue
         try:
             r = json.loads(line)
@@ -331,9 +443,12 @@ def scan(lines: Iterable[str], turn: Turn = "his") -> Found:
             said.append(x)
         if h_ and (y := _heard(rd)):
             heard.append(y)
+        if hb_:
+            heard += _heard_board(rd)
         if p_:
             spoke += _spoke(rd, turn)
-        if c_ and rd.get("isCompactSummary") is True and isinstance(rd.get("timestamp"), str):
+        if c_ and ((rd.get("isCompactSummary") is True and isinstance(rd.get("timestamp"), str))
+                   or (rd.get("type") == "CHECKPOINT" and isinstance(rd.get("created_at"), str))):
             compacts.append(_at(rd))
     return Found(tuple(sent), tuple(said), tuple(heard), tuple(spoke), tuple(compacts), turn)
 

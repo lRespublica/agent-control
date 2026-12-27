@@ -851,9 +851,21 @@ DISPATCHER_NAME = SETTINGS.dispatcher_name   # the dispatcher session's title: h
 DISPATCHER_STALE = timedelta(minutes=15)
 
 
+def log_session_id(path: Path) -> str:
+    """The session UUID for either a Claude Code `<uuid>.jsonl` or an Antigravity `brain/<uuid>/.system_generated/logs/transcript*.jsonl`."""
+    if path.name in ("transcript.jsonl", "transcript_full.jsonl") and path.parent.name == "logs" \
+            and path.parent.parent.name == ".system_generated":
+        return path.parent.parent.parent.name
+    return path.stem
+
+
+def agy_transcript_for(session_id: str) -> Path:
+    return Path.home() / ".gemini" / "antigravity-cli" / "brain" / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+
 def dispatcher_sids(st: State) -> frozenset[str]:
     """The dispatcher's own log ids: never a session's, whoever ran the command."""
-    return frozenset(Path(p).stem for p in st.dispatcher_logs)
+    return frozenset(log_session_id(Path(p)) for p in st.dispatcher_logs)
 
 
 def sid_names(st: State) -> dict[str, str]:
@@ -873,7 +885,7 @@ def dispatcher_files(st: Raw) -> list[Path]:
 
 
 FOUND_CACHE = STATE.with_name("dispatcher-cache.json")   # what was read from each record file, and up to where
-FOUND_V = 6   # what an entry holds; an entry of another version is read again from the start
+FOUND_V = 7   # what an entry holds; an entry of another version is read again from the start
 TAIL = 4096   # bytes before the kept offset that must still match, or the file was replaced and is read again
 _found: dict[tuple[str, int, int, int], reconcile.Found] = {}   # within one call: each file is read once
 
@@ -1015,14 +1027,18 @@ def dispatcher_stale(st: Raw) -> str | None:
 
 
 def c_dispatcher_log(st: Raw, a: argparse.Namespace) -> None:
-    f = Path(a.path).resolve()
+    cand = Path(a.path).expanduser()
+    if not cand.is_file() and (agy := agy_transcript_for(a.path)).is_file():
+        cand = agy
+    f = cand.resolve()
     if not f.is_file():
         raise Refused(f"файл не найден: {f}")
     logs = cast(list[str], st.setdefault("dispatcher_logs", []))
     named = dispatcher_id_file()
-    own = os.environ.get("CLAUDE_CODE_SESSION_ID") == f.stem   # the dispatcher adds its own record: it is the session now
+    sid = log_session_id(f)
+    own = os.environ.get("CLAUDE_CODE_SESSION_ID") == sid   # the dispatcher adds its own record: it is the session now
     if str(f) in logs:
-        if not own or logs[-1] == str(f) and (named is None or recorded_id(named) == f.stem):
+        if not own or logs[-1] == str(f) and (named is None or recorded_id(named) == sid):
             raise Refused(f"уже в списке: {f}")
         logs.remove(str(f))   # reopened: the last listed is the current one
     logs.append(str(f))
@@ -1030,8 +1046,8 @@ def c_dispatcher_log(st: Raw, a: argparse.Namespace) -> None:
         return
     if own:
         named.parent.mkdir(parents=True, exist_ok=True)
-        named.write_text(f.stem + "\n", encoding="utf-8")
-        print(f"номер сессии диспетчера: {f.stem} ({named})")
+        named.write_text(sid + "\n", encoding="utf-8")
+        print(f"номер сессии диспетчера: {sid} ({named})")
     else:
         print(f"номер сессии диспетчера не менялся ({named}): команду запустила не эта сессия")
 
