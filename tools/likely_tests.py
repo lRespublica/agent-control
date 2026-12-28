@@ -970,8 +970,9 @@ def run_and_record(top: Path, store_dir: Path, kept: Sequence[Pick], changed: Se
     _ = plan.write_text(json.dumps(parts), encoding="utf-8")
     frozen = Path(shutil.copy(__file__, plan.with_suffix(".py")))
     inside = shlex.join([sys.executable, str(frozen), "--inside", str(plan)])
+    gate_anchor = next((p.test for p in kept if part(p.test) == "webapp"), kept[0].test)
     code = subprocess.run(
-        [sys.executable, str(top / "tooling/scripts/pytest_gate.py")],
+        [sys.executable, str(top / "tooling/scripts/pytest_gate.py"), gate_anchor],
         cwd=top,
         env={**os.environ, **own_db, "TEST_GATE_PYTEST": inside},
     ).returncode
@@ -1032,6 +1033,7 @@ def _parse_cli(argv: Sequence[str] | None) -> CliArgs:
     _ = ap.add_argument("--minutes", type=float, default=10.0)
     _ = ap.add_argument("--run", action="store_true", help="run selected tests through pytest_gate and record the result")
     _ = ap.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
+    _ = ap.add_argument("_gate_passthrough", nargs="*", help=argparse.SUPPRESS)
     ns = ap.parse_args(argv)
     base_val: object = getattr(ns, "base", "origin/main")
     min_val: object = getattr(ns, "minutes", 10.0)

@@ -178,3 +178,64 @@ def test_pure_has_paramiko_parameter_and_corrupt_junit_xml_failure_value(tmp_pat
     assert lt.outcome(broken_xml) == (0, [])
     assert lt.outcome(tmp_path / "missing.xml") == (0, [])
 
+
+def test_run_and_record_passes_positional_anchor_to_pytest_gate_and_inside_accepts_it(tmp_path: Path) -> None:
+    parsed = lt._parse_cli(["--inside", str(tmp_path / "run.plan"), "webapp/tests/unit/test_a.py"])
+    assert parsed.inside == tmp_path / "run.plan"
+
+    # Build a minimal fake repo with a fake pytest_gate.py that refuses when no positional arg is given
+    gate_dir = tmp_path / "tooling/scripts"
+    gate_dir.mkdir(parents=True)
+    seen_args = tmp_path / "gate_args.json"
+    (gate_dir / "pytest_gate.py").write_text(
+        "import json, os, shlex, subprocess, sys\n"
+        f"open({str(seen_args)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        "if not sys.argv[1:]:\n"
+        "    sys.exit(2)\n"
+        "cmd = shlex.split(os.environ['TEST_GATE_PYTEST']) + sys.argv[1:]\n"
+        "sys.exit(subprocess.run(cmd).returncode)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "webapp/tests/unit").mkdir(parents=True)
+    (tmp_path / "webapp/tests/unit/test_a.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "tooling/tests").mkdir(parents=True)
+    (tmp_path / "tooling/tests/test_b.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    # Fake pytest binary that writes a valid 1-test passing JUnit XML
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_pytest = bin_dir / "pytest"
+    fake_pytest.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "xml = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--junitxml='))\n"
+        "open(xml, 'w').write('<testsuite tests=\"1\"><testcase classname=\"t\" name=\"ok\"/></testsuite>')\n",
+        encoding="utf-8",
+    )
+    fake_pytest.chmod(0o755)
+
+    import os
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+    store = tmp_path / "cache"
+    kept = [
+        lt.Pick("tooling/tests/test_b.py", "uses it", 1.0, 1.0),
+        lt.Pick("webapp/tests/unit/test_a.py", "uses it", 1.0, 1.0),
+    ]
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{bin_dir}:{old_path}"
+    try:
+        rc = lt.run_and_record(tmp_path, store, kept, ["webapp/a.py"])
+    finally:
+        os.environ["PATH"] = old_path
+
+    assert rc == 0
+    assert json.loads(seen_args.read_text(encoding="utf-8")) == ["webapp/tests/unit/test_a.py"]
+    assert (store / "trial.jsonl").exists()
+
+
