@@ -1,0 +1,180 @@
+"""Tests for tools/likely_tests.py: multi-hop graph, static repo guards, UI assets, conftest fixtures, and submodular knapsack."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "tools"))
+
+import likely_tests as lt  # noqa: E402
+
+
+def _build_sources(files: dict[str, str]) -> dict[str, lt.Source]:
+    return {path: lt.parse(path, body) for path, body in files.items()}
+
+
+def test_python_imports_look_through_package_reexports_and_mock_patch_strings() -> None:
+    sources = _build_sources({
+        "webapp/services/billing/calc.py": "def compute_total_amount(x: int) -> int:\n    return x + 1\n",
+        "webapp/services/billing/__init__.py": "from services.billing.calc import compute_total_amount\n",
+        "webapp/services/checkout.py": "from services.billing import compute_total_amount\n",
+        "webapp/tests/unit/test_calc_direct.py": "from services.billing import compute_total_amount\n\ndef test_ok():\n    assert compute_total_amount(1) == 2\n",
+        "webapp/tests/unit/test_checkout_flow.py": "from services import checkout\n\ndef test_flow():\n    assert checkout is not None\n",
+        "webapp/tests/unit/test_patched.py": 'from unittest.mock import patch\n\ndef test_p():\n    with patch("services.billing.calc.compute_total_amount"):\n        pass\n',
+    })
+    diffs = {"webapp/services/billing/calc.py": (frozenset({"compute_total_amount"}), frozenset())}
+    picks = lt.choose_tests(["webapp/services/billing/calc.py"], sources, {}, diffs, {}, 180.0)
+    by_test = {p.test: p.why for p in picks}
+
+    assert by_test["webapp/tests/unit/test_calc_direct.py"] == "uses it"
+    assert by_test["webapp/tests/unit/test_patched.py"] == "uses it"
+    assert by_test["webapp/tests/unit/test_checkout_flow.py"] == "reaches it"
+
+
+def test_static_repo_guard_and_git_ls_files_tests_match_diff_tokens_without_tmp_path_glob_noise() -> None:
+    sources = _build_sources({
+        "webapp/services/orders/writer.py": "def save_order() -> None:\n    forbidden_status_mutation = True\n",
+        "tooling/tests/test_single_status_writer.py": (
+            'import pathlib, re\n'
+            'ROOT = pathlib.Path(__file__).resolve().parents[2]\n'
+            'PATTERN = re.compile(r"forbidden_status_mutation")\n'
+            'def test_guard():\n'
+            '    for p in (ROOT / "webapp").rglob("*.py"):\n'
+            '        assert not PATTERN.search(p.read_text())\n'
+        ),
+        "tooling/tests/test_git_hygiene.py": (
+            'import subprocess\n'
+            'def test_tracked():\n'
+            '    subprocess.run(["git", "ls-files"], check=True)\n'
+        ),
+        "webapp/tests/unit/test_local_tmp_glob.py": (
+            'from pathlib import Path\n'
+            'def test_tmp(tmp_path: Path):\n'
+            '    assert list(tmp_path.glob("*.txt")) == []\n'
+        ),
+    })
+    assert lt.is_true_guard_test("tooling/tests/test_single_status_writer.py", sources["tooling/tests/test_single_status_writer.py"])
+    assert lt.is_true_guard_test("tooling/tests/test_git_hygiene.py", sources["tooling/tests/test_git_hygiene.py"])
+    assert not lt.is_true_guard_test("webapp/tests/unit/test_local_tmp_glob.py", sources["webapp/tests/unit/test_local_tmp_glob.py"])
+
+    diffs = {"webapp/services/orders/writer.py": (frozenset({"forbidden_status_mutation"}), frozenset())}
+    picks = lt.choose_tests(["webapp/services/orders/writer.py"], sources, {}, diffs, {}, 180.0)
+    by_test = {p.test: p.why for p in picks}
+
+    assert by_test["tooling/tests/test_single_status_writer.py"] == "guards it"
+    assert by_test["tooling/tests/test_git_hygiene.py"] == "reads the code"
+    assert "webapp/tests/unit/test_local_tmp_glob.py" not in by_test
+
+
+def test_html_template_and_js_edits_route_to_matching_ui_tests_and_skip_non_runtime_mockups() -> None:
+    sources = _build_sources({
+        "webapp/ui/templates/ui/_field_row.html": '<div class="custom-dropdown-row" data-could-not-fill="true"></div>',
+        "webapp/tests/ui/test_dropdown_row_ui.py": (
+            'def test_row(page):\n'
+            '    page.locator(".custom-dropdown-row[data-could-not-fill]").wait_for()\n'
+        ),
+        "webapp/tests/ui/test_unrelated_billing_ui.py": (
+            'def test_billing(page):\n'
+            '    page.locator("#invoice-download-btn").click()\n'
+        ),
+    })
+    assert lt.is_runtime_file("webapp/ui/templates/ui/_field_row.html")
+    assert lt.is_runtime_file("docs/specs/101-orders/contracts/openapi.yaml")
+    assert not lt.is_runtime_file("design/hub/mockup.html")
+    assert not lt.is_runtime_file("docs/specs/101-orders/spec.md")
+    assert not lt.is_runtime_file("app/tests/fixtures/sample.json")
+
+    diffs = {"webapp/ui/templates/ui/_field_row.html": (frozenset({"data-could-not-fill", "custom-dropdown-row"}), frozenset())}
+    picks = lt.choose_tests(
+        ["design/hub/mockup.html", "webapp/ui/templates/ui/_field_row.html"],
+        sources,
+        {"design/hub/mockup.html": {"webapp/tests/ui/test_unrelated_billing_ui.py": 5.0}},
+        diffs,
+        {"webapp/tests/ui/test_dropdown_row_ui.py": 15.0, "webapp/tests/ui/test_unrelated_billing_ui.py": 15.0},
+        180.0,
+    )
+    by_test = {p.test: p.why for p in picks}
+    assert by_test["webapp/tests/ui/test_dropdown_row_ui.py"] == "ui asset"
+    assert "webapp/tests/ui/test_unrelated_billing_ui.py" not in by_test
+
+
+def test_conftest_fixture_edit_selects_tests_requesting_that_fixture() -> None:
+    sources = _build_sources({
+        "webapp/tests/orders/conftest.py": (
+            'import pytest\n'
+            '@pytest.fixture\n'
+            'def seeded_invoice_ledger():\n'
+            '    return {}\n'
+        ),
+        "webapp/tests/orders/test_uses_fixture.py": "def test_a(seeded_invoice_ledger):\n    assert seeded_invoice_ledger == {}\n",
+        "webapp/tests/other/test_outside_scope.py": "def test_b(seeded_invoice_ledger):\n    pass\n",
+    })
+    diffs = {"webapp/tests/orders/conftest.py": (frozenset({"seeded_invoice_ledger"}), frozenset())}
+    picks = lt.choose_tests(["webapp/tests/orders/conftest.py"], sources, {}, diffs, {}, 180.0)
+    picked = {p.test: p.why for p in picks}
+    assert picked == {"webapp/tests/orders/test_uses_fixture.py": "conftest"}
+
+
+def test_submodular_selection_covers_each_changed_module_before_piling_redundant_tests_on_one() -> None:
+    files: dict[str, str] = {
+        "app/mod_alpha.py": "def alpha_work():\n    return 1\n",
+        "app/mod_beta.py": "def beta_work():\n    return 2\n",
+    }
+    seconds: dict[str, float] = {}
+    for idx in range(6):
+        tname = f"app/tests/test_alpha_{idx}.py"
+        files[tname] = "from app.mod_alpha import alpha_work\ndef test_a():\n    assert alpha_work() == 1\n"
+        seconds[tname] = 4.0
+    files["app/tests/test_beta_only.py"] = "from app.mod_beta import beta_work\ndef test_b():\n    assert beta_work() == 2\n"
+    seconds["app/tests/test_beta_only.py"] = 12.0
+
+    sources = _build_sources(files)
+    # Budget: 18s wall-clock * 2 workers = 36s worker-seconds (startup 4s*2=8s -> 28s left: fits 1 alpha test + 12s beta test, NOT 6 alpha tests + beta)
+    picks = lt.choose_tests(["app/mod_alpha.py", "app/mod_beta.py"], sources, {}, {}, seconds, 18.0)
+    chosen = [p.test for p in picks]
+
+    assert "app/tests/test_beta_only.py" in chosen
+    assert any(t.startswith("app/tests/test_alpha_") for t in chosen)
+    # Beta's first coverage is prioritized ahead of running every redundant alpha test
+    assert chosen.index("app/tests/test_beta_only.py") <= 2
+
+
+def test_changed_tests_do_not_starve_regression_budget_and_source_cache_roundtrips(tmp_path: Path) -> None:
+    src = lt.parse(
+        "tooling/tests/test_sample.py",
+        'import subprocess\nfrom tooling import helper\ndef test_x(my_fix):\n    subprocess.run(["git", "ls-files"])\n',
+    )
+    decoded = lt._decode_source(json.loads(json.dumps(lt._encode_source(src))))
+    assert decoded == src
+
+    sources = _build_sources({
+        "app/core.py": "def run_core():\n    return True\n",
+        "app/tests/test_heavy_changed.py": "def test_new():\n    assert True\n",
+        "app/tests/test_core_reg.py": "from app.core import run_core\ndef test_reg():\n    assert run_core()\n",
+    })
+    secs = {"app/tests/test_heavy_changed.py": 200.0, "app/tests/test_core_reg.py": 3.0}
+    picks = lt.choose_tests(["app/core.py", "app/tests/test_heavy_changed.py"], sources, {}, {}, secs, 30.0)
+    by_test = {p.test: p.why for p in picks}
+    assert by_test["app/tests/test_heavy_changed.py"] == "changed"
+    assert by_test["app/tests/test_core_reg.py"] == "uses it"
+    assert tmp_path.exists()
+
+
+def test_pure_has_paramiko_parameter_and_corrupt_junit_xml_failure_value(tmp_path: Path) -> None:
+    sources = _build_sources({
+        "deploy/iac/provision.py": "def build_cloud_init():\n    return {}\n",
+        "deploy/iac/tests/test_provision.py": "from provision import build_cloud_init\ndef test_p():\n    assert build_cloud_init() == {}\n",
+    })
+    without_paramiko = lt.choose_tests(["deploy/iac/provision.py"], sources, {}, {}, {}, 60.0, has_paramiko=False)
+    with_paramiko = lt.choose_tests(["deploy/iac/provision.py"], sources, {}, {}, {}, 60.0, has_paramiko=True)
+    assert without_paramiko == []
+    assert [p.test for p in with_paramiko] == ["deploy/iac/tests/test_provision.py"]
+
+    broken_xml = tmp_path / "truncated.xml"
+    broken_xml.write_text("<testsuite tests='4'><testcase classname='a' name='b'><failure>", encoding="utf-8")
+    assert lt.outcome(broken_xml) == (0, [])
+    assert lt.outcome(tmp_path / "missing.xml") == (0, [])
+

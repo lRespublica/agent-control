@@ -1,5 +1,15 @@
 {
   "include": ["."],
-  "exclude": ["tests", "tools", "**/__pycache__", "**/.*"],
+  "exclude": [
+    "tests",
+    "backups",
+    "tools/browser.py",
+    "tools/check_interactions.py",
+    "tools/red.py",
+    "tools/shoot.py",
+    "tools/usage-study",
+    "**/__pycache__",
+    "**/.*"
+  ],
   "pythonVersion": "3.12"
 }
