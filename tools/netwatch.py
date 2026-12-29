@@ -125,6 +125,8 @@ def classify_ip_line(line: str) -> Literal["down", "change", "ignore"]:
         return "ignore"
     if ": lo:" in text or "docker" in text or "virbr" in text or "veth" in text or "br-" in text:
         return "ignore"
+    if " proto ra" in text or " via fe80:" in text:
+        return "change" if "default" in text else "ignore"
     if text.startswith("Deleted ") and "default" in text:
         return "down"
     if "NO-CARRIER" in text or "state DOWN" in text:

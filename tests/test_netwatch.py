@@ -150,13 +150,16 @@ def test_wait_for_network_event_detects_same_gateway_route_bounce() -> None:
 
 
 def test_wait_for_network_event_ignores_periodic_ipv6_ra_and_dhcp_renewals() -> None:
-    # Штатное продление IPv6 RA (`default via fe80::... proto ra expires ...`) при неизменном IPv4-шлюзе
-    # и живой TCP-пробе НЕ должно вызывать ложного пробуждения.
+    # Штатное продление и истечение IPv6 RA (`Deleted default via fe80::... proto ra`) при неизменном
+    # IPv4-шлюзе и живой TCP-пробе НЕ должно вызывать ложного пробуждения.
+    assert nw.classify_ip_line("Deleted default via fe80::1 dev wlp3s0 proto ra metric 600") == "change"
     proc = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import sys; print('default via fe80::1 dev wlp3s0 proto ra metric 600 expires 1799sec', flush=True); "
+            "import sys; "
+            "print('Deleted default via fe80::1 dev wlp3s0 proto ra metric 600', flush=True); "
+            "print('default via fe80::1 dev wlp3s0 proto ra metric 600 expires 1799sec', flush=True); "
             "print('default via 192.168.100.1 dev wlp3s0 proto dhcp', flush=True)",
         ],
         stdout=subprocess.PIPE,
