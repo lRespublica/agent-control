@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
@@ -31,6 +31,9 @@ DEFAULT_API_PORT: Final = 443
 DEFAULT_PROBE_INTERVAL_S: Final = 30.0
 DEFAULT_SETTLE_S: Final = 45.0
 DEFAULT_CHILD_SETTLE_S: Final = 6.0
+DEFAULT_STALL_CANCEL_S: Final = 18.0
+DEFAULT_POST_CANCEL_SETTLE_S: Final = 12.0
+DEFAULT_WAKE_DELAY_S: Final = 2.0
 DEFAULT_IDLE_POLL_S: Final = 3.0
 DEFAULT_IDLE_STREAK: Final = 2
 DEFAULT_DEBOUNCE_S: Final = 5.0
@@ -77,12 +80,23 @@ class WatchConfig:
     agy: AgyEndpoint | None
     child_settle_s: float = DEFAULT_CHILD_SETTLE_S
     keepalive_watch: bool = True
+    stall_cancel_s: float = DEFAULT_STALL_CANCEL_S
+    cancel_stalled: bool = True
+    wake_after_cancel: bool = True
+    wake_delay_s: float = DEFAULT_WAKE_DELAY_S
+
+
+@dataclass(frozen=True)
+class ConversationSnapshot:
+    run_state: RunState
+    update_time: str = ""
 
 
 @dataclass(frozen=True)
 class ChildConversation:
     conversation_id: str
     run_state: RunState
+    update_time: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,6 +105,8 @@ class SettleOutcome:
     last_state: RunState
     waited_s: float
     polls: int
+    cancelled_parent: bool = False
+    cancel_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,9 @@ class RecoveryReport:
     trigger_line: str = ""
     children_settled: tuple[str, ...] = ()
     children_still_running: tuple[str, ...] = ()
+    cancelled_stalled: tuple[str, ...] = ()
+    cancel_failed: tuple[str, ...] = ()
+    wake_status: Literal["none", "scheduled", "sent", "failed"] = "none"
 
 
 def default_api_host(env: Mapping[str, str]) -> str:
@@ -193,18 +212,25 @@ def _parse_run_state_value(raw: object) -> RunState:
     return "UNKNOWN"
 
 
-def parse_run_state(payload: bytes) -> RunState:
-    """Строго разбирает `state.runState` из JSON-ответа `GetConversation`."""
+def parse_conversation_snapshot(payload: bytes) -> ConversationSnapshot:
+    """Строго разбирает `state.runState` и `state.updateTime` из JSON-ответа `GetConversation`."""
     try:
         parsed = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return "UNKNOWN"
+        return ConversationSnapshot(run_state="UNKNOWN")
     if not isinstance(parsed, dict):
-        return "UNKNOWN"
+        return ConversationSnapshot(run_state="UNKNOWN")
     state_obj = parsed.get("state")
     if not isinstance(state_obj, dict):
-        return "UNKNOWN"
-    return _parse_run_state_value(state_obj.get("runState"))
+        return ConversationSnapshot(run_state="UNKNOWN")
+    raw_ut = state_obj.get("updateTime")
+    update_time = raw_ut.strip() if isinstance(raw_ut, str) else ""
+    return ConversationSnapshot(run_state=_parse_run_state_value(state_obj.get("runState")), update_time=update_time)
+
+
+def parse_run_state(payload: bytes) -> RunState:
+    """Строго разбирает `state.runState` из JSON-ответа `GetConversation`."""
+    return parse_conversation_snapshot(payload).run_state
 
 
 def parse_child_conversations(payload: bytes) -> list[ChildConversation]:
@@ -229,8 +255,43 @@ def parse_child_conversations(payload: bytes) -> list[ChildConversation]:
             continue
         state_obj = item.get("state")
         raw_state = state_obj.get("runState") if isinstance(state_obj, dict) else item.get("runState")
-        out.append(ChildConversation(conversation_id=cid.strip(), run_state=_parse_run_state_value(raw_state)))
+        raw_ut = state_obj.get("updateTime") if isinstance(state_obj, dict) else item.get("updateTime")
+        update_time = raw_ut.strip() if isinstance(raw_ut, str) else ""
+        out.append(
+            ChildConversation(
+                conversation_id=cid.strip(),
+                run_state=_parse_run_state_value(raw_state),
+                update_time=update_time,
+            )
+        )
     return out
+
+
+def _post_connect_json(
+    endpoint: AgyEndpoint,
+    path: str,
+    payload: Mapping[str, object],
+    *,
+    timeout_s: float = 4.0,
+) -> bytes | None:
+    """Выполняет POST-запрос Connect HTTP+JSON к локальному серверу Antigravity."""
+    url = f"http://{endpoint.ls_address}{path}"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": endpoint.csrf_token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.read()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
 
 
 def list_child_conversations(
@@ -240,61 +301,138 @@ def list_child_conversations(
     timeout_s: float = 4.0,
 ) -> list[ChildConversation]:
     """Читает дочерние беседы (`ListConversations`) через локальный Connect API; при ошибке возвращает `[]`."""
-    url = f"http://{endpoint.ls_address}/product.v1.ConversationService/ListConversations"
-    body = json.dumps({"parentConversationId": parent_id, "pageSize": 50}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": endpoint.csrf_token,
-        },
+    raw = _post_connect_json(
+        endpoint,
+        "/product.v1.ConversationService/ListConversations",
+        {"parentConversationId": parent_id, "pageSize": 50},
+        timeout_s=timeout_s,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return parse_child_conversations(resp.read())
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return []
+    return parse_child_conversations(raw) if raw is not None else []
+
+
+def query_conversation_snapshot(endpoint: AgyEndpoint, *, timeout_s: float = 4.0) -> ConversationSnapshot:
+    """Читает `runState` и `updateTime` заданной беседы через локальный Connect HTTP+JSON API."""
+    raw = _post_connect_json(
+        endpoint,
+        "/product.v1.ConversationService/GetConversation",
+        {"conversationId": endpoint.conversation_id},
+        timeout_s=timeout_s,
+    )
+    return parse_conversation_snapshot(raw) if raw is not None else ConversationSnapshot(run_state="UNKNOWN")
 
 
 def query_run_state(endpoint: AgyEndpoint, *, timeout_s: float = 4.0) -> RunState:
     """Читает `runState` заданной беседы через локальный Connect HTTP+JSON API."""
-    url = f"http://{endpoint.ls_address}/product.v1.ConversationService/GetConversation"
-    body = json.dumps({"conversationId": endpoint.conversation_id}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": endpoint.csrf_token,
+    return query_conversation_snapshot(endpoint, timeout_s=timeout_s).run_state
+
+
+def cancel_cascade_invocation(
+    endpoint: AgyEndpoint,
+    cascade_id: str,
+    *,
+    kill_background_tasks: bool = False,
+    notify_parent: bool = False,
+    timeout_s: float = 4.0,
+) -> bool:
+    """Отменяет зависший ход беседы через `CancelCascadeInvocation` без убийства фоновых задач."""
+    raw = _post_connect_json(
+        endpoint,
+        "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation",
+        {
+            "cascadeId": cascade_id,
+            "killBackgroundTasks": kill_background_tasks,
+            "notifyParent": notify_parent,
         },
+        timeout_s=timeout_s,
     )
+    return raw is not None
+
+
+def send_agent_message(
+    endpoint: AgyEndpoint,
+    recipient: str,
+    content: str,
+    *,
+    sender_id: str = "netwatch",
+    display_title: str = "netwatch recovery",
+    timeout_s: float = 4.0,
+) -> bool:
+    """Отправляет системное сообщение агенту (`SendAgentMessage`), чтобы разбудить беседу после отмены."""
+    raw = _post_connect_json(
+        endpoint,
+        "/exa.language_server_pb.LanguageServerService/SendAgentMessage",
+        {
+            "recipient": recipient,
+            "senderId": sender_id,
+            "content": content,
+            "displayTitle": display_title,
+        },
+        timeout_s=timeout_s,
+    )
+    return raw is not None
+
+
+def schedule_detached_wake(
+    endpoint: AgyEndpoint,
+    message: str,
+    *,
+    delay_s: float = DEFAULT_WAKE_DELAY_S,
+) -> bool:
+    """Запускает отсоединённый процесс, который через `delay_s` отправит `SendAgentMessage` (после выхода `--once`)."""
+    if delay_s <= 0.0:
+        return send_agent_message(endpoint, endpoint.conversation_id, message)
+    env = dict(os.environ)
+    env["ANTIGRAVITY_LS_ADDRESS"] = endpoint.ls_address
+    env["ANTIGRAVITY_CSRF_TOKEN"] = endpoint.csrf_token
+    env["ANTIGRAVITY_CONVERSATION_ID"] = endpoint.conversation_id
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--send-wake",
+        "--conversation-id",
+        endpoint.conversation_id,
+        "--wake-delay-s",
+        str(delay_s),
+        "--wake-message",
+        message,
+    ]
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return parse_run_state(resp.read())
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return "UNKNOWN"
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
 
 
 def wait_for_idle_settle(
-    read_state: Callable[[], RunState] | None,
+    read_state: Callable[[], RunState] | None = None,
     *,
     settle_s: float,
     poll_s: float,
     required_streak: int,
+    read_snapshot: Callable[[], ConversationSnapshot] | None = None,
+    stall_cancel_s: float = 0.0,
+    cancel_fn: Callable[[], bool] | None = None,
+    post_cancel_settle_s: float = DEFAULT_POST_CANCEL_SETTLE_S,
     list_children: Callable[[], Sequence[ChildConversation]] | None = None,
     active_child_ids: Sequence[str] = (),
     child_settle_s: float = DEFAULT_CHILD_SETTLE_S,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> SettleOutcome:
-    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` родителя, затем короткое окно (`child_settle_s`) для детей."""
-    if read_state is None:
-        return SettleOutcome(status="api_unavailable", last_state="UNKNOWN", waited_s=0.0, polls=0)
+    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` родителя, при зависшем `updateTime` отменяет ход."""
+    if read_snapshot is None:
+        if read_state is None:
+            return SettleOutcome(status="api_unavailable", last_state="UNKNOWN", waited_s=0.0, polls=0)
+        _rs = read_state
+        read_snapshot = lambda: ConversationSnapshot(run_state=_rs(), update_time="")
     tracked_children = frozenset(active_child_ids)
     started = now_fn()
     deadline = started + max(0.0, settle_s)
@@ -302,18 +440,48 @@ def wait_for_idle_settle(
     polls = 0
     last_state: RunState = "UNKNOWN"
     parent_first_idle_at: float | None = None
+    stalled_since: float | None = None
+    last_update_time: str = ""
+    cancelled_parent = False
+    cancel_failed = False
     while True:
-        last_state = read_state()
+        snap = read_snapshot()
+        last_state = snap.run_state
         polls += 1
+        now = now_fn()
         if last_state == "RUN_STATE_IDLE":
+            stalled_since = None
+            last_update_time = ""
             if parent_first_idle_at is None:
-                parent_first_idle_at = now_fn()
+                parent_first_idle_at = now
             streak += 1
             if streak >= max(1, required_streak):
                 break
         else:
             streak = 0
             parent_first_idle_at = None
+            if last_state == "RUN_STATE_RUNNING":
+                if stalled_since is None:
+                    stalled_since = now
+                    last_update_time = snap.update_time
+                elif snap.update_time and snap.update_time != last_update_time:
+                    stalled_since = now
+                    last_update_time = snap.update_time
+                if (
+                    not cancelled_parent
+                    and not cancel_failed
+                    and cancel_fn is not None
+                    and stall_cancel_s > 0.0
+                    and (now - stalled_since) >= stall_cancel_s
+                ):
+                    if cancel_fn():
+                        cancelled_parent = True
+                        deadline = max(deadline, now + max(0.0, post_cancel_settle_s))
+                    else:
+                        cancel_failed = True
+            else:
+                stalled_since = None
+                last_update_time = ""
         remaining = deadline - now_fn()
         if remaining <= 0.0:
             status: SettleStatus = "api_unavailable" if last_state == "UNKNOWN" else "timeout_still_running"
@@ -322,6 +490,8 @@ def wait_for_idle_settle(
                 last_state=last_state,
                 waited_s=round(now_fn() - started, 1),
                 polls=polls,
+                cancelled_parent=cancelled_parent,
+                cancel_failed=cancel_failed,
             )
         sleep_fn(min(poll_s, remaining))
     if tracked_children and list_children is not None:
@@ -346,6 +516,8 @@ def wait_for_idle_settle(
         last_state="RUN_STATE_IDLE",
         waited_s=round(now_fn() - started, 1),
         polls=polls,
+        cancelled_parent=cancelled_parent,
+        cancel_failed=cancel_failed,
     )
 
 
@@ -460,11 +632,22 @@ def format_recovery_line(report: RecoveryReport) -> str:
         if report.children_still_running
         else ""
     )
+    cancelled_part = (
+        f" cancelled_stalled={len(report.cancelled_stalled)}({','.join(report.cancelled_stalled)})"
+        if report.cancelled_stalled
+        else ""
+    )
+    cancel_failed_part = (
+        f" cancel_failed={len(report.cancel_failed)}({','.join(report.cancel_failed)})"
+        if report.cancel_failed
+        else ""
+    )
+    wake_part = f" wake={report.wake_status}" if report.wake_status != "none" else ""
     line_part = f" line={report.trigger_line[:120]!r}" if report.trigger_line else ""
     return (
         f"NETWORK RECOVERED ({report.trigger}): now '{net}' via {gw}; "
         f"git-remote={report.git_status} model-api({report.api_host})={api_str} "
-        f"{settle_str}{children_part}{children_running_part}{line_part}"
+        f"{settle_str}{children_part}{children_running_part}{cancelled_part}{cancel_failed_part}{wake_part}{line_part}"
     )
 
 
@@ -597,15 +780,17 @@ def handle_network_event(
     config: WatchConfig,
     *,
     probe_fn: Callable[[], bool],
-    read_state: Callable[[], RunState] | None,
+    read_state: Callable[[], RunState] | None = None,
+    read_snapshot: Callable[[], ConversationSnapshot] | None = None,
     list_children: Callable[[], Sequence[ChildConversation]] | None = None,
+    cancel_fn: Callable[[str], bool] | None = None,
     gateway_fn: Callable[[], str] = current_gateway,
     network_fn: Callable[[], str] = current_network_name,
     git_fn: Callable[[Path | None], Literal["ok", "fail", "unchecked"]] = check_git_remote,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> RecoveryReport:
-    """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE (+ дочерние беседы)."""
+    """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE (+ отмена зависших)."""
     ev = event if isinstance(event, TriggerEvent) else TriggerEvent(trigger=event)
     api_ok = wait_until_online(probe_fn, poll_s=config.recovery_poll_s, sleep_fn=sleep_fn)
     gw = gateway_fn()
@@ -613,13 +798,25 @@ def handle_network_event(
     git_status = git_fn(config.product_repo)
     active_child_ids: tuple[str, ...] = ()
     last_child_states: dict[str, RunState] = {}
+    child_last_ut: dict[str, str] = {}
+    child_unchanged_since: dict[str, float] = {}
 
     def _tracked_list_children() -> Sequence[ChildConversation]:
         assert list_children is not None
         items = list(list_children())
+        now = now_fn()
         last_child_states.clear()
         for item in items:
             last_child_states[item.conversation_id] = item.run_state
+            if item.run_state == "RUN_STATE_RUNNING":
+                if item.conversation_id not in child_unchanged_since:
+                    child_unchanged_since[item.conversation_id] = now
+                    child_last_ut[item.conversation_id] = item.update_time
+                elif item.update_time and item.update_time != child_last_ut.get(item.conversation_id, ""):
+                    child_unchanged_since[item.conversation_id] = now
+                    child_last_ut[item.conversation_id] = item.update_time
+            else:
+                child_unchanged_since.pop(item.conversation_id, None)
         return items
 
     if list_children is not None:
@@ -629,26 +826,60 @@ def handle_network_event(
             for c in initial_children
             if c.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
         )
+    parent_id = config.agy.conversation_id if config.agy is not None else "parent"
+    parent_cancel_fn: Callable[[], bool] | None = (
+        (lambda: cancel_fn(parent_id)) if (config.cancel_stalled and cancel_fn is not None) else None
+    )
     settle = wait_for_idle_settle(
         read_state,
+        read_snapshot=read_snapshot,
         settle_s=config.settle_s,
         poll_s=config.idle_poll_s,
         required_streak=config.idle_streak,
+        stall_cancel_s=config.stall_cancel_s if parent_cancel_fn is not None else 0.0,
+        cancel_fn=parent_cancel_fn,
         list_children=_tracked_list_children if list_children is not None else None,
         active_child_ids=active_child_ids,
         child_settle_s=config.child_settle_s,
         sleep_fn=sleep_fn,
         now_fn=now_fn,
     )
+    cancelled_stalled: list[str] = []
+    cancel_failed: list[str] = []
+    cancelled_child_ids: set[str] = set()
+    if settle.cancelled_parent:
+        cancelled_stalled.append("parent")
+    if settle.cancel_failed:
+        cancel_failed.append("parent")
+    if (
+        list_children is not None
+        and active_child_ids
+        and config.cancel_stalled
+        and cancel_fn is not None
+        and config.stall_cancel_s > 0.0
+    ):
+        _tracked_list_children()
+        now = now_fn()
+        for cid in active_child_ids:
+            if last_child_states.get(cid) == "RUN_STATE_RUNNING":
+                since = child_unchanged_since.get(cid)
+                if since is not None and (now - since) >= config.stall_cancel_s:
+                    if cancel_fn(cid):
+                        cancelled_stalled.append(cid[:8])
+                        cancelled_child_ids.add(cid)
+                    else:
+                        cancel_failed.append(cid[:8])
     settled_ids = tuple(
         cid[:8]
         for cid in active_child_ids
-        if last_child_states.get(cid) not in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+        if cid not in cancelled_child_ids
+        and last_child_states.get(cid) not in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
     )
     still_running_ids = tuple(
         cid[:8]
         for cid in active_child_ids
-        if last_child_states.get(cid) in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+        if cid not in cancelled_child_ids
+        and last_child_states.get(cid) in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
     )
     return RecoveryReport(
         trigger=ev.trigger,
@@ -661,6 +892,8 @@ def handle_network_event(
         trigger_line=ev.line,
         children_settled=settled_ids,
         children_still_running=still_running_ids,
+        cancelled_stalled=tuple(cancelled_stalled),
+        cancel_failed=tuple(cancel_failed),
     )
 
 
@@ -688,6 +921,10 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
     ap.add_argument("--recovery-poll-s", type=float, default=DEFAULT_RECOVERY_POLL_S)
     ap.add_argument("--settle-s", type=float, default=DEFAULT_SETTLE_S)
     ap.add_argument("--child-settle-s", type=float, default=DEFAULT_CHILD_SETTLE_S)
+    ap.add_argument("--stall-cancel-s", type=float, default=DEFAULT_STALL_CANCEL_S)
+    ap.add_argument("--no-cancel-stalled", action="store_true", help="не отменять зависшие беседы через RPC")
+    ap.add_argument("--no-wake-after-cancel", action="store_true", help="не слать SendAgentMessage после отмены")
+    ap.add_argument("--wake-delay-s", type=float, default=DEFAULT_WAKE_DELAY_S)
     ap.add_argument("--idle-poll-s", type=float, default=DEFAULT_IDLE_POLL_S)
     ap.add_argument("--idle-streak", type=int, default=DEFAULT_IDLE_STREAK)
     ap.add_argument("--conversation-id", default=None, help="переопределить ID беседы для GetConversation")
@@ -708,6 +945,10 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
         recovery_poll_s=float(ns.recovery_poll_s),
         settle_s=float(ns.settle_s),
         child_settle_s=float(ns.child_settle_s),
+        stall_cancel_s=float(ns.stall_cancel_s),
+        cancel_stalled=not bool(ns.no_cancel_stalled),
+        wake_after_cancel=not bool(ns.no_wake_after_cancel),
+        wake_delay_s=float(ns.wake_delay_s),
         idle_poll_s=float(ns.idle_poll_s),
         idle_streak=int(ns.idle_streak),
         agy=agy,
@@ -720,11 +961,20 @@ def run_watch(config: WatchConfig) -> int:
     watch_socket_fn: Callable[[], socket.socket | None] | None = (
         (lambda: open_keepalive_socket(config.api_host, config.api_port)) if config.keepalive_watch else None
     )
-    read_state: Callable[[], RunState] | None = (
-        (lambda ep=config.agy: query_run_state(ep)) if config.agy is not None else None
+    read_snapshot: Callable[[], ConversationSnapshot] | None = (
+        (lambda ep=config.agy: query_conversation_snapshot(ep)) if config.agy is not None else None
     )
     list_children: Callable[[], Sequence[ChildConversation]] | None = (
         (lambda ep=config.agy: list_child_conversations(ep, ep.conversation_id)) if config.agy is not None else None
+    )
+    cancel_fn: Callable[[str], bool] | None = (
+        (
+            lambda cid, ep=config.agy: cancel_cascade_invocation(
+                ep, cid, kill_background_tasks=False, notify_parent=False
+            )
+        )
+        if config.agy is not None
+        else None
     )
     proc = subprocess.Popen(
         ["ip", "monitor", "route", "link"],
@@ -748,9 +998,23 @@ def run_watch(config: WatchConfig) -> int:
                 trigger,
                 config,
                 probe_fn=probe_fn,
-                read_state=read_state,
+                read_snapshot=read_snapshot,
                 list_children=list_children,
+                cancel_fn=cancel_fn,
             )
+            if report.settle.cancelled_parent and config.wake_after_cancel and config.agy is not None:
+                base_line = format_recovery_line(report)
+                wake_msg = (
+                    f"{base_line}\n"
+                    "[netwatch] Сеть восстановлена; зависший после смены IP ход был автоматически прерван "
+                    "(CancelCascadeInvocation), можно продолжать работу."
+                )
+                if config.mode == "once":
+                    ok = schedule_detached_wake(config.agy, wake_msg, delay_s=config.wake_delay_s)
+                    report = replace(report, wake_status="scheduled" if ok else "failed")
+                else:
+                    ok = send_agent_message(config.agy, config.agy.conversation_id, wake_msg)
+                    report = replace(report, wake_status="sent" if ok else "failed")
             print(format_recovery_line(report), flush=True)
             if config.mode == "once":
                 return 0
@@ -764,8 +1028,26 @@ def run_watch(config: WatchConfig) -> int:
             proc.kill()
 
 
+def _run_detached_wake_cli(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--send-wake", action="store_true")
+    ap.add_argument("--conversation-id", default=None)
+    ap.add_argument("--wake-delay-s", type=float, default=DEFAULT_WAKE_DELAY_S)
+    ap.add_argument("--wake-message", required=True)
+    ns = ap.parse_args(argv)
+    ep = agy_endpoint_from_env(env, conversation_id_override=ns.conversation_id)
+    if ep is None:
+        return 2
+    if ns.wake_delay_s > 0.0:
+        time.sleep(ns.wake_delay_s)
+    return 0 if send_agent_message(ep, ep.conversation_id, str(ns.wake_message)) else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    config = parse_args(argv, os.environ)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--send-wake" in args:
+        return _run_detached_wake_cli(args, os.environ)
+    config = parse_args(args, os.environ)
     return run_watch(config)
 
 

@@ -449,3 +449,223 @@ def test_handle_network_event_caps_child_grace_wait_when_local_child_stays_runni
     assert "children_settled=1(child-11)" in line
     assert "children_still_running=1(child-22)" in line
 
+
+def test_parse_conversation_snapshot_and_child_update_time() -> None:
+    snap = nw.parse_conversation_snapshot(
+        json.dumps({"state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-29T23:39:00Z"}}).encode()
+    )
+    assert snap == nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z")
+
+    children = nw.parse_child_conversations(
+        json.dumps({
+            "conversations": [
+                {
+                    "conversationId": "child-aaaa-1111",
+                    "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-29T23:39:01Z"},
+                }
+            ]
+        }).encode()
+    )
+    assert children == [
+        nw.ChildConversation(
+            conversation_id="child-aaaa-1111",
+            run_state="RUN_STATE_RUNNING",
+            update_time="2026-12-29T23:39:01Z",
+        )
+    ]
+
+
+def test_wait_for_idle_settle_cancels_stalled_parent_and_settles_to_idle() -> None:
+    clock = _FakeClock()
+    cancelled: list[float] = []
+    # Зависший updateTime на 18s (6 интервалов по 3s), после вызова cancel_fn переходит в CANCELLING -> 2× IDLE.
+    def _read_snapshot() -> nw.ConversationSnapshot:
+        if not cancelled:
+            return nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z")
+        elapsed_since_cancel = clock.monotonic() - cancelled[0]
+        if elapsed_since_cancel < 3.0:
+            return nw.ConversationSnapshot(run_state="RUN_STATE_CANCELLING", update_time="2026-12-29T23:39:18Z")
+        return nw.ConversationSnapshot(run_state="RUN_STATE_IDLE", update_time="2026-12-29T23:39:19Z")
+
+    def _cancel() -> bool:
+        cancelled.append(clock.monotonic())
+        return True
+
+    outcome = nw.wait_for_idle_settle(
+        read_snapshot=_read_snapshot,
+        settle_s=45.0,
+        poll_s=3.0,
+        required_streak=2,
+        stall_cancel_s=18.0,
+        cancel_fn=_cancel,
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert cancelled == [18.0]
+    assert outcome.status == "idle_confirmed"
+    assert outcome.cancelled_parent is True
+    assert outcome.cancel_failed is False
+    assert outcome.waited_s == 24.0
+
+
+def test_wait_for_idle_settle_does_not_cancel_actively_progressing_parent() -> None:
+    clock = _FakeClock()
+    cancelled: list[float] = []
+
+    def _read_snapshot() -> nw.ConversationSnapshot:
+        t = clock.monotonic()
+        if t < 24.0:
+            # updateTime меняется каждые 6s -> живой прогресс, НЕ зависший стрим.
+            bucket = int(t // 6.0)
+            return nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time=f"2026-12-29T23:39:{bucket:02d}Z")
+        return nw.ConversationSnapshot(run_state="RUN_STATE_IDLE", update_time="2026-12-29T23:39:24Z")
+
+    outcome = nw.wait_for_idle_settle(
+        read_snapshot=_read_snapshot,
+        settle_s=45.0,
+        poll_s=3.0,
+        required_streak=2,
+        stall_cancel_s=18.0,
+        cancel_fn=lambda: (cancelled.append(clock.monotonic()) or True),
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert cancelled == []
+    assert outcome.status == "idle_confirmed"
+    assert outcome.cancelled_parent is False
+
+
+def test_wait_for_idle_settle_records_cancel_failure_without_retrying() -> None:
+    clock = _FakeClock()
+    attempts = 0
+
+    def _cancel_fail() -> bool:
+        nonlocal attempts
+        attempts += 1
+        return False
+
+    outcome = nw.wait_for_idle_settle(
+        read_snapshot=lambda: nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z"),
+        settle_s=30.0,
+        poll_s=3.0,
+        required_streak=2,
+        stall_cancel_s=18.0,
+        cancel_fn=_cancel_fail,
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert attempts == 1
+    assert outcome.status == "timeout_still_running"
+    assert outcome.cancelled_parent is False
+    assert outcome.cancel_failed is True
+
+
+def test_handle_network_event_cancels_stalled_parent_and_stalled_child_but_spares_progressing_child() -> None:
+    clock = _FakeClock()
+    cancelled_ids: list[str] = []
+
+    def _cancel(cid: str) -> bool:
+        cancelled_ids.append(cid)
+        return True
+
+    def _read_snapshot() -> nw.ConversationSnapshot:
+        if "parent-0000" not in cancelled_ids:
+            return nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z")
+        return nw.ConversationSnapshot(run_state="RUN_STATE_IDLE", update_time="2026-12-29T23:39:20Z")
+
+    def _list_children() -> list[nw.ChildConversation]:
+        t = int(clock.monotonic())
+        return [
+            nw.ChildConversation("child-dead-1111", "RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z"),
+            nw.ChildConversation("child-live-2222", "RUN_STATE_RUNNING", update_time=f"2026-12-29T23:39:{t:02d}Z"),
+        ]
+
+    cfg = nw.WatchConfig(
+        mode="once",
+        api_host=nw.DEFAULT_AGY_API_HOST,
+        api_port=443,
+        product_repo=None,
+        probe_interval_s=30.0,
+        debounce_s=0.0,
+        recovery_poll_s=5.0,
+        settle_s=45.0,
+        idle_poll_s=3.0,
+        idle_streak=2,
+        agy=nw.AgyEndpoint(ls_address="127.0.0.1:1", csrf_token="tok", conversation_id="parent-0000"),
+        stall_cancel_s=18.0,
+        cancel_stalled=True,
+    )
+    report = nw.handle_network_event(
+        nw.TriggerEvent(trigger="route_or_link", line="default via 10.19.48.138 dev wlp3s0"),
+        cfg,
+        probe_fn=lambda: True,
+        read_snapshot=_read_snapshot,
+        list_children=_list_children,
+        cancel_fn=_cancel,
+        gateway_fn=lambda: "10.19.48.138 wlp3s0",
+        network_fn=lambda: "Pixel_6971",
+        git_fn=lambda _: "ok",
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert cancelled_ids == ["parent-0000", "child-dead-1111"]
+    assert report.settle.status == "idle_confirmed"
+    assert report.settle.cancelled_parent is True
+    assert report.cancelled_stalled == ("parent", "child-de")
+    assert report.children_still_running == ("child-li",)
+    line = nw.format_recovery_line(report)
+    assert "cancelled_stalled=2(parent,child-de)" in line
+    assert "children_still_running=1(child-li)" in line
+
+
+def test_handle_network_event_respects_no_cancel_stalled_flag_and_formats_wake_status() -> None:
+    clock = _FakeClock()
+    cancelled_ids: list[str] = []
+    cfg = nw.WatchConfig(
+        mode="once",
+        api_host=nw.DEFAULT_AGY_API_HOST,
+        api_port=443,
+        product_repo=None,
+        probe_interval_s=30.0,
+        debounce_s=0.0,
+        recovery_poll_s=5.0,
+        settle_s=24.0,
+        idle_poll_s=3.0,
+        idle_streak=2,
+        agy=nw.AgyEndpoint(ls_address="127.0.0.1:1", csrf_token="tok", conversation_id="parent-0000"),
+        stall_cancel_s=12.0,
+        cancel_stalled=False,
+    )
+    report = nw.handle_network_event(
+        nw.TriggerEvent(trigger="route_or_link", line="default via 10.19.48.138 dev wlp3s0"),
+        cfg,
+        probe_fn=lambda: True,
+        read_snapshot=lambda: nw.ConversationSnapshot(run_state="RUN_STATE_RUNNING", update_time="2026-12-29T23:39:00Z"),
+        cancel_fn=lambda cid: (cancelled_ids.append(cid) or True),
+        gateway_fn=lambda: "10.19.48.138 wlp3s0",
+        network_fn=lambda: "Pixel_6971",
+        git_fn=lambda _: "ok",
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert cancelled_ids == []
+    assert report.settle.status == "timeout_still_running"
+    assert "cancelled_stalled=" not in nw.format_recovery_line(report)
+
+    woke_report = nw.RecoveryReport(
+        trigger="route_or_link",
+        gateway="10.19.48.138 wlp3s0",
+        network_name="Pixel_6971",
+        api_host=nw.DEFAULT_AGY_API_HOST,
+        api_ok=True,
+        git_status="ok",
+        settle=nw.SettleOutcome(status="idle_confirmed", last_state="RUN_STATE_IDLE", waited_s=21.0, polls=8, cancelled_parent=True),
+        cancelled_stalled=("parent",),
+        cancel_failed=("child-99",),
+        wake_status="scheduled",
+    )
+    woke_line = nw.format_recovery_line(woke_report)
+    assert "cancelled_stalled=1(parent)" in woke_line
+    assert "cancel_failed=1(child-99)" in woke_line
+    assert "wake=scheduled" in woke_line
+
