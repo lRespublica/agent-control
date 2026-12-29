@@ -118,18 +118,25 @@ def agy_endpoint_from_env(
     return None
 
 
-def is_interesting_ip_line(line: str) -> bool:
-    """Отбирает значимые строки `ip monitor route link`: дефолтный маршрут или смена состояния несущей линка."""
+def classify_ip_line(line: str) -> Literal["down", "change", "ignore"]:
+    """Классифицирует строку `ip monitor route link`: явный обрыв (`down`), смена/продление (`change`), или шум."""
     text = line.strip()
     if not text:
-        return False
-    if "default" in text:
-        return True
-    if "NO-CARRIER" in text or "state UP" in text or "state DOWN" in text:
-        if ": lo:" in text or "docker" in text or "virbr" in text or "veth" in text or "br-" in text:
-            return False
-        return True
-    return False
+        return "ignore"
+    if ": lo:" in text or "docker" in text or "virbr" in text or "veth" in text or "br-" in text:
+        return "ignore"
+    if text.startswith("Deleted ") and "default" in text:
+        return "down"
+    if "NO-CARRIER" in text or "state DOWN" in text:
+        return "down"
+    if "default" in text or "state UP" in text:
+        return "change"
+    return "ignore"
+
+
+def is_interesting_ip_line(line: str) -> bool:
+    """Отбирает значимые строки `ip monitor route link`: дефолтный маршрут или смена состояния несущей линка."""
+    return classify_ip_line(line) != "ignore"
 
 
 def parse_run_state(payload: bytes) -> RunState:
@@ -309,15 +316,17 @@ def wait_for_network_event(
     *,
     probe_interval_s: float,
     debounce_s: float,
+    gateway_fn: Callable[[], str] = current_gateway,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> NetTrigger | None:
-    """Ждёт либо события `ip monitor route link`, либо падения TCP-пробы (`online -> offline`)."""
+    """Ждёт реального обрыва/переключения сети или падения TCP-пробы, игнорируя штатные RA/DHCP-продления."""
     stdout = monitor_proc.stdout
     if stdout is None:
         return None
     sel = selectors.DefaultSelector()
-    sel.register(stdout, selectors.EVENT_READ)
+    _ = sel.register(stdout, selectors.EVENT_READ)
     was_online = probe_fn()
+    last_gw = gateway_fn()
     try:
         while True:
             events = sel.select(timeout=probe_interval_s)
@@ -325,14 +334,23 @@ def wait_for_network_event(
                 line = stdout.readline()
                 if not line:
                     return None
-                if not is_interesting_ip_line(line):
+                kind = classify_ip_line(line)
+                if kind == "ignore":
                     continue
                 # Сливаем пачку смежных событий маршрута/линка и даём DHCP/DNS стабилизироваться.
+                saw_down = kind == "down"
                 sleep_fn(debounce_s)
                 while sel.select(timeout=0.1):
                     extra = stdout.readline()
                     if not extra:
                         break
+                    if classify_ip_line(extra) == "down":
+                        saw_down = True
+                if saw_down:
+                    return "route_or_link"
+                now_gw = gateway_fn()
+                if now_gw and now_gw == last_gw and probe_fn():
+                    continue
                 return "route_or_link"
             # Таймаут тишины `ip monitor`: проверяем реальный TCP-доступ до API модели.
             is_online = probe_fn()

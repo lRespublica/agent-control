@@ -140,6 +140,61 @@ def test_wait_for_network_event_detects_same_gateway_route_bounce() -> None:
             lambda: True,
             probe_interval_s=1.0,
             debounce_s=0.0,
+            gateway_fn=lambda: "192.168.100.1 wlan0",
+            sleep_fn=lambda _: None,
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+    assert trigger == "route_or_link"
+
+
+def test_wait_for_network_event_ignores_periodic_ipv6_ra_and_dhcp_renewals() -> None:
+    # Штатное продление IPv6 RA (`default via fe80::... proto ra expires ...`) при неизменном IPv4-шлюзе
+    # и живой TCP-пробе НЕ должно вызывать ложного пробуждения.
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('default via fe80::1 dev wlp3s0 proto ra metric 600 expires 1799sec', flush=True); "
+            "print('default via 192.168.100.1 dev wlp3s0 proto dhcp', flush=True)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        trigger = nw.wait_for_network_event(
+            proc,
+            lambda: True,
+            probe_interval_s=0.2,
+            debounce_s=0.0,
+            gateway_fn=lambda: "192.168.100.1 wlp3s0",
+            sleep_fn=lambda _: None,
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+    assert trigger is None
+
+
+def test_wait_for_network_event_fires_when_default_gateway_actually_changes() -> None:
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('default via 10.0.0.1 dev wlp3s0 proto dhcp', flush=True)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    gws = iter(["192.168.100.1 wlp3s0", "10.0.0.1 wlp3s0"])
+    try:
+        trigger = nw.wait_for_network_event(
+            proc,
+            lambda: True,
+            probe_interval_s=1.0,
+            debounce_s=0.0,
+            gateway_fn=lambda: next(gws),
             sleep_fn=lambda _: None,
         )
     finally:
