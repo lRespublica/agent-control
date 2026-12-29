@@ -84,6 +84,12 @@ class SettleOutcome:
 
 
 @dataclass(frozen=True)
+class TriggerEvent:
+    trigger: NetTrigger
+    line: str = ""
+
+
+@dataclass(frozen=True)
 class RecoveryReport:
     trigger: NetTrigger
     gateway: str
@@ -92,6 +98,7 @@ class RecoveryReport:
     api_ok: bool
     git_status: Literal["ok", "fail", "unchecked"]
     settle: SettleOutcome
+    trigger_line: str = ""
 
 
 def default_api_host(env: Mapping[str, str]) -> str:
@@ -313,9 +320,10 @@ def format_recovery_line(report: RecoveryReport) -> str:
         settle_str = f"session={report.settle.last_state}(settle-timeout {report.settle.waited_s:.1f}s)"
     else:
         settle_str = "session=unchecked"
+    line_part = f" line={report.trigger_line[:120]!r}" if report.trigger_line else ""
     return (
         f"NETWORK RECOVERED ({report.trigger}): now '{net}' via {gw}; "
-        f"git-remote={report.git_status} model-api({report.api_host})={api_str} {settle_str}"
+        f"git-remote={report.git_status} model-api({report.api_host})={api_str} {settle_str}{line_part}"
     )
 
 
@@ -342,7 +350,7 @@ def wait_for_network_event(
     debounce_s: float,
     gateway_fn: Callable[[], str] = current_gateway,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> NetTrigger | None:
+) -> TriggerEvent | None:
     """Ждёт реального обрыва/переключения сети или падения TCP-пробы, игнорируя штатные RA/DHCP-продления."""
     stdout = monitor_proc.stdout
     if stdout is None:
@@ -363,6 +371,7 @@ def wait_for_network_event(
                 if kind == "ignore":
                     continue
                 # Сливаем пачку смежных событий маршрута/линка и даём DHCP/DNS стабилизироваться.
+                first_line = line.strip()
                 saw_down = kind == "down"
                 sleep_fn(debounce_s)
                 while sel.select(timeout=0.1):
@@ -371,23 +380,25 @@ def wait_for_network_event(
                         break
                     if classify_ip_line(extra, active_dev=active_dev) == "down":
                         saw_down = True
+                        if kind != "down":
+                            first_line = extra.strip()
                 if saw_down:
-                    return "route_or_link"
+                    return TriggerEvent(trigger="route_or_link", line=first_line)
                 now_gw = gateway_fn()
                 if now_gw and now_gw == last_gw and probe_fn():
                     continue
-                return "route_or_link"
+                return TriggerEvent(trigger="route_or_link", line=first_line)
             # Таймаут тишины `ip monitor`: проверяем реальный TCP-доступ до API модели.
             is_online = probe_fn()
             if was_online and not is_online:
-                return "probe_offline"
+                return TriggerEvent(trigger="probe_offline", line="tcp-probe-failed")
             was_online = is_online
     finally:
         sel.close()
 
 
 def handle_network_event(
-    trigger: NetTrigger,
+    event: TriggerEvent | NetTrigger,
     config: WatchConfig,
     *,
     probe_fn: Callable[[], bool],
@@ -399,6 +410,7 @@ def handle_network_event(
     now_fn: Callable[[], float] = time.monotonic,
 ) -> RecoveryReport:
     """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE."""
+    ev = event if isinstance(event, TriggerEvent) else TriggerEvent(trigger=event)
     api_ok = wait_until_online(probe_fn, poll_s=config.recovery_poll_s, sleep_fn=sleep_fn)
     gw = gateway_fn()
     net = network_fn()
@@ -412,13 +424,14 @@ def handle_network_event(
         now_fn=now_fn,
     )
     return RecoveryReport(
-        trigger=trigger,
+        trigger=ev.trigger,
         gateway=gw,
         network_name=net,
         api_host=config.api_host,
         api_ok=api_ok,
         git_status=git_status,
         settle=settle,
+        trigger_line=ev.line,
     )
 
 

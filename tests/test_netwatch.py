@@ -120,7 +120,7 @@ def test_wait_for_network_event_detects_silent_upstream_outage_via_tcp_probe() -
     finally:
         proc.terminate()
         proc.wait(timeout=3)
-    assert trigger == "probe_offline"
+    assert trigger == nw.TriggerEvent(trigger="probe_offline", line="tcp-probe-failed")
 
 
 def test_wait_for_network_event_detects_same_gateway_route_bounce() -> None:
@@ -146,7 +146,9 @@ def test_wait_for_network_event_detects_same_gateway_route_bounce() -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=3)
-    assert trigger == "route_or_link"
+    assert trigger == nw.TriggerEvent(
+        trigger="route_or_link", line="Deleted default via 192.168.100.1 dev wlan0"
+    )
 
 
 def test_wait_for_network_event_ignores_periodic_ipv6_ra_and_dhcp_renewals() -> None:
@@ -232,7 +234,9 @@ def test_wait_for_network_event_fires_when_default_gateway_actually_changes() ->
     finally:
         proc.terminate()
         proc.wait(timeout=3)
-    assert trigger == "route_or_link"
+    assert trigger == nw.TriggerEvent(
+        trigger="route_or_link", line="default via 10.0.0.1 dev wlp3s0 proto dhcp"
+    )
 
 
 def test_handle_network_event_waits_for_recovery_then_two_idles_and_formats_report() -> None:
@@ -254,7 +258,7 @@ def test_handle_network_event_waits_for_recovery_then_two_idles_and_formats_repo
         agy=None,
     )
     report = nw.handle_network_event(
-        "probe_offline",
+        nw.TriggerEvent(trigger="probe_offline", line="tcp-probe-failed"),
         cfg,
         probe_fn=lambda: next(probes),
         read_state=lambda: next(state_it),
@@ -268,4 +272,7 @@ def test_handle_network_event_waits_for_recovery_then_two_idles_and_formats_repo
     assert report.settle.status == "idle_confirmed"
     line = nw.format_recovery_line(report)
     assert "NETWORK RECOVERED (probe_offline): now 'OfficeWiFi' via 192.168.100.1 wlan0;" in line
-    assert "git-remote=ok model-api(generativelanguage.googleapis.com)=ok session=IDLE(confirmed in 6.0s)" in line
+    assert (
+        "git-remote=ok model-api(generativelanguage.googleapis.com)=ok session=IDLE(confirmed in 6.0s) line='tcp-probe-failed'"
+        in line
+    )
