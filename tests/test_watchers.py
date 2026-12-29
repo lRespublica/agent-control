@@ -39,3 +39,12 @@ def test_every_watcher_script_parses() -> None:
     assert scripts
     for s in scripts:
         assert subprocess.run(["sh", "-n", str(s)]).returncode == 0, s
+
+
+def test_netwatch_wrappers_work_through_symlink_from_another_directory(tmp_path: Path) -> None:
+    for name in ("netwatch.sh", "netwatch-once.sh"):
+        link = tmp_path / name
+        link.symlink_to(HERE / "watchers" / name)
+        res = subprocess.run(["sh", str(link), "--help"], cwd=tmp_path, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "--settle-s" in res.stdout
