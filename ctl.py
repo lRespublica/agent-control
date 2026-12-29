@@ -937,11 +937,16 @@ def recorded_id(named: Path) -> str:
     return named.read_text(encoding="utf-8").strip() if named.exists() else ""
 
 
+def current_session_id() -> str:
+    """Current CLI session id: Claude Code's session id, or Antigravity's conversation id."""
+    return (os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+
+
 def mark_read(*marks: Path) -> None:
     """Only the dispatcher's own session marks a reading: another session's look does not open its gate (22 Dec)."""
     named = dispatcher_id_file()
     want = recorded_id(named) if named is not None else ""
-    if want and os.environ.get("CLAUDE_CODE_SESSION_ID") == want:
+    if want and current_session_id() == want:
         for m in marks:
             m.touch()
         return

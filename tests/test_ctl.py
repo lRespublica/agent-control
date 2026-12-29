@@ -3550,6 +3550,26 @@ def test_a_negated_decision_word_is_no_decision() -> None:
             ctl.none_gate({}, t_, None, "проверка")
 
 
+def test_mark_read_accepts_antigravity_conversation_id_for_dispatcher_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Antigravity sets ANTIGRAVITY_CONVERSATION_ID without CLAUDE_CODE_SESSION_ID: dispatcher opens the gate, workers do not."""
+    seed(tmp_path)
+    (tmp_path / "dispatcher-session-id").write_text("conv-disp-1\n", encoding="utf-8")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-worker-2")
+    worker_res = run(tmp_path, "slips")
+    assert worker_res.returncode == 0
+    assert "отметка о прочтении не поставлена" in worker_res.stderr
+    assert not (tmp_path / "slips-read").exists()
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-disp-1")
+    disp_res = run(tmp_path, "slips")
+    assert disp_res.returncode == 0
+    assert "отметка о прочтении не поставлена" not in disp_res.stderr
+    assert (tmp_path / "slips-read").exists()
+
+
 def test_the_dispatcher_adding_its_own_record_becomes_the_dispatchers_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """22 Dec: a reopened dispatcher's id was edited by hand; left stale, its own readings would not count."""
     seed(tmp_path)
