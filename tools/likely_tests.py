@@ -133,6 +133,7 @@ class CliArgs:
     minutes: float
     run: bool
     inside: Path | None
+    full: bool = False
 
 
 def part(path: str) -> str:
@@ -971,10 +972,12 @@ def run_and_record(top: Path, store_dir: Path, kept: Sequence[Pick], changed: Se
     frozen = Path(shutil.copy(__file__, plan.with_suffix(".py")))
     inside = shlex.join([sys.executable, str(frozen), "--inside", str(plan)])
     gate_anchor = next((p.test for p in kept if part(p.test) == "webapp"), kept[0].test)
+    run_env = {**os.environ, **own_db, "TEST_GATE_PYTEST": inside}
+    run_env.setdefault("TEST_GATE_MIN_FREE_GB", "2")
     code = subprocess.run(
         [sys.executable, str(top / "tooling/scripts/pytest_gate.py"), gate_anchor],
         cwd=top,
-        env={**os.environ, **own_db, "TEST_GATE_PYTEST": inside},
+        env=run_env,
     ).returncode
     ended = time.time()
     done = plan.with_suffix(".done")
@@ -1027,23 +1030,72 @@ def run_and_record(top: Path, store_dir: Path, kept: Sequence[Pick], changed: Se
     return 1 if failed_own or (set(codes.values()) - {0, 1}) else 0
 
 
+def _git_ok(top: Path, *args: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(top), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).returncode == 0
+
+
+def _changed_since_fork(top: Path, fork: str) -> list[str]:
+    return [
+        posixpath.normpath(p)
+        for p in git("-C", str(top), "diff", "--name-only", "--no-renames", fork).splitlines()
+        if p.strip()
+    ]
+
+
+def _incremental_changed(top: Path, base: str, fork: str) -> tuple[str, list[str]]:
+    """Narrow diff to post-push work + merge conflict resolutions when HEAD merges upstream after origin/<branch>."""
+    branch = git("-C", str(top), "branch", "--show-current").strip()
+    remote_ref = f"origin/{branch}"
+    if (
+        branch
+        and _git_ok(top, "rev-parse", "--verify", "-q", f"{remote_ref}^{{commit}}")
+        and _git_ok(top, "merge-base", "--is-ancestor", remote_ref, "HEAD")
+    ):
+        merges = git("-C", str(top), "rev-list", "--merges", f"{remote_ref}..HEAD").strip()
+        if merges:
+            own_commits = git(
+                "-C", str(top), "log", "--no-merges", "--name-only", "--pretty=format:",
+                f"{remote_ref}..HEAD", "--not", base,
+            ).splitlines()
+            conflict_files = git(
+                "-C", str(top), "log", "--merges", "--cc", "--name-only", "--pretty=format:",
+                f"{remote_ref}..HEAD",
+            ).splitlines()
+            working_tree = git("-C", str(top), "diff", "--name-only", "--no-renames", "HEAD").splitlines()
+            combined = sorted({
+                posixpath.normpath(p)
+                for p in (*own_commits, *conflict_files, *working_tree)
+                if p.strip() and (top / posixpath.normpath(p)).exists()
+            })
+            return remote_ref, combined
+    return fork, _changed_since_fork(top, fork)
+
+
 def _parse_cli(argv: Sequence[str] | None) -> CliArgs:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = ap.add_argument("--base", default="origin/main")
     _ = ap.add_argument("--minutes", type=float, default=10.0)
     _ = ap.add_argument("--run", action="store_true", help="run selected tests through pytest_gate and record the result")
+    _ = ap.add_argument("--full", action="store_true", help="force full fork..HEAD diff instead of incremental merge diff")
     _ = ap.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
     _ = ap.add_argument("_gate_passthrough", nargs="*", help=argparse.SUPPRESS)
     ns = ap.parse_args(argv)
     base_val: object = getattr(ns, "base", "origin/main")
     min_val: object = getattr(ns, "minutes", 10.0)
     run_val: object = getattr(ns, "run", False)
+    full_val: object = getattr(ns, "full", False)
     inside_val: object = getattr(ns, "inside", None)
     return CliArgs(
         base=base_val if isinstance(base_val, str) else "origin/main",
         minutes=float(min_val) if isinstance(min_val, (int, float)) else 10.0,
         run=bool(run_val),
         inside=inside_val if isinstance(inside_val, Path) else None,
+        full=bool(full_val),
     )
 
 
@@ -1054,13 +1106,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     top = Path(git("rev-parse", "--show-toplevel").strip())
     store_dir = cache_dir(top)
     fork = git("-C", str(top), "merge-base", args.base, "HEAD").strip()
-    changed = [
-        posixpath.normpath(p)
-        for p in git("-C", str(top), "diff", "--name-only", "--no-renames", fork).splitlines()
-        if p.strip()
-    ]
+    if args.full:
+        diff_base, changed = fork, _changed_since_fork(top, fork)
+    else:
+        diff_base, changed = _incremental_changed(top, args.base, fork)
     if not changed:
-        print(f"Нет правок относительно {args.base}.")
+        label = diff_base if diff_base != fork else args.base
+        print(f"Нет правок относительно {label}.")
         return 0
     has_paramiko = find_spec("paramiko") is not None
     edited = {
@@ -1076,7 +1128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sources = read_sources(top, store_dir, blobs, edited)
     failures = _parse_failure_map(_load_json(store_dir / "failures.json"))
     seconds = _parse_float_map(_load_json(store_dir / "seconds.json"))
-    diffs = diff_tokens_by_file(top, fork, changed)
+    diffs = diff_tokens_by_file(top, diff_base, changed)
     changed_tests, aff = file_affinities(changed, sources, failures, diffs, seconds, has_paramiko=has_paramiko)
     kept = select_tests(changed_tests, aff, seconds, args.minutes * 60.0)
     candidate_total = len({t for tmap in aff.values() for t in tmap} | set(changed_tests))

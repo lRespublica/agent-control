@@ -276,3 +276,115 @@ def test_handle_network_event_waits_for_recovery_then_two_idles_and_formats_repo
         "git-remote=ok model-api(generativelanguage.googleapis.com)=ok session=IDLE(confirmed in 6.0s) line='tcp-probe-failed'"
         in line
     )
+
+
+def test_wait_for_network_event_keepalive_eof_triggers_immediately_when_probe_fails() -> None:
+    import socket
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.close()  # Immediate EOF on `a`
+    probes = iter([True, False])
+    try:
+        trigger = nw.wait_for_network_event(
+            proc,
+            lambda: next(probes),
+            probe_interval_s=30.0,
+            debounce_s=0.0,
+            watch_socket_fn=lambda: a,
+            sleep_fn=lambda _: None,
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+    assert trigger == nw.TriggerEvent(trigger="tcp_reset", line="tcp-keepalive-eof-probe-failed")
+
+
+def test_wait_for_network_event_keepalive_graceful_idle_eof_reconnects_without_false_positive() -> None:
+    import socket
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.15)"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    a1, b1 = socket.socketpair()
+    a1.setblocking(False)
+    b1.close()  # Graceful server idle close
+    a2, b2 = socket.socketpair()
+    a2.setblocking(False)
+    socks = iter([a1, a2])
+    try:
+        trigger = nw.wait_for_network_event(
+            proc,
+            lambda: True,
+            probe_interval_s=5.0,
+            debounce_s=0.0,
+            watch_socket_fn=lambda: next(socks, None),
+            sleep_fn=lambda _: None,
+        )
+    finally:
+        b2.close()
+        proc.terminate()
+        proc.wait(timeout=3)
+    assert trigger is None
+
+
+def test_parse_child_conversations_and_handle_network_event_waits_for_active_children() -> None:
+    payload = json.dumps({
+        "conversations": [
+            {"conversationId": "child-1111-aaaa", "state": {"runState": "RUN_STATE_RUNNING"}},
+            {"conversationId": "child-2222-bbbb", "state": {"runState": "RUN_STATE_IDLE"}},
+        ]
+    }).encode("utf-8")
+    parsed = nw.parse_child_conversations(payload)
+    assert parsed == [
+        nw.ChildConversation(conversation_id="child-1111-aaaa", run_state="RUN_STATE_RUNNING"),
+        nw.ChildConversation(conversation_id="child-2222-bbbb", run_state="RUN_STATE_IDLE"),
+    ]
+    assert nw.parse_child_conversations(b"{bad json") == []
+
+    clock = _FakeClock()
+    # Initial snapshot sees child-1111-aaaa RUNNING; poll 1 still RUNNING; polls 2 & 3 IDLE
+    child_snapshots: list[list[nw.ChildConversation]] = [
+        [nw.ChildConversation("child-1111-aaaa", "RUN_STATE_RUNNING"), nw.ChildConversation("child-2222-bbbb", "RUN_STATE_IDLE")],
+        [nw.ChildConversation("child-1111-aaaa", "RUN_STATE_RUNNING")],
+        [nw.ChildConversation("child-1111-aaaa", "RUN_STATE_IDLE")],
+        [nw.ChildConversation("child-1111-aaaa", "RUN_STATE_IDLE")],
+    ]
+    child_it = iter(child_snapshots)
+    cfg = nw.WatchConfig(
+        mode="once",
+        api_host=nw.DEFAULT_AGY_API_HOST,
+        api_port=443,
+        product_repo=None,
+        probe_interval_s=30.0,
+        debounce_s=0.0,
+        recovery_poll_s=5.0,
+        settle_s=120.0,
+        idle_poll_s=3.0,
+        idle_streak=2,
+        agy=None,
+    )
+    report = nw.handle_network_event(
+        nw.TriggerEvent(trigger="tcp_reset", line="tcp-keepalive-eof-probe-failed"),
+        cfg,
+        probe_fn=lambda: True,
+        read_state=lambda: "RUN_STATE_IDLE",
+        list_children=lambda: next(child_it, []),
+        gateway_fn=lambda: "192.168.100.1 wlp3s0",
+        network_fn=lambda: "HomeWiFi",
+        git_fn=lambda _: "ok",
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert report.settle == nw.SettleOutcome(status="idle_confirmed", last_state="RUN_STATE_IDLE", waited_s=6.0, polls=3)
+    assert report.children_settled == ("child-11",)
+    line = nw.format_recovery_line(report)
+    assert "children_settled=1(child-11)" in line
+

@@ -239,3 +239,139 @@ def test_run_and_record_passes_positional_anchor_to_pytest_gate_and_inside_accep
     assert (store / "trial.jsonl").exists()
 
 
+def test_run_and_record_defaults_min_free_gb_to_2_and_preserves_caller_override(tmp_path: Path, monkeypatch) -> None:
+    gate_dir = tmp_path / "tooling/scripts"
+    gate_dir.mkdir(parents=True)
+    seen_env = tmp_path / "gate_env.json"
+    (gate_dir / "pytest_gate.py").write_text(
+        "import json, os, shlex, subprocess, sys\n"
+        f"open({str(seen_env)!r}, 'w').write(json.dumps({{'min_free': os.environ.get('TEST_GATE_MIN_FREE_GB')}}))\n"
+        "cmd = shlex.split(os.environ['TEST_GATE_PYTEST']) + sys.argv[1:]\n"
+        "sys.exit(subprocess.run(cmd).returncode)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tooling/tests").mkdir(parents=True)
+    (tmp_path / "tooling/tests/test_b.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_pytest = bin_dir / "pytest"
+    fake_pytest.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "xml = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--junitxml='))\n"
+        "open(xml, 'w').write('<testsuite tests=\"1\"><testcase classname=\"t\" name=\"ok\"/></testsuite>')\n",
+        encoding="utf-8",
+    )
+    fake_pytest.chmod(0o755)
+
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+    store = tmp_path / "cache"
+    kept = [lt.Pick("tooling/tests/test_b.py", "uses it", 1.0, 1.0)]
+    monkeypatch.setenv("PATH", f"{bin_dir}:{lt.os.environ.get('PATH', '')}")
+
+    monkeypatch.delenv("TEST_GATE_MIN_FREE_GB", raising=False)
+    assert lt.run_and_record(tmp_path, store, kept, ["tooling/b.py"]) == 0
+    assert json.loads(seen_env.read_text(encoding="utf-8"))["min_free"] == "2"
+
+    monkeypatch.setenv("TEST_GATE_MIN_FREE_GB", "6")
+    assert lt.run_and_record(tmp_path, store, kept, ["tooling/b.py"]) == 0
+    assert json.loads(seen_env.read_text(encoding="utf-8"))["min_free"] == "6"
+
+
+def _init_branch_with_remote(tmp_path: Path) -> tuple[Path, Path]:
+    import subprocess
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=work, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=work, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=work, check=True)
+    (work / "shared.py").write_text("x = 1\n", encoding="utf-8")
+    (work / "upstream.py").write_text("u = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=work, check=True)
+
+    # Feature branch with one pushed commit
+    subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=work, check=True)
+    (work / "feature.py").write_text("f = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat work"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "feat"], cwd=work, check=True)
+    return bare, work
+
+
+def test_incremental_changed_clean_merge_returns_empty_and_full_flag_restores_fork_diff(tmp_path: Path) -> None:
+    import subprocess
+    _, work = _init_branch_with_remote(tmp_path)
+
+    # Upstream main advances on an unrelated file
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=work, check=True)
+    (work / "upstream.py").write_text("u = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "upstream.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "upstream"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=work, check=True)
+
+    # Clean merge of origin/main into feat
+    subprocess.run(["git", "checkout", "-q", "feat"], cwd=work, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "origin/main"], cwd=work, check=True)
+
+    fork = lt.git("-C", str(work), "merge-base", "origin/main", "HEAD").strip()
+    ref, changed = lt._incremental_changed(work, "origin/main", fork)
+    assert ref == "origin/feat"
+    assert changed == []
+
+    assert lt._parse_cli(["--full"]).full is True
+    assert lt._changed_since_fork(work, fork) == ["feature.py"]
+
+
+def test_incremental_changed_conflict_resolution_and_post_merge_commit(tmp_path: Path) -> None:
+    import subprocess
+    _, work = _init_branch_with_remote(tmp_path)
+
+    # Edit shared.py on feat and push to origin/feat
+    (work / "shared.py").write_text("x = 'feat'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat edit shared"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "feat"], cwd=work, check=True)
+
+    # Conflicting edit to shared.py + clean edit to upstream.py on origin/main
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=work, check=True)
+    (work / "shared.py").write_text("x = 'main'\n", encoding="utf-8")
+    (work / "upstream.py").write_text("u = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.py", "upstream.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "main conflict"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=work, check=True)
+
+    # Merge origin/main into feat and resolve conflict in shared.py
+    subprocess.run(["git", "checkout", "-q", "feat"], cwd=work, check=True)
+    res = subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=work, capture_output=True)
+    assert res.returncode != 0
+    (work / "shared.py").write_text("x = 'both'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "--no-edit"], cwd=work, check=True)
+
+    fork = lt.git("-C", str(work), "merge-base", "origin/main", "HEAD").strip()
+    ref, changed = lt._incremental_changed(work, "origin/main", fork)
+    assert ref == "origin/feat"
+    assert changed == ["shared.py"]
+
+    # Add a new non-merge commit after the merge
+    (work / "extra.py").write_text("e = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "extra.py"], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "post-merge work"], cwd=work, check=True)
+
+    ref2, changed2 = lt._incremental_changed(work, "origin/main", fork)
+    assert ref2 == "origin/feat"
+    assert changed2 == ["extra.py", "shared.py"]
+
+
+

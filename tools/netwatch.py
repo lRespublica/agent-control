@@ -44,6 +44,7 @@ RunState: TypeAlias = Literal[
 NetTrigger: TypeAlias = Literal[
     "route_or_link",
     "probe_offline",
+    "tcp_reset",
 ]
 SettleStatus: TypeAlias = Literal[
     "idle_confirmed",
@@ -73,6 +74,13 @@ class WatchConfig:
     idle_poll_s: float
     idle_streak: int
     agy: AgyEndpoint | None
+    keepalive_watch: bool = True
+
+
+@dataclass(frozen=True)
+class ChildConversation:
+    conversation_id: str
+    run_state: RunState
 
 
 @dataclass(frozen=True)
@@ -99,6 +107,7 @@ class RecoveryReport:
     git_status: Literal["ok", "fail", "unchecked"]
     settle: SettleOutcome
     trigger_line: str = ""
+    children_settled: tuple[str, ...] = ()
 
 
 def default_api_host(env: Mapping[str, str]) -> str:
@@ -133,7 +142,8 @@ def active_device_from_gateway(gateway: str) -> str:
 
 def _link_event_device(text: str) -> str | None:
     """Если строка принадлежит `ip monitor link` (`\"<idx>: <dev>: ...\"`), возвращает `<dev>`, иначе `None`."""
-    parts = text.split(":", 2)
+    cleaned = text[len("Deleted "):].lstrip() if text.startswith("Deleted ") else text
+    parts = cleaned.split(":", 2)
     if len(parts) < 3 or not parts[0].strip().isdigit():
         return None
     dev = parts[1].strip()
@@ -170,6 +180,16 @@ def is_interesting_ip_line(line: str, *, active_dev: str = "") -> bool:
     return classify_ip_line(line, active_dev=active_dev) != "ignore"
 
 
+def _parse_run_state_value(raw: object) -> RunState:
+    if raw == "RUN_STATE_IDLE":
+        return "RUN_STATE_IDLE"
+    if raw == "RUN_STATE_RUNNING":
+        return "RUN_STATE_RUNNING"
+    if raw == "RUN_STATE_CANCELLING":
+        return "RUN_STATE_CANCELLING"
+    return "UNKNOWN"
+
+
 def parse_run_state(payload: bytes) -> RunState:
     """Строго разбирает `state.runState` из JSON-ответа `GetConversation`."""
     try:
@@ -181,14 +201,59 @@ def parse_run_state(payload: bytes) -> RunState:
     state_obj = parsed.get("state")
     if not isinstance(state_obj, dict):
         return "UNKNOWN"
-    raw = state_obj.get("runState")
-    if raw == "RUN_STATE_IDLE":
-        return "RUN_STATE_IDLE"
-    if raw == "RUN_STATE_RUNNING":
-        return "RUN_STATE_RUNNING"
-    if raw == "RUN_STATE_CANCELLING":
-        return "RUN_STATE_CANCELLING"
-    return "UNKNOWN"
+    return _parse_run_state_value(state_obj.get("runState"))
+
+
+def parse_child_conversations(payload: bytes) -> list[ChildConversation]:
+    """Строго разбирает список дочерних бесед из JSON-ответа `ListConversations`."""
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_items = parsed.get("conversations")
+    if not isinstance(raw_items, list):
+        raw_items = parsed.get("summaries")
+    if not isinstance(raw_items, list):
+        return []
+    out: list[ChildConversation] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("conversationId") or item.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            continue
+        state_obj = item.get("state")
+        raw_state = state_obj.get("runState") if isinstance(state_obj, dict) else item.get("runState")
+        out.append(ChildConversation(conversation_id=cid.strip(), run_state=_parse_run_state_value(raw_state)))
+    return out
+
+
+def list_child_conversations(
+    endpoint: AgyEndpoint,
+    parent_id: str,
+    *,
+    timeout_s: float = 4.0,
+) -> list[ChildConversation]:
+    """Читает дочерние беседы (`ListConversations`) через локальный Connect API; при ошибке возвращает `[]`."""
+    url = f"http://{endpoint.ls_address}/product.v1.ConversationService/ListConversations"
+    body = json.dumps({"parentConversationId": parent_id, "pageSize": 50}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": endpoint.csrf_token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return parse_child_conversations(resp.read())
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return []
 
 
 def query_run_state(endpoint: AgyEndpoint, *, timeout_s: float = 4.0) -> RunState:
@@ -218,12 +283,15 @@ def wait_for_idle_settle(
     settle_s: float,
     poll_s: float,
     required_streak: int,
+    list_children: Callable[[], Sequence[ChildConversation]] | None = None,
+    active_child_ids: Sequence[str] = (),
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> SettleOutcome:
-    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` с шагом `poll_s`, но не дольше `settle_s`."""
+    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` (и завершения активных дочерних бесед) до `settle_s`."""
     if read_state is None:
         return SettleOutcome(status="api_unavailable", last_state="UNKNOWN", waited_s=0.0, polls=0)
+    tracked_children = frozenset(active_child_ids)
     started = now_fn()
     deadline = started + max(0.0, settle_s)
     streak = 0
@@ -232,7 +300,14 @@ def wait_for_idle_settle(
     while True:
         last_state = read_state()
         polls += 1
-        if last_state == "RUN_STATE_IDLE":
+        children_busy = False
+        if tracked_children and list_children is not None:
+            states_by_id = {c.conversation_id: c.run_state for c in list_children()}
+            children_busy = any(
+                states_by_id.get(cid) in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+                for cid in tracked_children
+            )
+        if last_state == "RUN_STATE_IDLE" and not children_busy:
             streak += 1
             if streak >= max(1, required_streak):
                 return SettleOutcome(
@@ -245,14 +320,51 @@ def wait_for_idle_settle(
             streak = 0
         remaining = deadline - now_fn()
         if remaining <= 0.0:
-            status: SettleStatus = "api_unavailable" if last_state == "UNKNOWN" else "timeout_still_running"
+            effective_state: RunState = "RUN_STATE_RUNNING" if children_busy and last_state == "RUN_STATE_IDLE" else last_state
+            status: SettleStatus = "api_unavailable" if effective_state == "UNKNOWN" else "timeout_still_running"
             return SettleOutcome(
                 status=status,
-                last_state=last_state,
+                last_state=effective_state,
                 waited_s=round(now_fn() - started, 1),
                 polls=polls,
             )
         sleep_fn(min(poll_s, remaining))
+
+
+def open_keepalive_socket(
+    host: str,
+    port: int,
+    *,
+    timeout_s: float = 4.0,
+    keepidle_s: int = 10,
+    keepintvl_s: int = 5,
+    keepcnt: int = 2,
+    user_timeout_ms: int = 20000,
+) -> socket.socket | None:
+    """Открывает постоянный TCP-сокет с Linux keepalive к API модели для быстрого обнаружения обрыва."""
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout_s)
+    except OSError:
+        return None
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt_name, val in (
+            ("TCP_KEEPIDLE", keepidle_s),
+            ("TCP_KEEPINTVL", keepintvl_s),
+            ("TCP_KEEPCNT", keepcnt),
+            ("TCP_USER_TIMEOUT", user_timeout_ms),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except OSError:
+                    pass
+        sock.setblocking(False)
+        return sock
+    except OSError:
+        sock.close()
+        return None
 
 
 def probe_tcp(host: str, port: int, *, timeout_s: float = 4.0) -> bool:
@@ -320,10 +432,16 @@ def format_recovery_line(report: RecoveryReport) -> str:
         settle_str = f"session={report.settle.last_state}(settle-timeout {report.settle.waited_s:.1f}s)"
     else:
         settle_str = "session=unchecked"
+    children_part = (
+        f" children_settled={len(report.children_settled)}({','.join(report.children_settled)})"
+        if report.children_settled
+        else ""
+    )
     line_part = f" line={report.trigger_line[:120]!r}" if report.trigger_line else ""
     return (
         f"NETWORK RECOVERED ({report.trigger}): now '{net}' via {gw}; "
-        f"git-remote={report.git_status} model-api({report.api_host})={api_str} {settle_str}{line_part}"
+        f"git-remote={report.git_status} model-api({report.api_host})={api_str} "
+        f"{settle_str}{children_part}{line_part}"
     )
 
 
@@ -349,21 +467,72 @@ def wait_for_network_event(
     probe_interval_s: float,
     debounce_s: float,
     gateway_fn: Callable[[], str] = current_gateway,
+    watch_socket_fn: Callable[[], socket.socket | None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> TriggerEvent | None:
-    """Ждёт реального обрыва/переключения сети или падения TCP-пробы, игнорируя штатные RA/DHCP-продления."""
+    """Ждёт реального обрыва/переключения сети, сброса keepalive-сокета или падения TCP-пробы."""
     stdout = monitor_proc.stdout
     if stdout is None:
         return None
     sel = selectors.DefaultSelector()
-    _ = sel.register(stdout, selectors.EVENT_READ)
+    _ = sel.register(stdout, selectors.EVENT_READ, data="ip")
+    watch_sock: socket.socket | None = None
+
+    def _open_watch_sock() -> None:
+        nonlocal watch_sock
+        if watch_socket_fn is None or watch_sock is not None:
+            return
+        sock = watch_socket_fn()
+        if sock is not None:
+            try:
+                _ = sel.register(sock, selectors.EVENT_READ, data="tcp")
+                watch_sock = sock
+            except (OSError, ValueError):
+                sock.close()
+
+    def _close_watch_sock() -> None:
+        nonlocal watch_sock
+        if watch_sock is not None:
+            try:
+                _ = sel.unregister(watch_sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                watch_sock.close()
+            except OSError:
+                pass
+            watch_sock = None
+
     was_online = probe_fn()
     last_gw = gateway_fn()
     active_dev = active_device_from_gateway(last_gw)
+    if was_online:
+        _open_watch_sock()
     try:
         while True:
             events = sel.select(timeout=probe_interval_s)
             if events:
+                ip_ready = False
+                for key, _ in events:
+                    if key.data == "tcp" and watch_sock is not None:
+                        try:
+                            chunk = watch_sock.recv(1)
+                        except OSError as exc:
+                            _close_watch_sock()
+                            if not probe_fn():
+                                return TriggerEvent(trigger="tcp_reset", line=f"tcp-keepalive-error:{exc}")
+                            _open_watch_sock()
+                            continue
+                        if chunk == b"":
+                            _close_watch_sock()
+                            if not probe_fn():
+                                return TriggerEvent(trigger="tcp_reset", line="tcp-keepalive-eof-probe-failed")
+                            _open_watch_sock()
+                            continue
+                    elif key.data == "ip":
+                        ip_ready = True
+                if not ip_ready:
+                    continue
                 line = stdout.readline()
                 if not line:
                     return None
@@ -374,7 +543,7 @@ def wait_for_network_event(
                 first_line = line.strip()
                 saw_down = kind == "down"
                 sleep_fn(debounce_s)
-                while sel.select(timeout=0.1):
+                while any(k.data == "ip" for k, _ in sel.select(timeout=0.1)):
                     extra = stdout.readline()
                     if not extra:
                         break
@@ -392,8 +561,11 @@ def wait_for_network_event(
             is_online = probe_fn()
             if was_online and not is_online:
                 return TriggerEvent(trigger="probe_offline", line="tcp-probe-failed")
+            if is_online and watch_sock is None:
+                _open_watch_sock()
             was_online = is_online
     finally:
+        _close_watch_sock()
         sel.close()
 
 
@@ -403,23 +575,33 @@ def handle_network_event(
     *,
     probe_fn: Callable[[], bool],
     read_state: Callable[[], RunState] | None,
+    list_children: Callable[[], Sequence[ChildConversation]] | None = None,
     gateway_fn: Callable[[], str] = current_gateway,
     network_fn: Callable[[], str] = current_network_name,
     git_fn: Callable[[Path | None], Literal["ok", "fail", "unchecked"]] = check_git_remote,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> RecoveryReport:
-    """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE."""
+    """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE (+ дочерние беседы)."""
     ev = event if isinstance(event, TriggerEvent) else TriggerEvent(trigger=event)
     api_ok = wait_until_online(probe_fn, poll_s=config.recovery_poll_s, sleep_fn=sleep_fn)
     gw = gateway_fn()
     net = network_fn()
     git_status = git_fn(config.product_repo)
+    active_child_ids: tuple[str, ...] = ()
+    if list_children is not None:
+        active_child_ids = tuple(
+            c.conversation_id
+            for c in list_children()
+            if c.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+        )
     settle = wait_for_idle_settle(
         read_state,
         settle_s=config.settle_s,
         poll_s=config.idle_poll_s,
         required_streak=config.idle_streak,
+        list_children=list_children,
+        active_child_ids=active_child_ids,
         sleep_fn=sleep_fn,
         now_fn=now_fn,
     )
@@ -432,6 +614,7 @@ def handle_network_event(
         git_status=git_status,
         settle=settle,
         trigger_line=ev.line,
+        children_settled=tuple(cid[:8] for cid in active_child_ids),
     )
 
 
@@ -462,6 +645,7 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
     ap.add_argument("--idle-streak", type=int, default=DEFAULT_IDLE_STREAK)
     ap.add_argument("--conversation-id", default=None, help="переопределить ID беседы для GetConversation")
     ap.add_argument("--product-repo", default=None, help="путь к git-репозиторию для проверки ls-remote")
+    ap.add_argument("--no-keepalive-watch", action="store_true", help="отключить постоянный TCP keepalive сокет")
     ns = ap.parse_args(argv)
     mode: WatchMode = "once" if ns.once else "stream"
     api_host = str(ns.api_host) if ns.api_host else default_api_host(env)
@@ -479,13 +663,20 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
         idle_poll_s=float(ns.idle_poll_s),
         idle_streak=int(ns.idle_streak),
         agy=agy,
+        keepalive_watch=not bool(ns.no_keepalive_watch),
     )
 
 
 def run_watch(config: WatchConfig) -> int:
     probe_fn = lambda: probe_tcp(config.api_host, config.api_port)
+    watch_socket_fn: Callable[[], socket.socket | None] | None = (
+        (lambda: open_keepalive_socket(config.api_host, config.api_port)) if config.keepalive_watch else None
+    )
     read_state: Callable[[], RunState] | None = (
         (lambda ep=config.agy: query_run_state(ep)) if config.agy is not None else None
+    )
+    list_children: Callable[[], Sequence[ChildConversation]] | None = (
+        (lambda ep=config.agy: list_child_conversations(ep, ep.conversation_id)) if config.agy is not None else None
     )
     proc = subprocess.Popen(
         ["ip", "monitor", "route", "link"],
@@ -501,6 +692,7 @@ def run_watch(config: WatchConfig) -> int:
                 probe_fn,
                 probe_interval_s=config.probe_interval_s,
                 debounce_s=config.debounce_s,
+                watch_socket_fn=watch_socket_fn,
             )
             if trigger is None:
                 return 0
@@ -509,6 +701,7 @@ def run_watch(config: WatchConfig) -> int:
                 config,
                 probe_fn=probe_fn,
                 read_state=read_state,
+                list_children=list_children,
             )
             print(format_recovery_line(report), flush=True)
             if config.mode == "once":
