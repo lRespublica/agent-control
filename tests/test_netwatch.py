@@ -180,6 +180,35 @@ def test_wait_for_network_event_ignores_periodic_ipv6_ra_and_dhcp_renewals() -> 
     assert trigger is None
 
 
+def test_wait_for_network_event_ignores_unrelated_inactive_interface_no_carrier() -> None:
+    # Неподключённый порт Ethernet `enp2s0` при активном маршруте через `wlp3s0` не должен будить сторож;
+    # а вот `NO-CARRIER` на самом активном `wlp3s0` — реальный обрыв (`down`).
+    unrelated = "2: enp2s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc fq_codel state DOWN group default"
+    active_down = "3: wlp3s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN group default"
+    assert nw.classify_ip_line(unrelated, active_dev="wlp3s0") == "ignore"
+    assert nw.classify_ip_line(active_down, active_dev="wlp3s0") == "down"
+    assert nw.classify_ip_line(unrelated, active_dev="") == "down"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", f"print({unrelated!r}, flush=True)"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        trigger = nw.wait_for_network_event(
+            proc,
+            lambda: True,
+            probe_interval_s=0.2,
+            debounce_s=0.0,
+            gateway_fn=lambda: "192.168.100.1 wlp3s0",
+            sleep_fn=lambda _: None,
+        )
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+    assert trigger is None
+
+
 def test_wait_for_network_event_fires_when_default_gateway_actually_changes() -> None:
     proc = subprocess.Popen(
         [

@@ -118,7 +118,22 @@ def agy_endpoint_from_env(
     return None
 
 
-def classify_ip_line(line: str) -> Literal["down", "change", "ignore"]:
+def active_device_from_gateway(gateway: str) -> str:
+    """Извлекает имя сетевого интерфейса из строки `\"<ip> <dev>\"` (`current_gateway`)."""
+    parts = gateway.split()
+    return parts[1] if len(parts) >= 2 else ""
+
+
+def _link_event_device(text: str) -> str | None:
+    """Если строка принадлежит `ip monitor link` (`\"<idx>: <dev>: ...\"`), возвращает `<dev>`, иначе `None`."""
+    parts = text.split(":", 2)
+    if len(parts) < 3 or not parts[0].strip().isdigit():
+        return None
+    dev = parts[1].strip()
+    return dev.split("@", 1)[0] if dev else None
+
+
+def classify_ip_line(line: str, *, active_dev: str = "") -> Literal["down", "change", "ignore"]:
     """Классифицирует строку `ip monitor route link`: явный обрыв (`down`), смена/продление (`change`), или шум."""
     text = line.strip()
     if not text:
@@ -129,16 +144,23 @@ def classify_ip_line(line: str) -> Literal["down", "change", "ignore"]:
         return "change" if "default" in text else "ignore"
     if text.startswith("Deleted ") and "default" in text:
         return "down"
+    if "default" in text:
+        return "change"
+    link_dev = _link_event_device(text)
     if "NO-CARRIER" in text or "state DOWN" in text:
+        if active_dev and link_dev is not None and link_dev != active_dev:
+            return "ignore"
         return "down"
-    if "default" in text or "state UP" in text:
+    if "state UP" in text:
+        if active_dev and link_dev is not None and link_dev != active_dev:
+            return "ignore"
         return "change"
     return "ignore"
 
 
-def is_interesting_ip_line(line: str) -> bool:
+def is_interesting_ip_line(line: str, *, active_dev: str = "") -> bool:
     """Отбирает значимые строки `ip monitor route link`: дефолтный маршрут или смена состояния несущей линка."""
-    return classify_ip_line(line) != "ignore"
+    return classify_ip_line(line, active_dev=active_dev) != "ignore"
 
 
 def parse_run_state(payload: bytes) -> RunState:
@@ -329,6 +351,7 @@ def wait_for_network_event(
     _ = sel.register(stdout, selectors.EVENT_READ)
     was_online = probe_fn()
     last_gw = gateway_fn()
+    active_dev = active_device_from_gateway(last_gw)
     try:
         while True:
             events = sel.select(timeout=probe_interval_s)
@@ -336,7 +359,7 @@ def wait_for_network_event(
                 line = stdout.readline()
                 if not line:
                     return None
-                kind = classify_ip_line(line)
+                kind = classify_ip_line(line, active_dev=active_dev)
                 if kind == "ignore":
                     continue
                 # Сливаем пачку смежных событий маршрута/линка и даём DHCP/DNS стабилизироваться.
@@ -346,7 +369,7 @@ def wait_for_network_event(
                     extra = stdout.readline()
                     if not extra:
                         break
-                    if classify_ip_line(extra) == "down":
+                    if classify_ip_line(extra, active_dev=active_dev) == "down":
                         saw_down = True
                 if saw_down:
                     return "route_or_link"
