@@ -385,6 +385,67 @@ def test_parse_child_conversations_and_handle_network_event_waits_for_active_chi
     )
     assert report.settle == nw.SettleOutcome(status="idle_confirmed", last_state="RUN_STATE_IDLE", waited_s=6.0, polls=3)
     assert report.children_settled == ("child-11",)
+    assert report.children_still_running == ()
     line = nw.format_recovery_line(report)
     assert "children_settled=1(child-11)" in line
+    assert "children_still_running=" not in line
+
+
+def test_handle_network_event_caps_child_grace_wait_when_local_child_stays_running() -> None:
+    clock = _FakeClock()
+    # child-1111-aaaa settles to IDLE; child-2222-bbbb stays RUNNING on a local command (e.g. pytest/local vm).
+    child_snapshots: list[list[nw.ChildConversation]] = [
+        [
+            nw.ChildConversation("child-1111-aaaa", "RUN_STATE_RUNNING"),
+            nw.ChildConversation("child-2222-bbbb", "RUN_STATE_RUNNING"),
+        ],
+        [
+            nw.ChildConversation("child-1111-aaaa", "RUN_STATE_IDLE"),
+            nw.ChildConversation("child-2222-bbbb", "RUN_STATE_RUNNING"),
+        ],
+        [
+            nw.ChildConversation("child-1111-aaaa", "RUN_STATE_IDLE"),
+            nw.ChildConversation("child-2222-bbbb", "RUN_STATE_RUNNING"),
+        ],
+    ]
+    child_it = iter(child_snapshots)
+    cfg = nw.WatchConfig(
+        mode="once",
+        api_host=nw.DEFAULT_AGY_API_HOST,
+        api_port=443,
+        product_repo=None,
+        probe_interval_s=30.0,
+        debounce_s=0.0,
+        recovery_poll_s=5.0,
+        settle_s=45.0,
+        idle_poll_s=3.0,
+        idle_streak=2,
+        agy=None,
+    )
+    report = nw.handle_network_event(
+        nw.TriggerEvent(trigger="route_or_link", line="3: wlp3s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> state DOWN"),
+        cfg,
+        probe_fn=lambda: True,
+        read_state=lambda: "RUN_STATE_IDLE",
+        list_children=lambda: next(
+            child_it,
+            [
+                nw.ChildConversation("child-1111-aaaa", "RUN_STATE_IDLE"),
+                nw.ChildConversation("child-2222-bbbb", "RUN_STATE_RUNNING"),
+            ],
+        ),
+        gateway_fn=lambda: "192.168.100.1 wlp3s0",
+        network_fn=lambda: "HomeWiFi",
+        git_fn=lambda _: "ok",
+        sleep_fn=clock.sleep,
+        now_fn=clock.monotonic,
+    )
+    assert report.settle.status == "idle_confirmed"
+    assert report.settle.waited_s <= 6.0
+    assert report.children_settled == ("child-11",)
+    assert report.children_still_running == ("child-22",)
+    line = nw.format_recovery_line(report)
+    assert "session=IDLE(confirmed in 6.0s)" in line
+    assert "children_settled=1(child-11)" in line
+    assert "children_still_running=1(child-22)" in line
 

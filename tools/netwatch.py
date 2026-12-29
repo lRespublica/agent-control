@@ -29,7 +29,8 @@ DEFAULT_AGY_API_HOST: Final = "generativelanguage.googleapis.com"
 DEFAULT_CLAUDE_API_HOST: Final = "api.anthropic.com"
 DEFAULT_API_PORT: Final = 443
 DEFAULT_PROBE_INTERVAL_S: Final = 30.0
-DEFAULT_SETTLE_S: Final = 120.0
+DEFAULT_SETTLE_S: Final = 45.0
+DEFAULT_CHILD_SETTLE_S: Final = 6.0
 DEFAULT_IDLE_POLL_S: Final = 3.0
 DEFAULT_IDLE_STREAK: Final = 2
 DEFAULT_DEBOUNCE_S: Final = 5.0
@@ -74,6 +75,7 @@ class WatchConfig:
     idle_poll_s: float
     idle_streak: int
     agy: AgyEndpoint | None
+    child_settle_s: float = DEFAULT_CHILD_SETTLE_S
     keepalive_watch: bool = True
 
 
@@ -108,6 +110,7 @@ class RecoveryReport:
     settle: SettleOutcome
     trigger_line: str = ""
     children_settled: tuple[str, ...] = ()
+    children_still_running: tuple[str, ...] = ()
 
 
 def default_api_host(env: Mapping[str, str]) -> str:
@@ -285,10 +288,11 @@ def wait_for_idle_settle(
     required_streak: int,
     list_children: Callable[[], Sequence[ChildConversation]] | None = None,
     active_child_ids: Sequence[str] = (),
+    child_settle_s: float = DEFAULT_CHILD_SETTLE_S,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.monotonic,
 ) -> SettleOutcome:
-    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` (и завершения активных дочерних бесед) до `settle_s`."""
+    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` родителя, затем короткое окно (`child_settle_s`) для детей."""
     if read_state is None:
         return SettleOutcome(status="api_unavailable", last_state="UNKNOWN", waited_s=0.0, polls=0)
     tracked_children = frozenset(active_child_ids)
@@ -297,38 +301,52 @@ def wait_for_idle_settle(
     streak = 0
     polls = 0
     last_state: RunState = "UNKNOWN"
+    parent_first_idle_at: float | None = None
     while True:
         last_state = read_state()
         polls += 1
-        children_busy = False
-        if tracked_children and list_children is not None:
+        if last_state == "RUN_STATE_IDLE":
+            if parent_first_idle_at is None:
+                parent_first_idle_at = now_fn()
+            streak += 1
+            if streak >= max(1, required_streak):
+                break
+        else:
+            streak = 0
+            parent_first_idle_at = None
+        remaining = deadline - now_fn()
+        if remaining <= 0.0:
+            status: SettleStatus = "api_unavailable" if last_state == "UNKNOWN" else "timeout_still_running"
+            return SettleOutcome(
+                status=status,
+                last_state=last_state,
+                waited_s=round(now_fn() - started, 1),
+                polls=polls,
+            )
+        sleep_fn(min(poll_s, remaining))
+    if tracked_children and list_children is not None:
+        child_deadline = (parent_first_idle_at if parent_first_idle_at is not None else now_fn()) + max(
+            0.0, child_settle_s
+        )
+        while True:
             states_by_id = {c.conversation_id: c.run_state for c in list_children()}
             children_busy = any(
                 states_by_id.get(cid) in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
                 for cid in tracked_children
             )
-        if last_state == "RUN_STATE_IDLE" and not children_busy:
-            streak += 1
-            if streak >= max(1, required_streak):
-                return SettleOutcome(
-                    status="idle_confirmed",
-                    last_state=last_state,
-                    waited_s=round(now_fn() - started, 1),
-                    polls=polls,
-                )
-        else:
-            streak = 0
-        remaining = deadline - now_fn()
-        if remaining <= 0.0:
-            effective_state: RunState = "RUN_STATE_RUNNING" if children_busy and last_state == "RUN_STATE_IDLE" else last_state
-            status: SettleStatus = "api_unavailable" if effective_state == "UNKNOWN" else "timeout_still_running"
-            return SettleOutcome(
-                status=status,
-                last_state=effective_state,
-                waited_s=round(now_fn() - started, 1),
-                polls=polls,
-            )
-        sleep_fn(min(poll_s, remaining))
+            if not children_busy:
+                break
+            child_remaining = child_deadline - now_fn()
+            if child_remaining <= 0.0:
+                break
+            sleep_fn(min(poll_s, child_remaining))
+            polls += 1
+    return SettleOutcome(
+        status="idle_confirmed",
+        last_state="RUN_STATE_IDLE",
+        waited_s=round(now_fn() - started, 1),
+        polls=polls,
+    )
 
 
 def open_keepalive_socket(
@@ -437,11 +455,16 @@ def format_recovery_line(report: RecoveryReport) -> str:
         if report.children_settled
         else ""
     )
+    children_running_part = (
+        f" children_still_running={len(report.children_still_running)}({','.join(report.children_still_running)})"
+        if report.children_still_running
+        else ""
+    )
     line_part = f" line={report.trigger_line[:120]!r}" if report.trigger_line else ""
     return (
         f"NETWORK RECOVERED ({report.trigger}): now '{net}' via {gw}; "
         f"git-remote={report.git_status} model-api({report.api_host})={api_str} "
-        f"{settle_str}{children_part}{line_part}"
+        f"{settle_str}{children_part}{children_running_part}{line_part}"
     )
 
 
@@ -589,10 +612,21 @@ def handle_network_event(
     net = network_fn()
     git_status = git_fn(config.product_repo)
     active_child_ids: tuple[str, ...] = ()
+    last_child_states: dict[str, RunState] = {}
+
+    def _tracked_list_children() -> Sequence[ChildConversation]:
+        assert list_children is not None
+        items = list(list_children())
+        last_child_states.clear()
+        for item in items:
+            last_child_states[item.conversation_id] = item.run_state
+        return items
+
     if list_children is not None:
+        initial_children = _tracked_list_children()
         active_child_ids = tuple(
             c.conversation_id
-            for c in list_children()
+            for c in initial_children
             if c.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
         )
     settle = wait_for_idle_settle(
@@ -600,10 +634,21 @@ def handle_network_event(
         settle_s=config.settle_s,
         poll_s=config.idle_poll_s,
         required_streak=config.idle_streak,
-        list_children=list_children,
+        list_children=_tracked_list_children if list_children is not None else None,
         active_child_ids=active_child_ids,
+        child_settle_s=config.child_settle_s,
         sleep_fn=sleep_fn,
         now_fn=now_fn,
+    )
+    settled_ids = tuple(
+        cid[:8]
+        for cid in active_child_ids
+        if last_child_states.get(cid) not in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+    )
+    still_running_ids = tuple(
+        cid[:8]
+        for cid in active_child_ids
+        if last_child_states.get(cid) in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
     )
     return RecoveryReport(
         trigger=ev.trigger,
@@ -614,7 +659,8 @@ def handle_network_event(
         git_status=git_status,
         settle=settle,
         trigger_line=ev.line,
-        children_settled=tuple(cid[:8] for cid in active_child_ids),
+        children_settled=settled_ids,
+        children_still_running=still_running_ids,
     )
 
 
@@ -641,6 +687,7 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
     ap.add_argument("--debounce-s", type=float, default=DEFAULT_DEBOUNCE_S)
     ap.add_argument("--recovery-poll-s", type=float, default=DEFAULT_RECOVERY_POLL_S)
     ap.add_argument("--settle-s", type=float, default=DEFAULT_SETTLE_S)
+    ap.add_argument("--child-settle-s", type=float, default=DEFAULT_CHILD_SETTLE_S)
     ap.add_argument("--idle-poll-s", type=float, default=DEFAULT_IDLE_POLL_S)
     ap.add_argument("--idle-streak", type=int, default=DEFAULT_IDLE_STREAK)
     ap.add_argument("--conversation-id", default=None, help="переопределить ID беседы для GetConversation")
@@ -660,6 +707,7 @@ def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfi
         debounce_s=float(ns.debounce_s),
         recovery_poll_s=float(ns.recovery_poll_s),
         settle_s=float(ns.settle_s),
+        child_settle_s=float(ns.child_settle_s),
         idle_poll_s=float(ns.idle_poll_s),
         idle_streak=int(ns.idle_streak),
         agy=agy,
