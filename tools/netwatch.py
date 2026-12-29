@@ -140,20 +140,20 @@ def classify_ip_line(line: str, *, active_dev: str = "") -> Literal["down", "cha
         return "ignore"
     if ": lo:" in text or "docker" in text or "virbr" in text or "veth" in text or "br-" in text:
         return "ignore"
+    link_dev = _link_event_device(text)
+    if link_dev is not None:
+        if active_dev and link_dev != active_dev:
+            return "ignore"
+        if "NO-CARRIER" in text or "state DOWN" in text:
+            return "down"
+        if "state UP" in text:
+            return "change"
+        return "ignore"
     if " proto ra" in text or " via fe80:" in text:
         return "change" if "default" in text else "ignore"
     if text.startswith("Deleted ") and "default" in text:
         return "down"
     if "default" in text:
-        return "change"
-    link_dev = _link_event_device(text)
-    if "NO-CARRIER" in text or "state DOWN" in text:
-        if active_dev and link_dev is not None and link_dev != active_dev:
-            return "ignore"
-        return "down"
-    if "state UP" in text:
-        if active_dev and link_dev is not None and link_dev != active_dev:
-            return "ignore"
         return "change"
     return "ignore"
 
