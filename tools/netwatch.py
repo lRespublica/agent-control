@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Наблюдатель сети и авто-возобновление сессии после обрыва или переключения маршрута.
+
+Следит одновременно за событиями ядра (`ip monitor route link`) и за реальной TCP-связностью до API модели
+раз в 30 секунд (ловит обрыв провайдера/роутера без потери Wi-Fi линка и возврат на тот же шлюз).
+После восстановления связи при запуске внутри Antigravity опрашивает локальный `ConversationService/GetConversation`
+и ждёт двух подряд чтений `RUN_STATE_IDLE` (с интервалом 3 с, потолок `--settle-s 120`), чтобы не сработать,
+пока умирающий TCP-стрим ещё висит в `RUN_STATE_RUNNING`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import selectors
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal, TypeAlias
+
+DEFAULT_AGY_API_HOST: Final = "generativelanguage.googleapis.com"
+DEFAULT_CLAUDE_API_HOST: Final = "api.anthropic.com"
+DEFAULT_API_PORT: Final = 443
+DEFAULT_PROBE_INTERVAL_S: Final = 30.0
+DEFAULT_SETTLE_S: Final = 120.0
+DEFAULT_IDLE_POLL_S: Final = 3.0
+DEFAULT_IDLE_STREAK: Final = 2
+DEFAULT_DEBOUNCE_S: Final = 5.0
+DEFAULT_RECOVERY_POLL_S: Final = 5.0
+
+RunState: TypeAlias = Literal[
+    "RUN_STATE_IDLE",
+    "RUN_STATE_RUNNING",
+    "RUN_STATE_CANCELLING",
+    "UNKNOWN",
+]
+NetTrigger: TypeAlias = Literal[
+    "route_or_link",
+    "probe_offline",
+]
+SettleStatus: TypeAlias = Literal[
+    "idle_confirmed",
+    "timeout_still_running",
+    "api_unavailable",
+]
+WatchMode: TypeAlias = Literal["once", "stream"]
+
+
+@dataclass(frozen=True)
+class AgyEndpoint:
+    ls_address: str
+    csrf_token: str
+    conversation_id: str
+
+
+@dataclass(frozen=True)
+class WatchConfig:
+    mode: WatchMode
+    api_host: str
+    api_port: int
+    product_repo: Path | None
+    probe_interval_s: float
+    debounce_s: float
+    recovery_poll_s: float
+    settle_s: float
+    idle_poll_s: float
+    idle_streak: int
+    agy: AgyEndpoint | None
+
+
+@dataclass(frozen=True)
+class SettleOutcome:
+    status: SettleStatus
+    last_state: RunState
+    waited_s: float
+    polls: int
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    trigger: NetTrigger
+    gateway: str
+    network_name: str
+    api_host: str
+    api_ok: bool
+    git_status: Literal["ok", "fail", "unchecked"]
+    settle: SettleOutcome
+
+
+def default_api_host(env: Mapping[str, str]) -> str:
+    """Выбирает хост API модели по окружению: Gemini для локального сервера Antigravity, иначе Anthropic."""
+    if env.get("ANTIGRAVITY_LS_ADDRESS"):
+        return DEFAULT_AGY_API_HOST
+    return DEFAULT_CLAUDE_API_HOST
+
+
+def agy_endpoint_from_env(
+    env: Mapping[str, str],
+    conversation_id_override: str | None = None,
+) -> AgyEndpoint | None:
+    """Извлекает параметры локального `ConversationService` из окружения (или возвращает `None`)."""
+    ls_address = env.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf_token = env.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    conv_id = (
+        conversation_id_override
+        or env.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        or env.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", "").strip()
+    )
+    if ls_address and csrf_token and conv_id:
+        return AgyEndpoint(ls_address=ls_address, csrf_token=csrf_token, conversation_id=conv_id)
+    return None
+
+
+def is_interesting_ip_line(line: str) -> bool:
+    """Отбирает значимые строки `ip monitor route link`: дефолтный маршрут или смена состояния несущей линка."""
+    text = line.strip()
+    if not text:
+        return False
+    if "default" in text:
+        return True
+    if "NO-CARRIER" in text or "state UP" in text or "state DOWN" in text:
+        if ": lo:" in text or "docker" in text or "virbr" in text or "veth" in text or "br-" in text:
+            return False
+        return True
+    return False
+
+
+def parse_run_state(payload: bytes) -> RunState:
+    """Строго разбирает `state.runState` из JSON-ответа `GetConversation`."""
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "UNKNOWN"
+    if not isinstance(parsed, dict):
+        return "UNKNOWN"
+    state_obj = parsed.get("state")
+    if not isinstance(state_obj, dict):
+        return "UNKNOWN"
+    raw = state_obj.get("runState")
+    if raw == "RUN_STATE_IDLE":
+        return "RUN_STATE_IDLE"
+    if raw == "RUN_STATE_RUNNING":
+        return "RUN_STATE_RUNNING"
+    if raw == "RUN_STATE_CANCELLING":
+        return "RUN_STATE_CANCELLING"
+    return "UNKNOWN"
+
+
+def query_run_state(endpoint: AgyEndpoint, *, timeout_s: float = 4.0) -> RunState:
+    """Читает `runState` заданной беседы через локальный Connect HTTP+JSON API."""
+    url = f"http://{endpoint.ls_address}/product.v1.ConversationService/GetConversation"
+    body = json.dumps({"conversationId": endpoint.conversation_id}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": endpoint.csrf_token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return parse_run_state(resp.read())
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return "UNKNOWN"
+
+
+def wait_for_idle_settle(
+    read_state: Callable[[], RunState] | None,
+    *,
+    settle_s: float,
+    poll_s: float,
+    required_streak: int,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.monotonic,
+) -> SettleOutcome:
+    """Ждёт `required_streak` подряд чтений `RUN_STATE_IDLE` с шагом `poll_s`, но не дольше `settle_s`."""
+    if read_state is None:
+        return SettleOutcome(status="api_unavailable", last_state="UNKNOWN", waited_s=0.0, polls=0)
+    started = now_fn()
+    deadline = started + max(0.0, settle_s)
+    streak = 0
+    polls = 0
+    last_state: RunState = "UNKNOWN"
+    while True:
+        last_state = read_state()
+        polls += 1
+        if last_state == "RUN_STATE_IDLE":
+            streak += 1
+            if streak >= max(1, required_streak):
+                return SettleOutcome(
+                    status="idle_confirmed",
+                    last_state=last_state,
+                    waited_s=round(now_fn() - started, 1),
+                    polls=polls,
+                )
+        else:
+            streak = 0
+        remaining = deadline - now_fn()
+        if remaining <= 0.0:
+            status: SettleStatus = "api_unavailable" if last_state == "UNKNOWN" else "timeout_still_running"
+            return SettleOutcome(
+                status=status,
+                last_state=last_state,
+                waited_s=round(now_fn() - started, 1),
+                polls=polls,
+            )
+        sleep_fn(min(poll_s, remaining))
+
+
+def probe_tcp(host: str, port: int, *, timeout_s: float = 4.0) -> bool:
+    """Лёгкая проверка TCP-доступности API модели (без расхода токенов и без HTTP-запросов)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def current_gateway() -> str:
+    res = subprocess.run(
+        ["ip", "route", "show", "default"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ""
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "default" and parts[1] == "via":
+            return f"{parts[2]} {parts[4]}"
+    return ""
+
+
+def current_network_name() -> str:
+    res = subprocess.run(
+        ["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return ""
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    return lines[0] if lines else ""
+
+
+def check_git_remote(repo: Path | None) -> Literal["ok", "fail", "unchecked"]:
+    if repo is None or not repo.is_dir():
+        return "unchecked"
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "ls-remote", "--heads", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "fail"
+    return "ok" if res.returncode == 0 else "fail"
+
+
+def format_recovery_line(report: RecoveryReport) -> str:
+    """Форматирует единую читаемую строку уведомления о восстановлении сети."""
+    gw = report.gateway or "unknown-gw"
+    net = report.network_name or "unknown-net"
+    api_str = "ok" if report.api_ok else "fail"
+    if report.settle.status == "idle_confirmed":
+        settle_str = f"session=IDLE(confirmed in {report.settle.waited_s:.1f}s)"
+    elif report.settle.status == "timeout_still_running":
+        settle_str = f"session={report.settle.last_state}(settle-timeout {report.settle.waited_s:.1f}s)"
+    else:
+        settle_str = "session=unchecked"
+    return (
+        f"NETWORK RECOVERED ({report.trigger}): now '{net}' via {gw}; "
+        f"git-remote={report.git_status} model-api({report.api_host})={api_str} {settle_str}"
+    )
+
+
+def wait_until_online(
+    probe_fn: Callable[[], bool],
+    *,
+    poll_s: float,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Ждёт с плавным бэкоффом до восстановления реальной TCP-связности с API модели."""
+    delay = max(1.0, poll_s)
+    while True:
+        if probe_fn():
+            return True
+        sleep_fn(delay)
+        delay = min(15.0, delay * 1.5)
+
+
+def wait_for_network_event(
+    monitor_proc: subprocess.Popen[str],
+    probe_fn: Callable[[], bool],
+    *,
+    probe_interval_s: float,
+    debounce_s: float,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> NetTrigger | None:
+    """Ждёт либо события `ip monitor route link`, либо падения TCP-пробы (`online -> offline`)."""
+    stdout = monitor_proc.stdout
+    if stdout is None:
+        return None
+    sel = selectors.DefaultSelector()
+    sel.register(stdout, selectors.EVENT_READ)
+    was_online = probe_fn()
+    try:
+        while True:
+            events = sel.select(timeout=probe_interval_s)
+            if events:
+                line = stdout.readline()
+                if not line:
+                    return None
+                if not is_interesting_ip_line(line):
+                    continue
+                # Сливаем пачку смежных событий маршрута/линка и даём DHCP/DNS стабилизироваться.
+                sleep_fn(debounce_s)
+                while sel.select(timeout=0.1):
+                    extra = stdout.readline()
+                    if not extra:
+                        break
+                return "route_or_link"
+            # Таймаут тишины `ip monitor`: проверяем реальный TCP-доступ до API модели.
+            is_online = probe_fn()
+            if was_online and not is_online:
+                return "probe_offline"
+            was_online = is_online
+    finally:
+        sel.close()
+
+
+def handle_network_event(
+    trigger: NetTrigger,
+    config: WatchConfig,
+    *,
+    probe_fn: Callable[[], bool],
+    read_state: Callable[[], RunState] | None,
+    gateway_fn: Callable[[], str] = current_gateway,
+    network_fn: Callable[[], str] = current_network_name,
+    git_fn: Callable[[Path | None], Literal["ok", "fail", "unchecked"]] = check_git_remote,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.monotonic,
+) -> RecoveryReport:
+    """Обрабатывает зафиксированный сбой/переключение сети: ждёт возврата связи, затем 2× IDLE."""
+    api_ok = wait_until_online(probe_fn, poll_s=config.recovery_poll_s, sleep_fn=sleep_fn)
+    gw = gateway_fn()
+    net = network_fn()
+    git_status = git_fn(config.product_repo)
+    settle = wait_for_idle_settle(
+        read_state,
+        settle_s=config.settle_s,
+        poll_s=config.idle_poll_s,
+        required_streak=config.idle_streak,
+        sleep_fn=sleep_fn,
+        now_fn=now_fn,
+    )
+    return RecoveryReport(
+        trigger=trigger,
+        gateway=gw,
+        network_name=net,
+        api_host=config.api_host,
+        api_ok=api_ok,
+        git_status=git_status,
+        settle=settle,
+    )
+
+
+def _read_product_repo_setting() -> Path | None:
+    ctl = Path(__file__).resolve().parent.parent / "ctl.py"
+    if not ctl.is_file():
+        return None
+    res = subprocess.run(
+        [sys.executable, str(ctl), "setting", "product_repo"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = res.stdout.strip()
+    return Path(raw).expanduser() if res.returncode == 0 and raw else None
+
+
+def parse_args(argv: Sequence[str] | None, env: Mapping[str, str]) -> WatchConfig:
+    ap = argparse.ArgumentParser(description="Наблюдатель сети с защитой от гонки с умирающим TCP-стримом.")
+    ap.add_argument("--once", action="store_true", help="выйти после первого восстановленного события сети")
+    ap.add_argument("--api-host", default=None, help="хост API модели для TCP-пробы")
+    ap.add_argument("--api-port", type=int, default=DEFAULT_API_PORT)
+    ap.add_argument("--probe-interval-s", type=float, default=DEFAULT_PROBE_INTERVAL_S)
+    ap.add_argument("--debounce-s", type=float, default=DEFAULT_DEBOUNCE_S)
+    ap.add_argument("--recovery-poll-s", type=float, default=DEFAULT_RECOVERY_POLL_S)
+    ap.add_argument("--settle-s", type=float, default=DEFAULT_SETTLE_S)
+    ap.add_argument("--idle-poll-s", type=float, default=DEFAULT_IDLE_POLL_S)
+    ap.add_argument("--idle-streak", type=int, default=DEFAULT_IDLE_STREAK)
+    ap.add_argument("--conversation-id", default=None, help="переопределить ID беседы для GetConversation")
+    ap.add_argument("--product-repo", default=None, help="путь к git-репозиторию для проверки ls-remote")
+    ns = ap.parse_args(argv)
+    mode: WatchMode = "once" if ns.once else "stream"
+    api_host = str(ns.api_host) if ns.api_host else default_api_host(env)
+    repo = Path(ns.product_repo).expanduser() if ns.product_repo else _read_product_repo_setting()
+    agy = agy_endpoint_from_env(env, conversation_id_override=ns.conversation_id)
+    return WatchConfig(
+        mode=mode,
+        api_host=api_host,
+        api_port=int(ns.api_port),
+        product_repo=repo,
+        probe_interval_s=float(ns.probe_interval_s),
+        debounce_s=float(ns.debounce_s),
+        recovery_poll_s=float(ns.recovery_poll_s),
+        settle_s=float(ns.settle_s),
+        idle_poll_s=float(ns.idle_poll_s),
+        idle_streak=int(ns.idle_streak),
+        agy=agy,
+    )
+
+
+def run_watch(config: WatchConfig) -> int:
+    probe_fn = lambda: probe_tcp(config.api_host, config.api_port)
+    read_state: Callable[[], RunState] | None = (
+        (lambda ep=config.agy: query_run_state(ep)) if config.agy is not None else None
+    )
+    proc = subprocess.Popen(
+        ["ip", "monitor", "route", "link"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        while True:
+            trigger = wait_for_network_event(
+                proc,
+                probe_fn,
+                probe_interval_s=config.probe_interval_s,
+                debounce_s=config.debounce_s,
+            )
+            if trigger is None:
+                return 0
+            report = handle_network_event(
+                trigger,
+                config,
+                probe_fn=probe_fn,
+                read_state=read_state,
+            )
+            print(format_recovery_line(report), flush=True)
+            if config.mode == "once":
+                return 0
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    config = parse_args(argv, os.environ)
+    return run_watch(config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
